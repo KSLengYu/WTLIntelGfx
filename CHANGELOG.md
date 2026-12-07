@@ -2,6 +2,28 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
+## Fork v0.2 — Arrow Lake-HX (`8086:7D67`, 2026-12-06，基于上游 / based on `137618a`)
+
+- **增量核心 / Incremental Focus**：在 `v0.1`（`XeGfxAccel 0.9.13` + `XeGfxIntelFB 0.10.16` + `-O2` `NVMTLDriver`）基础上，针对 `WindowServer` 合成期间的 `nvmtl_snapshot_set_c`、`anv_descriptor_set_write` 与命令缓冲批缓冲分配热点追加优化。
+
+### 改动摘要 / Changes (`plugin/nvmtl_vk.c`)
+- **Opt 12A — 32 项每命令缓冲描述符集精确缓存 (`scache[2][32]`) / Per-CB Exact-Match Descriptor Set Cache**：在 `nvmtl_bindtable` 增加 `nvmtl_setcache_entry scache[2][32]`；对 `hi == 0` 且非地址表活跃槽位 `<= 16` 的常见绘制命中后直接复用既有 `VkDescriptorSet` 并通过 `nvmtl_address_snapshot` 更新同页动态 UBO 偏移，保持 `t->last` / `t->dirty` / `t->chg` 状态机不变（`NVMTL_NO_SET_CACHE=1` 可关闭）。
+- **Opt 12B — 热 `(VkCommandPool, VkCommandBuffer)` 复位复用 / Warm Pool+CB Reuse via `vkResetCommandPool`**：`DEVICE_FNS` 引入 `vkResetCommandPool`，`g_keep_pool` 改为 `nvmtl_kept_pool` 成对保留 `{pool, cb}`，`nvmtl_cmd_retire` 跳过 `pvkFreeCommandBuffers`，`nvmtl_vk_cmd_begin` 通过 `pvkResetCommandPool(g_dev, pool, 0)` 直接复用（`NVMTL_NO_POOL_RESET=1` 可关闭）。
+- **构建检查 / Build Hygiene**：`nvmtl_vk.c` 编译 **0 新增警告**，`codesign -v` 验证通过。
+
+### 实测与性能数据 / Measured Verification & Telemetry (2026-12-06)
+- **完整 3 秒进程窗连续验收实测（`drag_bench 3`，`3.515s–3.676s` 全时窗，含约 0.5s 进程启停时间；测试期间后台 `/usr/bin/log` 占用 72%–79% CPU） / Full-Process 3s `drag_bench` Acceptance Runs (incl. ~0.5s process startup/teardown)**：
+  - **`opaque 3s`**：第 1 轮 **`472` 次翻页**（全时窗 `3.515s` 折算 **`134.3 FPS`**，主循环 `move_fps=162.47`、`dl_hz=164.46`）；第 2 轮 **`523` 次翻页**（全时窗 `3.676s` 折算 **`142.3 FPS`**，主循环 `move_fps=162.65`、`dl_hz=164.65`）。
+  - **`blur 3s` (`NSVisualEffectView`)**：第 1 轮 **`479` 次翻页**（全时窗 `3.587s` 折算 **`133.5 FPS`**）；第 2 轮 **`481` 次翻页**（全时窗 `3.560s` 折算 **`135.1 FPS`**）。
+- **拖动中段 5 秒稳态窗口实测（`drag_bench 8` 截取 `1.5s–6.5s` 中段，剔除进程启停低速段，`dl_hz=164.85`，`scaler=0`、`async_worker=1`、`threads=16`） / 5s Steady-State Mid-Drag Benchmark (middle `1.5s–6.5s`, excluding startup/teardown)**：
+  - **不透明窗口拖窗 (`opaque`)**：**`161.5 FPS`**（`809` 次翻页 / `5.009s`，占 165 Hz 面板刷新率 **98.0%**，`scale_us=1238`）。
+  - **毛玻璃半透明拖窗 (`blur`)**：**`153.5 FPS`**（`769` 次翻页 / `5.008s`，占 165 Hz 面板刷新率 **93.1%**，`scale_us=1213`）。
+- **零丢帧与零超时 / Zero Drops & Timeouts**：以上全部轮次均保持 **`drop=0`**、**`timeouts=0`**、**`iop_fail=0`**。
+- **离屏 Metal 回归测试 (`bench_mtl`, CPU 空闲 < 2%) / Offscreen `bench_mtl` Sanity Check**：
+  - `iosurface_churn` (`200 x 1024x1024`)：`303.28 ms` / `287.52 ms`（基线 `299.85 / 291.14 ms`）；`ws_quads` (`120 x 32 quads`)：`218.54 ms` / `218.39 ms`（`1821.2 / 1819.9 us/frame`，受全屏 GPU 填充与 `waitUntilCompleted` 同步支配，无退化）。
+
+---
+
 ## Fork v0.1 — Arrow Lake-HX (`8086:7D67`, 2026-12-06，基于上游 / based on `137618a`)
 
 - **版本与默认配置 / Components & Defaults**：`XeGfxAccel 0.9.13`（`debug.nvaccel_xeflip_scaler=0`、`debug.nvaccel_xeflip_async_worker=1`、`debug.nvaccel_xeflip_threads=16`）+ `XeGfxIntelFB 0.10.16` + `NVMTLDriver`（`-O2` 编译），运行于上游 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.1` 之上。
@@ -9,7 +31,7 @@ Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the
 
 ### 改动摘要 / Changes
 - **`XeGfxAccel 0.9.13`**（`kexts/XeGfxAccel/accel/`）：单一常驻异步翻页内核线程（`nvXeFlipAsyncWorkerMain`，完整 `retain`/`release` 与 `gXfLock` 串行化 `iopMapSurface`）；SWAR 3:2 缩放核提取共用子表达式 + 预取 + 64B 顺序 `movntiq` 写回（默认 16 线程）；GGTT 槽位扩至 `40 MiB`（`0x02800000u`）与硬件缩放异步路径就绪（默认保持 `scaler=0`）。
-- **`XeGfxIntelFB 0.10.16`**（`kexts/XeGfxIntelFB/`）：OLED eDP DPCD AUX nits 调光（`4–500 nits`、`XeGfxBacklight` on `APP0002`）、16:10 HiDPI 缩放模式/指针坐标同步与 Pipe A VBL 中断。
+- **`XeGfxIntelFB 0.10.16`**（`kexts/XeGfxIntelFB/`）：面向 Legion `8086:7D67` 将 `samwu07` 的 ThinkBook `bootvram` 思路移植至 `0.10` 并适配去 PWM 的三星 OLED 桌面点亮（解决 `XeGfxAGDC noidx 1` / `WindowServer 0xe00002be`），同时包含 OLED eDP DPCD AUX nits 调光（`4–500 nits`、`XeGfxBacklight` on `APP0002`）、16:10 HiDPI 缩放模式/指针坐标同步与 Pipe A VBL 中断。
 - **`NVMTLDriver`**（`plugin/`、`build/build_plugin.sh`）：跨队列严格提交顺序 + 单在途 `hostCopy`（`NVMTLEventSync.m`）；`_hostRO` 跳过只读缓冲 `memcpy`；`xe-live` 降频轮询；`__builtin_ctzll` 位扫描与紧凑栈索引；IOSurface 静态格式缓存；为 `WindowServer` 禁用 `g_mutable` 与新增 `g_set_freelist`（2048 集复用池）；`-O2` 编译（保留 `watchthelight` / `NullMoth` / `samwu07` / `jxy333967` 上游与社区补丁基础）。
 
 ### 实测与性能数据 / Measured Verification & Telemetry (2026-12-06)
