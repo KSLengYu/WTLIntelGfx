@@ -91,7 +91,22 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2];
+                 /* <barrierregion> what the open pass drew since its colour target was last copied into the self-read snapshot:
+                    the scissor in force (has_sc; a new pass starts with none = the whole target), the pass extent, and the
+                    union of the draws' scissors (dr_state 0 = nothing drawn, 1 = the rectangle dr_*, 2 = unknown = all) */
+                 int32_t sc_x, sc_y; uint32_t sc_w, sc_h; unsigned has_sc; uint32_t rp_w, rp_h;
+                 int32_t dr_x0, dr_y0, dr_x1, dr_y1; unsigned dr_state;
+                 int32_t vp_x0, vp_y0, vp_x1, vp_y1; unsigned has_vp; unsigned self_tex_dirty;
                } nvk_cmdbuf;
+/* <barrierregion> 0: nothing was drawn since the last copy (the snapshot is current), 1: copy the rectangle, 2: copy it all.
+   Takes the dirty state (the caller copies right after). nvmtl_region_on(): /Library/GPUBundles/nobarrierregion absent. */
+int nvmtl_vk_snapshot_dirty(nvk_cmdbuf *c, int32_t *x, int32_t *y, uint32_t *w, uint32_t *h);
+int nvmtl_region_on(void);
+int nvmtl_lazysnap_on(void);
+int nvmtl_optsurf_on(void);
+int nvmtl_fbloop_on(void);
+void nvmtl_vk_cmd_feedback_barrier(nvk_cmdbuf *c);
+int nvmtl_vk_cmd_flush_host_shadow(nvk_cmdbuf *c, nvk_image *img, nvk_image *dst_lin, nvk_buffer *hb, size_t off, uint32_t row_bytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);

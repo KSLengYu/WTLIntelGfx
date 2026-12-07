@@ -1,5 +1,44 @@
 # WTLIntelGfx: Intel Xe graphics acceleration for macOS (Hackintosh)
 
+## KSLengYu Fork (`v0.1`) — Arrow Lake-HX (`8086:7D67`) HiDPI & 异步低延迟优化版 / HiDPI & Low-Latency Async Flip
+
+> **上游基线 / Upstream Baseline**：[`watchthelight-labs/WTLIntelGfx`](https://github.com/watchthelight-labs/WTLIntelGfx) `main` @ [`137618a`](https://github.com/watchthelight-labs/WTLIntelGfx/commit/137618a55b8ae067b44596a7fe759c25b5f1a99b)（`137618a55b8ae067b44596a7fe759c25b5f1a99b`）
+
+### 地基署名与社区 Issue 贡献致谢 / Foundations & Community Issue Attributions
+
+- **`watchthelight`**（[`watchthelight-labs/WTLIntelGfx`](https://github.com/watchthelight-labs/WTLIntelGfx)）：本项目所有核显底层驱动、XNU LinuxKPI / drm-kmod 适配层、`XeGfxIntelFB`、`XeGfxAGDC`、构建脚本及基础 `xeflip` / `NVMTL` 架构的原作者与维护者（Core `XeGfx`, `XeGfxIntelFB`, `XeGfxAGDC`, build toolchain, and base `xeflip` / `NVMTL` integration）。
+- **`NullMoth Systems`**（[`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver)）：`NMXAccel`（`kexts/XeGfxAccel/`、`kexts/XeGfxAGDC/`）及 Metal-to-Vulkan 插件 `NVMTLDriver`（`plugin/`）的地基原作者，遵循 **PolyForm Noncommercial 1.0.0** 协议（Foundation of `NMXAccel` and `NVMTLDriver`, licensed under PolyForm Noncommercial 1.0.0）。
+- **`samwu07`**（[`samwu07/xegfx-thinkbook14plus-mtl`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl)、[`WTLIntelGfx#31`](https://github.com/watchthelight-labs/WTLIntelGfx/issues/31)）：提供了多组关键补丁与问题排查，包括 `bootvram`、`backlight` / `auxbl`、`wsmark` / `hostsync` / `hostalias` / `framelog` / `surfpin` / `barrier-region`、`renderfix` 下游日志限频，以及 Issue `#31` 中的只读 2D buffer-backed mipmap 替身修复（Community patch stack & issue `#31` read-only 2D buffer-backed mipmap stand-in fix）。
+- **`jxy333967`**（[`samwu07/xegfx-thinkbook14plus-mtl#2`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/2)、[`jxy333967/jianxunyun@dfeaac89c81a`](https://github.com/jxy333967/jianxunyun/commit/dfeaac89c81a)）：贡献了 `renderfix-plugin.patch`，修复 `NVMTLDriver` 渲染屏障自读快照刷新与只读 `bytesPerRow` 行距回退（Render-barrier snapshot refresh & read-only row-pitch fallback in `NVMTLDriver`）。
+- **`zdienos`**（[`samwu07/xegfx-thinkbook14plus-mtl#7`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/7)）：分享了 Zenbook UX3405MA / 三星 OLED 面板的 eDP DPCD AUX nits 调光实机测试与接口细节，支撑了 `XeGfxIntelFB` 的 `auxbl` OLED 原生调光实现（OLED eDP DPCD AUX brightness report & notes underpinning `XeGfxIntelFB` `auxbl`）。
+
+---
+
+### 本 Fork 增量改动清单 (`v0.1`) / Fork Incremental Changes (`v0.1`)
+
+- **`XeGfxAccel` (`0.9.13`)** — [`kexts/XeGfxAccel/accel/`](kexts/XeGfxAccel/accel/)：
+  - **单常驻异步翻页内核线程（默认 `debug.nvaccel_xeflip_async_worker=1`） / Persistent single-thread async flip worker (`async_worker=1` default)**：用单一常驻内核线程（`nvXeFlipAsyncWorkerMain` + `IOLockSleep/Wakeup`）接管等待/缩放/翻页，对排队 `IOSurface` 与 `NVDisplayPipe` 均做完整 `retain`/`release`（锁外释放），并将 `pipe->iopMapSurface()` 移入 `gXfLock` 保护，彻底消除 `thread_call_enter` 重入死锁与黑屏隐患。
+  - **SWAR 3:2 抗锯齿 HiDPI 缩放优化（`3840×2400 -> 2560×1600`，默认 `debug.nvaccel_xeflip_threads=16`） / Optimized SWAR 3:2 downscaler (`threads=16` default)**：提取公共子表达式、增加源行预取并以 64 字节缓存行栈缓冲做顺序 `movntiq` 非临时写入，消除 `d0`/`d1` 交替写引发的写合并抖动。
+  - **40 MiB GGTT 硬件平面缩放路径就绪（默认 `debug.nvaccel_xeflip_scaler=0`） / 40 MiB GGTT HW plane scaler path ready (`scaler=0` safe default)**：将 `XF_SLOT_STRIDE` 从 32 MiB 扩至 `40 MiB`（`0x02800000u`）以容纳 `3840×2400`（35.16 MiB）表面，实现连续物理段扫描与硬件路径 `xf_flip_async`。由于 `scaler=1` 在本机 `3840×2400 -> 2560×1600 @ 165 Hz` 下移动窗口会触发黑屏和字体失真，且 A/B 测得帧率无提升，故默认保持 `0`。
+- **`XeGfxIntelFB` (`0.10.16`)** — [`kexts/XeGfxIntelFB/`](kexts/XeGfxIntelFB/)：
+  - **三星 OLED 原生 DPCD AUX 亮度控制 / OLED DPCD AUX nits backlight (`4–500 nits`)**：集成 `auxbl`（DPCD `0x340`–`0x357`）与 `XeGfxBacklight`（`APP0002`），按 `IODisplayParameters` (`max=128`) 缩放亮度并持久化到 NVRAM。
+  - **16:10 HiDPI 模式与 165 Hz VBL / HiDPI modes, cursor scaling & Pipe A VBL**：发布 `IOFBScalerInfo` / `IOFBTimingRange` 与多档 16:10 HiDPI 模式，同步缩放硬件指针坐标，并以 Pipe A 帧计数器实现 ~165 Hz VBL 中断交付。
+- **`NVMTLDriver`** — [`plugin/`](plugin/) & [`build/build_plugin.sh`](build/build_plugin.sh)：
+  - **跨队列严格提交顺序 + 单在途 `hostCopy` / Strict commit-order cross-queue `submitAhead` (`NVMTLEventSync.m`)**：改用严格按提交序号推进的多队列调度与单在途 `hostCopy` 门控，彻底修复锁屏输入密码点延迟/丢失以及高速拖动窗口“留一节”残影问题。
+  - **只读 `newBufferWithBytesNoCopy:` 跳过冗余拷贝 / `_hostRO` fast-skip**：通过 `_hostRO` 标记只读页缓冲，跳过每帧约 1.26–1.69 MB 的无效 `memcpy` 与同步跟踪。
+  - **渲染与描述符热路径减负 / Descriptor & draw hot-path optimizations**：`xe-live` 状态改至每次 `commit` CAS 轮询；`nvmtl_snapshot_set_md` 改用 `__builtin_ctzll` 位扫描与紧凑栈索引；`nvmtl_vk_image_create_buffer_alias_lifetime_body` 增加 64 项静态格式能力缓存；为 `WindowServer` 禁用 `VK_EXT_mutable_descriptor_type`（`g_mutable=0`）；命令缓冲回收时通过 `g_set_freelist`（上限 2048）复用 `VkDescriptorSet`；构建脚本默认开启 `-O2`。
+
+### 许可证与仅源码发布说明 / License & Source-Only Release Policy
+
+依据上游 [`NOTICE`](NOTICE) 与 [`licenses/PolyForm-Noncommercial-1.0.0.md`](licenses/PolyForm-Noncommercial-1.0.0.md)：`kexts/XeGfxIntelFB/`、`shim/` 与 `build/` 适用 **BSD 2-Clause**；`plugin/` 与 `kexts/XeGfxAccel/` 继承自 NullMoth Systems，适用 **PolyForm Noncommercial 1.0.0**（仅限非商业用途，且须完整保留原始声明与许可证文本）。为严格遵守多协议边界并保持仓库整洁，**本 Git 仓库仅包含源码与构建脚本，不附带预先编译好的 `.kext` 或 Mach-O 二进制产物**。
+
+详见 [`CHANGELOG.md`](CHANGELOG.md) 中的实际测试平台配置与全部实测帧率数据。  
+See [`CHANGELOG.md`](CHANGELOG.md) for verified benchmark numbers on Arrow Lake-HX.
+
+---
+
+## Upstream README (`watchthelight-labs/WTLIntelGfx` @ `137618a`)
+
 Renamed from `XeGfx` on 2026-10-31; the driver and its kexts are still called XeGfx. Old links redirect here.
 
 Real GPU acceleration for Intel Core Ultra graphics on a Hackintosh. XeGfx gives Meteor Lake and Arrow Lake iGPUs

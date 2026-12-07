@@ -11,7 +11,7 @@ O=${XEGFX_OUT:-$HOME/src/XeGfx-build}/plugin
 mkdir -p "$O"
 RDEF=""; [ -n "${RELEASE:-}" ] && RDEF="-DNVMTL_RELEASE=1"
 cd "$R/plugin"
-xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 $RDEF -Wno-protocol -Wno-incomplete-implementation \
+xcrun clang -arch x86_64 -bundle -fobjc-arc -O2 $RDEF -Wno-protocol -Wno-incomplete-implementation \
   -mmacosx-version-min=15.0 -I"$DEPS/Vulkan-Headers/include" -o "$O/NVMTLDriver" NVMTLDevice.m \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>"$O/NVMTLDriver.err" \
   || { echo "compile failed"; grep -A2 ': error:' "$O/NVMTLDriver.err" | head -30; exit 5; }

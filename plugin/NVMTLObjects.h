@@ -19,6 +19,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
 @class NVMTLHeap;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
     void *_hostPtr; size_t _hostLen; id _hostDealloc;
+    NVMTLBuffer *_rowSource; size_t _rowSourceOff, _rowHostPitch, _rowGPUPitch, _rowBytes, _rowCount;
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     NSUInteger _dirtyLo, _dirtyHi; } @end
@@ -48,6 +49,10 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; int8_t _hostState;   // the surface's own pages imported (Intel/AMD); -1 refused
   BOOL _hostImg;   // the image itself lives in those pages: no copies in or out
+  BOOL _hostShadow; size_t _hostRow, _hostOff;
+  nvk_image _hostLin;
+  BOOL _wantTile4, _gpuOnlyTile4, _wsScanout;
+  uint8_t _snapDirty; int32_t _snapDx0, _snapDy0, _snapDx1, _snapDy1;
   BOOL _stex;
   uint64_t _resid;
   NSUInteger _usage;
@@ -127,6 +132,7 @@ extern id gNVMTLMainDevice;
   CFTimeInterval _gpuStart, _gpuEnd;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+  uint64_t _wsCommitNs;   // <wsmark> commit time, CLOCK_UPTIME_RAW (WindowServer frame breakdown)
   NSMutableArray *_parts, *_scheduledHandlers;
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
@@ -136,6 +142,8 @@ extern id gNVMTLMainDevice;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
+  NVMTLTexture *_shadowTex; uint8_t _shadowDirty; BOOL _shadowMulti;
+  int32_t _shadowDx0, _shadowDy0, _shadowDx1, _shadowDy1;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
@@ -214,8 +222,12 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   BOOL _visActive, _visPending;
   NSMutableArray *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
+  uint64_t _selfTexMask; BOOL _selfTexHi; BOOL _snapBarrierPending;
+  uint64_t _selfFblMask; BOOL _selfFblHi;
+  NVMTLTexture *_ftex0;
 } @end
 @interface NVMTLRenderCommandEncoder ()
+- (BOOL)nvmtlEnsureSnapCurrentForDraw;
 - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;
 - (BOOL)nvmtlBeginPassLoad:(uint32_t)load;
 - (void)nvmtlApplyDepthStencil;
@@ -282,6 +294,8 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end
 @interface NVMTLIndirectCommandBuffer () { @public MTLResourceOptions _opts; } @end
 @interface NVMTLBuffer () { @public uint32_t _purge; } @end
+@interface NVMTLBuffer () { @public BOOL _hostGone, _hostRO; } @end
+@interface NVMTLBuffer () { @public uint64_t _hostAlias; uint64_t _hostAliasLen; int _hostAliasProt; } @end   // our own mapping of the caller's pages (nvmtl_host_alias)   // the caller's pages behind _hostPtr were unmapped (nvmtl_host_readable)
 @interface NVMTLTexture () { @public uint32_t _purge; } @end
 @interface NVMTLHeap () { @public uint32_t _purge; } @end
 #include <os/lock.h>

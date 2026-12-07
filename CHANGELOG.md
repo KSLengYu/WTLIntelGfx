@@ -2,6 +2,31 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
+## Fork v0.1 — Arrow Lake-HX (`8086:7D67`, 2026-12-06，基于上游 / based on `137618a`)
+
+- **版本与默认配置 / Components & Defaults**：`XeGfxAccel 0.9.13`（`debug.nvaccel_xeflip_scaler=0`、`debug.nvaccel_xeflip_async_worker=1`、`debug.nvaccel_xeflip_threads=16`）+ `XeGfxIntelFB 0.10.16` + `NVMTLDriver`（`-O2` 编译），运行于上游 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.1` 之上。
+- **测试平台 / Test Hardware**：Lenovo Legion 5 Pro 2025（Core Ultra 7 255HX，Arrow Lake-HX iGPU `8086:7D67`）、三星 OLED `ATNA60HS01-0` `2560×1600 @ 165 Hz`（系统运行 `1920×1200` HiDPI = 渲染 `3840×2400` 缩放至 `2560×1600`）、macOS `26.7.3`（`25G342`）。
+
+### 改动摘要 / Changes
+- **`XeGfxAccel 0.9.13`**（`kexts/XeGfxAccel/accel/`）：单一常驻异步翻页内核线程（`nvXeFlipAsyncWorkerMain`，完整 `retain`/`release` 与 `gXfLock` 串行化 `iopMapSurface`）；SWAR 3:2 缩放核提取共用子表达式 + 预取 + 64B 顺序 `movntiq` 写回（默认 16 线程）；GGTT 槽位扩至 `40 MiB`（`0x02800000u`）与硬件缩放异步路径就绪（默认保持 `scaler=0`）。
+- **`XeGfxIntelFB 0.10.16`**（`kexts/XeGfxIntelFB/`）：OLED eDP DPCD AUX nits 调光（`4–500 nits`、`XeGfxBacklight` on `APP0002`）、16:10 HiDPI 缩放模式/指针坐标同步与 Pipe A VBL 中断。
+- **`NVMTLDriver`**（`plugin/`、`build/build_plugin.sh`）：跨队列严格提交顺序 + 单在途 `hostCopy`（`NVMTLEventSync.m`）；`_hostRO` 跳过只读缓冲 `memcpy`；`xe-live` 降频轮询；`__builtin_ctzll` 位扫描与紧凑栈索引；IOSurface 静态格式缓存；为 `WindowServer` 禁用 `g_mutable` 与新增 `g_set_freelist`（2048 集复用池）；`-O2` 编译（保留 `watchthelight` / `NullMoth` / `samwu07` / `jxy333967` 上游与社区补丁基础）。
+
+### 实测与性能数据 / Measured Verification & Telemetry (2026-12-06)
+- **视觉问题修复验证 / Visual Fixes**：锁屏界面输入密码圆点卡顿/丢失、高速拖拽窗口切片残影均已在真机完全解决（Lock Screen password input lag and fast window-drag slicing/ghosting both verified resolved）。
+- **异步翻页实测（3 秒 `drag_bench`，`1920×1200` HiDPI 空载桌面，`scaler=0`） / Async Flip Drag Benchmark**：
+  - **不透明窗口拖窗 (`opaque 3s`, `async_worker=1`)**：实际屏幕翻页 **`104.5 FPS`**（3.004 秒内完成 `flips=314`、`async_flips=314`、`validate=314`、`perform=314`、`surf_waits=314`，应用端 `move_fps=159.80`、`dl_hz=164.46`）。
+  - **毛玻璃半透明拖窗 (`blur 3s`, `NSVisualEffectView`, `async_worker=1`)**：实际屏幕翻页 **`88.9 FPS`**（3.002 秒内 `flips=267`、`async_flips=267`、`move_fps=162.88`）。
+- **`async_worker` 开关 A/B 对比 (`opaque 3s`) / `async_worker` A/B Delta**：
+  - **`+26%` 翻页帧率提升**：`async_worker=0`（同步）为 `249` 次翻页（**`82.9 FPS`**，`scale_us=1545`）→ `async_worker=1`（异步）为 `314` 次翻页（**`104.5 FPS`**）。
+- **稳定性与零丢帧 / Drop & Timeout Counters**：
+  - 全部拖窗基准实测 **`drop=0`**、**`timeouts=0`**、**`iop_fail=0`**（日常解锁累计 `125,882` 次异步翻页下同样保持 `async_drop=0`、`iop_fail=0`）。
+- **硬件平面缩放（`debug.nvaccel_xeflip_scaler=1`）A/B 对比 / HW Plane Scaler A/B**：
+  - **与 CPU 16 线程缩放帧率无差异 / No FPS difference**：`scaler=1` 下 `opaque 3s` 为 `280` 次翻页（**`93.3 FPS`**，`copied=0`，`flip_us=3 us`）、`blur 3s` 为 `269` 次翻页（**`89.5 FPS`**）；同条件下 `scaler=0` 为 `285` 次（**`94.9 FPS`**）/ `267` 次（**`88.9 FPS`**）。因 `scaler=1` 在 `3840×2400 -> 2560×1600 @ 165 Hz` 下移动窗口会引发黑屏且字体失真，故保持 `debug.nvaccel_xeflip_scaler=0` 为默认安全值。
+- **`WindowServer` CPU 采样分析 / CPU Sample**：
+  - 启用 `g_mutable=0`（仅 `WindowServer`）+ `g_set_freelist` 后，锁屏空载 `WindowServer` 2 秒采样中的 `anv_AllocateDescriptorSets`、`_platform_bzero` 与 `anv_descriptor_set_write.cold.1` 均降至 `0` 次采样（锁屏 CPU `28.1% -> 8.4%`）；高负载拖拽期间 `WindowServer` 仍占用约 `66.9%` CPU，后续瓶颈集中在每 Draw 描述符集写入与批缓冲分配。
+
+---
 ## Unreleased (plugin, booted: N-384, 2026-11-26)
 
 - Metal plugin: a texture barrier now refreshes the self-read snapshot. The finding is jxy333967's

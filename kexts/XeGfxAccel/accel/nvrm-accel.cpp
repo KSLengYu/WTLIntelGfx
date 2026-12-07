@@ -12,6 +12,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #ifdef NMX_XEGFX
 #include <IOKit/graphics/IOFramebuffer.h>   // the boot framebuffer's aperture and mode
@@ -89,6 +90,7 @@ static void nvaccelInstallSysctl(void);
 #ifdef NMX_XEGFX
 extern SInt64 gCntPipeInit;
 static void nvXeTraceStart(void);
+static void nvXeFlipShutdown(void);   // <xeflip>
 #endif
 static int gNvAccelArmed = 0;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
@@ -222,6 +224,7 @@ class IOAccelNVRMCarrier : public IOService {
 OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 
 #ifdef NMX_XEGFX
+static IOReturn nvXeWsMark(IOExternalMethodArguments *a);   // <wsmark> selector 1 below
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
 class IOAccelXeGfxDRMClient : public IOUserClient {
@@ -231,6 +234,7 @@ public:
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
         static IOService *res;
+        if (sel == 1) return nvXeWsMark(a);   // <wsmark>
         if (sel != 0 || a->scalarInputCount != 3 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
         if (!res) { OSDictionary *m = serviceMatching("XeGfxResident"); if (m) res = waitForMatchingService(m, 1000ULL * 1000 * 1000); }
         if (!res) return kIOReturnNotAttached;
@@ -665,9 +669,10 @@ public:
             return kIOReturnSuccess;
         }
         IODisplayModeID mode = 0; IOIndex depth = 0; IOPixelInformation pi = {};
-        if (ifb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess ||
+        if ((ifb->getStartupDisplayMode(&mode, &depth) != kIOReturnSuccess &&
+             ifb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess) ||
             ifb->getPixelInformation(mode, depth, kIOFBSystemAperture, &pi) != kIOReturnSuccess) {
-            ALOG("boot framebuffer %s: no current mode / pixel information", ifb->getName());
+            ALOG("boot framebuffer %s: no startup/current mode / pixel information", ifb->getName());
             return kIOReturnNotReady;
         }
         if (!fBootFBMap) {
@@ -678,14 +683,22 @@ public:
             mem->release();
             if (!fBootFBMap) { ALOG("boot framebuffer %s: aperture map failed", ifb->getName()); return kIOReturnNoMemory; }
         }
+        const uint64_t mapLen = fBootFBMap->getLength();
+        if (!pi.activeWidth || !pi.activeHeight || pi.bytesPerRow < 4u * pi.activeWidth ||
+            (uint64_t)pi.activeHeight * pi.bytesPerRow > mapLen) {
+            ALOG("boot framebuffer %s: mode %d geometry %ux%u pitch %u exceeds aperture %llu bytes",
+                 ifb->getName(), (int)mode, (unsigned)pi.activeWidth, (unsigned)pi.activeHeight,
+                 (unsigned)pi.bytesPerRow, (unsigned long long)mapLen);
+            return kIOReturnOverrun;
+        }
         r->kva = (void *)fBootFBMap->getVirtualAddress();
         // the aperture's real address: the family wants a scanout resource on the pipe before it marks it active and
         // sends transactions (N-253: phys 0 = CPU-only, no resource, pipe never active, no frames)
         r->phys = fBootFBPhys;
         r->width = pi.activeWidth; r->height = pi.activeHeight; r->pitch = pi.bytesPerRow;
-        r->actualSize = fBootFBMap->getLength(); r->size = r->actualSize;
-        ALOG("boot framebuffer %s: %u x %u pitch %u, %llu bytes at %p (CPU copy target)", ifb->getName(), r->width,
-             r->height, r->pitch, (unsigned long long)r->actualSize, r->kva);
+        r->actualSize = mapLen; r->size = r->actualSize;
+        ALOG("boot framebuffer %s: mode %d %u x %u pitch %u, %llu bytes at %p (CPU copy target)", ifb->getName(), (int)mode,
+             r->width, r->height, r->pitch, (unsigned long long)r->actualSize, r->kva);
         fBootDesc.kva = r->kva; fBootDesc.phys = r->phys; fBootDesc.width = r->width; fBootDesc.height = r->height;
         fBootDesc.pitch = r->pitch; fBootDesc.actualSize = r->actualSize; fBootDesc.size = r->size;
         fBootDescOK = r->kva && r->pitch && r->height;
@@ -809,10 +822,12 @@ public:
             }
             ALOG("%s display device %04x:%04x class %02x.%02x - claiming", kind, ven, dev, cls, sub);
         }
-        return IOGraphicsAccelerator2::probe(provider, score);
+        IOService *pr = IOGraphicsAccelerator2::probe(provider, score);
+        ALOG("probe(%s): super->probe -> %p score %d", provider ? provider->getName() : "?", pr, score ? (int)*score : 0);
+        return pr;
     }
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        { if (nvrm_driver_off()) return false; }
+        { if (nvrm_driver_off()) { ALOG("start(%s): nvrm_driver_off() returned true", provider ? provider->getName() : "?"); return false; } }
 #ifdef NMX_ACCEL
         // NMXGPU decides which AMD/Intel GPUs are driven (nmxamd=1 / nmxintel=1 / nullmoth-gpu); this accelerator only
         // starts on a device it has claimed, so a GPU macOS drives itself never gets a second accelerator
@@ -995,6 +1010,9 @@ public:
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         ALOG("stop");
         stopTemperature();
+#ifdef NMX_XEGFX
+        nvXeFlipShutdown();   // <xeflip> boot framebuffer back on the panel, surfaces let go
+#endif
         IOGraphicsAccelerator2::stop(provider);
     }
     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
@@ -1276,8 +1294,16 @@ void NVDisplayPipe::iopDropSources()
     }
 }
 
+#ifdef NMX_XEGFX
+static bool nvXeFlipAsyncBusy(const void *pipe);
+static void nvXeFlipAsyncDrain(void);
+#else
+static inline bool nvXeFlipAsyncBusy(const void *) { return false; }
+static inline void nvXeFlipAsyncDrain(void) {}
+#endif
 void NVDisplayPipe::free()
 {
+    nvXeFlipAsyncDrain();
     iopDropSources();
     IOAccelLegacyDisplayPipe::free();
 }
@@ -1316,7 +1342,7 @@ static bool nvAccelIopAsyncBusy(const void *pipe);
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     NVPIPE_CNT(gCntPipeComplete);
-    return gNvIop != 0 && !nvAccelIopAsyncBusy(this);
+    return gNvIop != 0 && !nvAccelIopAsyncBusy(this) && !nvXeFlipAsyncBusy(this);
 }
 
 static void nvAccelSurfScanoutSync(IOSurface *s);
@@ -1361,6 +1387,12 @@ static void nvXeIopClflush(const volatile void *p, size_t n)
 {
     for (uintptr_t a = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; a < e; a += 64) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
     __asm__ volatile("mfence" ::: "memory");
+}
+static void nvXeIopClflushOpt(const volatile void *p, size_t n)
+{
+    for (uintptr_t a = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; a < e; a += 64)
+        __asm__ volatile("clflushopt (%0)" :: "r"(a) : "memory");
+    __asm__ volatile("sfence" ::: "memory");
 }
 static void nvXeIopCapture(const volatile unsigned *d, unsigned dpr, unsigned w, unsigned h, int when)
 {
@@ -1526,7 +1558,309 @@ static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
     gIopVblWaitUs = (int)nvXeUs(t0);
     return true;
 }
+// Pure-integer 64-bit SWAR anti-aliased downscaler (zero FPU/SSE): fused single-pass 3:2 area-box filter
+// with optional 64-bit GPR non-temporal stores (movntiq) and persistent multi-thread slice pool.
+static inline unsigned nvXePack32(uint64_t rb, unsigned g)
+{
+    uint64_t rbv = (rb * 7282ULL + 0x0000800000008000ULL) >> 16;
+    unsigned gv  = (unsigned)((g * 7282u + 32768u) >> 16);
+    return 0xff000000u | (unsigned)((rbv >> 16) & 0x00ff0000u) | (gv << 8) | (unsigned)(rbv & 0xffu);
+}
+static inline void nvXeStore64NT(volatile unsigned int *dp, uint64_t val)
+{
+    __asm__ volatile("movntiq %1, (%0)" :: "r"(dp), "r"(val) : "memory");
+}
+struct XfScaleJob {
+    unsigned int *dst;
+    const unsigned int *src;
+    unsigned dstW, dstH, dpr;
+    unsigned srcW, srcH, spr;
+    int flushMode;   // 0=movntiq+sfence, 1=WB+clflushopt+sfence, >=2=WB+clflush+mfence, <0=normal+sfence (BAR2)
+    int nThreads;
+};
+static void nvXeScaleRows(const XfScaleJob *job, unsigned y0, unsigned y1)
+{
+    unsigned int *const dst = job->dst;
+    const unsigned int *const src = job->src;
+    const unsigned dstW = job->dstW, dstH = job->dstH, dpr = job->dpr;
+    const unsigned srcW = job->srcW, srcH = job->srcH, spr = job->spr;
+    const int flushMode = job->flushMode;
+    const bool useNT = (flushMode == 0);
+    if (!dst || !src || !dstW || !dstH || !srcW || !srcH || y0 >= y1 || y1 > dstH) return;
+
+    if (srcW == dstW && srcH == dstH) {
+        for (unsigned y = y0; y < y1; y++) {
+            const unsigned int *sp = src + (size_t)y * spr;
+            unsigned int *dp = dst + (size_t)y * dpr;
+            if (useNT && (dstW & 1u) == 0) {
+                for (unsigned x = 0; x < dstW; x += 2) {
+                    uint64_t q = ((uint64_t)sp[x + 1] << 32) | (uint64_t)sp[x];
+                    nvXeStore64NT(dp + x, q);
+                }
+            } else {
+                memcpy(dp, sp, (size_t)dstW * 4u);
+            }
+        }
+    } else if ((dstW & 1u) == 0 && (dstH & 1u) == 0 && srcW * 2u == dstW * 3u && srcH * 2u == dstH * 3u) {
+        // Fused single-pass 3:2 box filter: reads r0/r1/r2 once per 2-row stripe, buffers 64B cache lines for sequential WC NT stores
+        auto rb = [](unsigned int p) -> uint64_t {
+            return (((uint64_t)(p & 0x00ff0000u) << 16) | (uint64_t)(p & 0x000000ffu));
+        };
+        auto gg = [](unsigned int p) -> unsigned { return (p >> 8) & 0xffu; };
+        const unsigned ye = y1 & ~1u;
+        const unsigned bulkEnd = dstW & ~15u;
+        for (unsigned by = (y0 & ~1u), sy = (by >> 1) * 3u; by < ye; by += 2, sy += 3) {
+            const unsigned int *r0 = src + (size_t)sy * spr;
+            const unsigned int *r1 = r0 + spr;
+            const unsigned int *r2 = r1 + spr;
+            unsigned int *d0 = dst + (size_t)by * dpr;
+            unsigned int *d1 = d0 + dpr;
+            unsigned bx = 0, sx = 0;
+            for (; bx < bulkEnd; bx += 16, sx += 24) {
+                __builtin_prefetch(r0 + sx + 48, 0, 0);
+                __builtin_prefetch(r1 + sx + 48, 0, 0);
+                __builtin_prefetch(r2 + sx + 48, 0, 0);
+                uint64_t b0[8], b1[8];
+                for (unsigned k = 0; k < 8; k++) {
+                    const unsigned tx = sx + k * 3u;
+                    const unsigned int p00 = r0[tx], p01 = r0[tx + 1], p02 = r0[tx + 2];
+                    const unsigned int p10 = r1[tx], p11 = r1[tx + 1], p12 = r1[tx + 2];
+                    const unsigned int p20 = r2[tx], p21 = r2[tx + 1], p22 = r2[tx + 2];
+                    const uint64_t rb11 = rb(p11);
+                    const uint64_t c01 = (rb(p01) << 1) + rb11, c21 = (rb(p21) << 1) + rb11;
+                    const uint64_t c10 = rb(p10) << 1, c12 = rb(p12) << 1;
+                    const unsigned g11 = gg(p11);
+                    const unsigned gc01 = (gg(p01) << 1) + g11, gc21 = (gg(p21) << 1) + g11;
+                    const unsigned gc10 = gg(p10) << 1, gc12 = gg(p12) << 1;
+                    const unsigned o00 = nvXePack32((rb(p00) << 2) + c01 + c10, (gg(p00) << 2) + gc01 + gc10);
+                    const unsigned o01 = nvXePack32((rb(p02) << 2) + c01 + c12, (gg(p02) << 2) + gc01 + gc12);
+                    const unsigned o10 = nvXePack32((rb(p20) << 2) + c21 + c10, (gg(p20) << 2) + gc21 + gc10);
+                    const unsigned o11 = nvXePack32((rb(p22) << 2) + c21 + c12, (gg(p22) << 2) + gc21 + gc12);
+                    b0[k] = ((uint64_t)o01 << 32) | (uint64_t)o00;
+                    b1[k] = ((uint64_t)o11 << 32) | (uint64_t)o10;
+                }
+                if (useNT) {
+                    unsigned int *dst0 = d0 + bx;
+                    for (unsigned k = 0; k < 8; k++) nvXeStore64NT(dst0 + k * 2u, b0[k]);
+                    unsigned int *dst1 = d1 + bx;
+                    for (unsigned k = 0; k < 8; k++) nvXeStore64NT(dst1 + k * 2u, b1[k]);
+                } else {
+                    uint64_t *dst0 = (uint64_t *)(d0 + bx);
+                    for (unsigned k = 0; k < 8; k++) dst0[k] = b0[k];
+                    uint64_t *dst1 = (uint64_t *)(d1 + bx);
+                    for (unsigned k = 0; k < 8; k++) dst1[k] = b1[k];
+                }
+            }
+            for (; bx < dstW; bx += 2, sx += 3) {
+                const unsigned int p00 = r0[sx], p01 = r0[sx + 1], p02 = r0[sx + 2];
+                const unsigned int p10 = r1[sx], p11 = r1[sx + 1], p12 = r1[sx + 2];
+                const unsigned int p20 = r2[sx], p21 = r2[sx + 1], p22 = r2[sx + 2];
+                const uint64_t rb11 = rb(p11);
+                const uint64_t c01 = (rb(p01) << 1) + rb11, c21 = (rb(p21) << 1) + rb11;
+                const uint64_t c10 = rb(p10) << 1, c12 = rb(p12) << 1;
+                const unsigned g11 = gg(p11);
+                const unsigned gc01 = (gg(p01) << 1) + g11, gc21 = (gg(p21) << 1) + g11;
+                const unsigned gc10 = gg(p10) << 1, gc12 = gg(p12) << 1;
+                const unsigned o00 = nvXePack32((rb(p00) << 2) + c01 + c10, (gg(p00) << 2) + gc01 + gc10);
+                const unsigned o01 = nvXePack32((rb(p02) << 2) + c01 + c12, (gg(p02) << 2) + gc01 + gc12);
+                const unsigned o10 = nvXePack32((rb(p20) << 2) + c21 + c10, (gg(p20) << 2) + gc21 + gc10);
+                const unsigned o11 = nvXePack32((rb(p22) << 2) + c21 + c12, (gg(p22) << 2) + gc21 + gc12);
+                const uint64_t q0 = ((uint64_t)o01 << 32) | (uint64_t)o00;
+                const uint64_t q1 = ((uint64_t)o11 << 32) | (uint64_t)o10;
+                if (useNT) {
+                    nvXeStore64NT(d0 + bx, q0);
+                    nvXeStore64NT(d1 + bx, q1);
+                } else {
+                    *(uint64_t *)(d0 + bx) = q0;
+                    *(uint64_t *)(d1 + bx) = q1;
+                }
+            }
+        }
+    } else if (srcW < 2u || srcH < 2u || dstW < 2u || dstH < 2u || dstW > 4096u) {
+        for (unsigned y = y0; y < y1; y++) {
+            unsigned sy = (unsigned)(((uint64_t)y * srcH) / dstH);
+            if (sy >= srcH) sy = srcH - 1u;
+            const unsigned int *sp = src + (size_t)sy * spr;
+            unsigned int *dp = dst + (size_t)y * dpr;
+            unsigned x = 0;
+            if (useNT && (dstW & 1u) == 0) {
+                for (; x < dstW; x += 2) {
+                    unsigned sx0 = (unsigned)(((uint64_t)x * srcW) / dstW); if (sx0 >= srcW) sx0 = srcW - 1u;
+                    unsigned sx1 = (unsigned)(((uint64_t)(x + 1u) * srcW) / dstW); if (sx1 >= srcW) sx1 = srcW - 1u;
+                    nvXeStore64NT(dp + x, ((uint64_t)sp[sx1] << 32) | (uint64_t)sp[sx0]);
+                }
+            } else {
+                for (; x < dstW; x++) {
+                    unsigned sx = (unsigned)(((uint64_t)x * srcW) / dstW);
+                    if (sx >= srcW) sx = srcW - 1u;
+                    dp[x] = sp[sx];
+                }
+            }
+        }
+    } else {
+        const uint64_t xstep = (((uint64_t)(srcW - 1u)) << 32) / (dstW - 1u);
+        const uint64_t ystep = (((uint64_t)(srcH - 1u)) << 32) / (dstH - 1u);
+        uint64_t yacc = (uint64_t)y0 * ystep;
+        for (unsigned y = y0; y < y1; y++, yacc += ystep) {
+            unsigned sy = (unsigned)(yacc >> 32);
+            unsigned wy = (unsigned)((yacc >> 24) & 0xffu);
+            if (sy >= srcH - 1u) { sy = srcH - 2u; wy = 256u; }
+            const unsigned iy = 256u - wy;
+            const unsigned int *r0 = src + (size_t)sy * spr;
+            const unsigned int *r1 = r0 + spr;
+            unsigned int *dp = dst + (size_t)y * dpr;
+            uint64_t xacc = 0;
+            if (useNT && (dstW & 1u) == 0) {
+                for (unsigned x = 0; x < dstW; x += 2) {
+                    unsigned out2[2];
+                    for (int k = 0; k < 2; k++, xacc += xstep) {
+                        unsigned sx = (unsigned)(xacc >> 32);
+                        unsigned wx = (unsigned)((xacc >> 24) & 0xffu);
+                        if (sx >= srcW - 1u) { sx = srcW - 2u; wx = 256u; }
+                        const unsigned ix = 256u - wx;
+                        const unsigned int p00 = r0[sx], p01 = r0[sx + 1u], p10 = r1[sx], p11 = r1[sx + 1u];
+                        const unsigned w00 = ix * iy, w01 = wx * iy, w10 = ix * wy, w11 = wx * wy;
+                        const uint64_t rb =
+                            (((uint64_t)(p00 & 0x00ff0000u) << 16) | (p00 & 0xffu)) * w00 +
+                            (((uint64_t)(p01 & 0x00ff0000u) << 16) | (p01 & 0xffu)) * w01 +
+                            (((uint64_t)(p10 & 0x00ff0000u) << 16) | (p10 & 0xffu)) * w10 +
+                            (((uint64_t)(p11 & 0x00ff0000u) << 16) | (p11 & 0xffu)) * w11 +
+                            0x0000800000008000ULL;
+                        const unsigned g =
+                            ((p00 >> 8) & 0xffu) * w00 + ((p01 >> 8) & 0xffu) * w01 +
+                            ((p10 >> 8) & 0xffu) * w10 + ((p11 >> 8) & 0xffu) * w11 + 32768u;
+                        out2[k] = 0xff000000u | (unsigned)((rb >> 32) & 0x00ff0000u) | ((g >> 8) & 0xff00u) | (unsigned)((rb >> 16) & 0xffu);
+                    }
+                    nvXeStore64NT(dp + x, ((uint64_t)out2[1] << 32) | (uint64_t)out2[0]);
+                }
+            } else {
+                for (unsigned x = 0; x < dstW; x++, xacc += xstep) {
+                    unsigned sx = (unsigned)(xacc >> 32);
+                    unsigned wx = (unsigned)((xacc >> 24) & 0xffu);
+                    if (sx >= srcW - 1u) { sx = srcW - 2u; wx = 256u; }
+                    const unsigned ix = 256u - wx;
+                    const unsigned int p00 = r0[sx], p01 = r0[sx + 1u], p10 = r1[sx], p11 = r1[sx + 1u];
+                    const unsigned w00 = ix * iy, w01 = wx * iy, w10 = ix * wy, w11 = wx * wy;
+                    const uint64_t rb =
+                        (((uint64_t)(p00 & 0x00ff0000u) << 16) | (p00 & 0xffu)) * w00 +
+                        (((uint64_t)(p01 & 0x00ff0000u) << 16) | (p01 & 0xffu)) * w01 +
+                        (((uint64_t)(p10 & 0x00ff0000u) << 16) | (p10 & 0xffu)) * w10 +
+                        (((uint64_t)(p11 & 0x00ff0000u) << 16) | (p11 & 0xffu)) * w11 +
+                        0x0000800000008000ULL;
+                    const unsigned g =
+                        ((p00 >> 8) & 0xffu) * w00 + ((p01 >> 8) & 0xffu) * w01 +
+                        ((p10 >> 8) & 0xffu) * w10 + ((p11 >> 8) & 0xffu) * w11 + 32768u;
+                    dp[x] = 0xff000000u | (unsigned)((rb >> 32) & 0x00ff0000u) | ((g >> 8) & 0xff00u) | (unsigned)((rb >> 16) & 0xffu);
+                }
+            }
+        }
+    }
+
+    if (flushMode == 1) nvXeIopClflushOpt(dst + (size_t)y0 * dpr, (size_t)(y1 - y0) * dpr * 4u);
+    else if (flushMode >= 2) nvXeIopClflush(dst + (size_t)y0 * dpr, (size_t)(y1 - y0) * dpr * 4u);
+    else __asm__ volatile("sfence" ::: "memory");
+}
+
+static const int kXfMaxWorkers = 15;
+static IOLock *gXfPoolLock = nullptr;
+static XfScaleJob gXfJob = {};
+static volatile SInt32 gXfJobGen = 0;
+static volatile SInt32 gXfJobDone = 0;
+static int gXfWorkersStarted = 0;
+
+static void xfScaleSliceBounds(unsigned dstH, int nThreads, int tid, unsigned *y0, unsigned *y1)
+{
+    if (tid < 0 || tid >= nThreads) { *y0 = 0; *y1 = 0; return; }
+    const unsigned pairs = dstH >> 1;
+    const unsigned p0 = (unsigned)(((uint64_t)tid * pairs) / (uint64_t)nThreads);
+    const unsigned p1 = (unsigned)(((uint64_t)(tid + 1) * pairs) / (uint64_t)nThreads);
+    *y0 = (tid == 0) ? 0u : (p0 << 1);
+    *y1 = (tid + 1 == nThreads) ? dstH : (p1 << 1);
+}
+static void xfScaleWorkerMain(void *arg, wait_result_t)
+{
+    const int wid = (int)(uintptr_t)arg;
+    SInt32 seen = 0;
+    for (;;) {
+        IOLockLock(gXfPoolLock);
+        while (gXfJobGen == seen) IOLockSleep(gXfPoolLock, (void *)&gXfJobGen, THREAD_UNINT);
+        const XfScaleJob local = gXfJob;
+        seen = gXfJobGen;
+        IOLockUnlock(gXfPoolLock);
+        if (wid > 0 && wid < local.nThreads) {
+            unsigned y0 = 0, y1 = 0;
+            xfScaleSliceBounds(local.dstH, local.nThreads, wid, &y0, &y1);
+            nvXeScaleRows(&local, y0, y1);
+        }
+        __sync_synchronize();
+        OSIncrementAtomic((volatile SInt32 *)&gXfJobDone);
+    }
+}
+static bool xfEnsureScaleWorkers(void)
+{
+    if (!gXfPoolLock) {
+        IOLock *l = IOLockAlloc();
+        if (!l) return false;
+        if (!OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXfPoolLock)) IOLockFree(l);
+    }
+    while (gXfWorkersStarted < kXfMaxWorkers) {
+        const int wid = gXfWorkersStarted + 1;
+        thread_t th = nullptr;
+        if (kernel_thread_start(xfScaleWorkerMain, (void *)(uintptr_t)wid, &th) != KERN_SUCCESS || !th) break;
+        thread_deallocate(th);
+        gXfWorkersStarted = wid;
+    }
+    return gXfWorkersStarted > 0;
+}
+// Called under gXfLock (non-reentrant across threads for xeflip) or with nThreads=1
+static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, unsigned dpr,
+                              const unsigned int *src, unsigned srcW, unsigned srcH, unsigned spr,
+                              int flushMode, int reqThreads)
+{
+    int nThreads = reqThreads < 1 ? 1 : (reqThreads > (kXfMaxWorkers + 1) ? (kXfMaxWorkers + 1) : reqThreads);
+    if (dstH < 64u) nThreads = 1;
+    XfScaleJob job = { dst, src, dstW, dstH, dpr, srcW, srcH, spr, flushMode, nThreads };
+    if (nThreads <= 1 || !xfEnsureScaleWorkers()) {
+        job.nThreads = 1;
+        nvXeScaleRows(&job, 0, dstH);
+        return;
+    }
+    const int avail = 1 + gXfWorkersStarted;
+    if (job.nThreads > avail) job.nThreads = avail;
+    const int expectDone = gXfWorkersStarted;
+
+    IOLockLock(gXfPoolLock);
+    gXfJob = job;
+    gXfJobDone = 0;
+    __sync_synchronize();
+    gXfJobGen++;
+    IOLockWakeup(gXfPoolLock, (void *)&gXfJobGen, false);
+    IOLockUnlock(gXfPoolLock);
+
+    unsigned y0 = 0, y1 = 0;
+    xfScaleSliceBounds(dstH, job.nThreads, 0, &y0, &y1);
+    nvXeScaleRows(&job, y0, y1);
+
+    const uint64_t t0 = mach_absolute_time();
+    while (gXfJobDone < expectDone) {
+        const uint64_t us = nvXeUs(t0);
+        if (us < 200) __asm__ volatile("pause" ::: "memory");
+        else if (us < 2000) IODelay(1);
+        else IOSleep(1);
+    }
+    __sync_synchronize();
+}
+static void nvXeScaleBGRA(unsigned int *dst, unsigned dstW, unsigned dstH, unsigned dpr,
+                          const unsigned int *src, unsigned srcW, unsigned srcH, unsigned spr)
+{
+    nvXeScaleDispatch(dst, dstW, dstH, dpr, src, srcW, srcH, spr, -1, 1);
+}
+extern "C" { void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg); }
+#include "xeflip_glue.inc"   // <xeflip> zero-copy scan-out on the Intel panel
 // </wtl>
+#endif
+#ifndef XEFLIP_TRY
+#define XEFLIP_TRY(a, fb, head, s, pipe) false
 #endif
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
@@ -1565,7 +1899,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && nvAccelIopFlip(fb, head, s, this)) {
+    } else if (s && (XEFLIP_TRY(a, fb, head, s, this) || nvAccelIopFlip(fb, head, s, this))) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s) {
@@ -1595,14 +1929,30 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     q.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&q, fb);
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
-    if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
+    const bool doScale = (w != q.width || h != q.height);
+#ifdef NMX_XEGFX
+    if (doScale && (head != 4 || q.pitch < 4u * q.width))
+#else
+    if (doScale)
+#endif
+        NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
+    if (q.actualSize && (uint64_t)q.height * q.pitch > q.actualSize)
+        NVIOP_FAIL(kIOReturnOverrun, "boot scanout %ux%u pitch %u exceeds aperture %llu bytes", q.width, q.height, q.pitch, (unsigned long long)q.actualSize);
 
     nvAccelIopHome(fb, head);
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
 #ifdef NMX_XEGFX
-    if (head == 4 && gIopVblSync) {
+    if (doScale && head == 4) {
+        if (gIopVblSync) OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, q.height) ? &gCntIopVblHit : &gCntIopVblMiss);
+        const uint64_t t0 = mach_absolute_time();
+        if (gIopClflush) nvXeIopClflush(src, (size_t)h * pitch);
+        nvXeScaleBGRA((unsigned int *)d, q.width, q.height, dpr, (const unsigned int *)src, w, h, spr);
+        __asm__ __volatile__("sfence" ::: "memory");
+        gIopCopyUs = (int)nvXeUs(t0);
+        if (gIopCopyUs > gIopCopyUsMax) gIopCopyUsMax = gIopCopyUs;
+    } else if (head == 4 && gIopVblSync) {
         nvXeIopCapture(d, dpr, w, h, 2);
         OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, h) ? &gCntIopVblHit : &gCntIopVblMiss);
         nvXeIopCapture(d, dpr, w, h, 3);   // anything written into the panel during the vblank (a kernel cursor) shows here
@@ -1622,6 +1972,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
+#ifdef NMX_XEGFX
+    if (head == 4) nvXeFlipHome();   // <xeflip> the frame just copied is in the boot framebuffer: show that again
+#endif
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -1656,9 +2009,15 @@ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
         a->setProperty("IOAccelDisplayPipeCapabilities", caps);
         caps->release();
         gNvIop = 1;
+#ifdef NMX_XEGFX
+        if (a->fPCI) a->fPCI->setProperty("xegfx-iop-armed", kOSBooleanTrue);
+#endif
         ALOG("iop: debug.nvaccel_iop=1 -- capabilities published, transaction hooks OPEN");
     } else {
         gNvIop = 0;
+#ifdef NMX_XEGFX
+        if (a->fPCI) a->fPCI->removeProperty("xegfx-iop-armed");
+#endif
         a->removeProperty("IOAccelDisplayPipeCapabilities");
         ALOG("iop: debug.nvaccel_iop=0 -- capabilities removed, transaction hooks answer as the base class");
     }
@@ -1756,6 +2115,28 @@ static int    gIopAsync = 1;
 static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
+// <wsmark> 0.9.5 diagnostics. 2026-11-03 14:55: with the plugin's 'XGDR' marks, 305 swaps timed out waiting for a ready
+// mark and the Dock vanished. A late completion shows as a ready mark for a surface whose timeout already cleared it
+// (ready_late close to timeouts); a hold the plugin never releases shows as timeouts piling up on one surface with no
+// late ready marks. debug.nvaccel_surface_gpu_timeout_ids: the surfaces timed out on, with counts.
+static SInt64 gCntSurfPend, gCntSurfReady, gCntSurfReadyLate;
+struct NVSurfTo { unsigned int id, n; };
+static NVSurfTo gSurfTo[8];
+static char gSurfToStr[200] = "none";
+static unsigned gSurfToLogged, gSurfLateLogged;
+static void nvSurfToNote(unsigned int id)   // surface lock held
+{
+    unsigned i = 0, low = 0;
+    while (i < 8 && gSurfTo[i].id != id) i++;
+    if (i == 8) {
+        for (unsigned j = 1; j < 8; j++) if (gSurfTo[j].n < gSurfTo[low].n) low = j;
+        i = low; gSurfTo[i].id = id; gSurfTo[i].n = 0;
+    }
+    gSurfTo[i].n++;
+    int w = 0;
+    for (unsigned j = 0; j < 8 && w >= 0 && (unsigned)w < sizeof gSurfToStr; j++)
+        if (gSurfTo[j].id) w += snprintf(gSurfToStr + w, sizeof gSurfToStr - (size_t)w, "%s%#x x%u", w ? ", " : "", gSurfTo[j].id, gSurfTo[j].n);
+}
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
 struct NVSurfPending { unsigned int id; unsigned int seq; };
 static NVSurfPending gSurfPend[32];
@@ -1777,15 +2158,18 @@ static void nvSurfMark(unsigned int id, bool pending)
         if (slot == 32 && !gSurfPend[i].id) slot = i;
         if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
     }
+    bool late = false;
     if (pending) {
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
         IOLockWakeup(l, gSurfPend, false);
-    }
+    } else late = true;   // <wsmark> ready for a surface not pending: its timeout cleared it first (or a second ready)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
+    OSAddAtomic64(1, pending ? &gCntSurfPend : late ? &gCntSurfReadyLate : &gCntSurfReady);
+    if (late && gSurfLateLogged < 16) { gSurfLateLogged++; ALOG("surface marks: ready for surface %#x, which was not pending (after its timeout?) [%u/16]", id, gSurfLateLogged); }
 }
 static bool nvSurfWaitReady(unsigned int id)
 {
@@ -1799,7 +2183,7 @@ static bool nvSurfWaitReady(unsigned int id)
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; nvSurfToNote(id); break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -1809,6 +2193,11 @@ static bool nvSurfWaitReady(unsigned int id)
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
+    if (!ready && gSurfToLogged < 32) {
+        gSurfToLogged++;
+        ALOG("surface marks: no ready mark for surface %#x in %u ms, swapped anyway (pending %lld, ready %lld, late %lld) [%u/32]",
+             id, kSurfGpuWaitMs, (long long)gCntSurfPend, (long long)gCntSurfReady, (long long)gCntSurfReadyLate, gSurfToLogged);
+    }
     return ready;
 }
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
@@ -1817,6 +2206,11 @@ NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
+NVACCEL_CNT(nvaccel_surface_gpu_pend,       gCntSurfPend,      "pending marks (a WindowServer composite committed)");
+NVACCEL_CNT(nvaccel_surface_gpu_ready,      gCntSurfReady,     "ready marks that cleared a pending surface");
+NVACCEL_CNT(nvaccel_surface_gpu_ready_late, gCntSurfReadyLate, "ready marks for a surface no longer pending (after its timeout)");
+SYSCTL_STRING(_debug, OID_AUTO, nvaccel_surface_gpu_timeout_ids, CTLFLAG_RD | CTLFLAG_LOCKED, gSurfToStr, sizeof gSurfToStr,
+              "surfaces whose swap timed out waiting for a ready mark, with counts (8 most frequent)");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsync, 0, "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
@@ -1862,6 +2256,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
 #ifdef NMX_XEGFX
     nvXeVblSysctls();
+    nvXeFlipSysctls();   // <xeflip>
 #endif
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
@@ -1875,6 +2270,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_pend);     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_ready);   // <wsmark>
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_ready_late); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeout_ids);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
@@ -2095,6 +2492,24 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
     return 0;
 }
+#ifdef NMX_XEGFX
+// <wsmark> WindowServer's completion marks on the Intel GPU. NVK sends them through NVRM's surface escape; ANV exports
+// no nvmtl_nvk_surface_dirty, so the plugin kept WindowServer waiting for every composite to finish (2026-11-03 14:22:
+// 41 % of its main thread in waitUntilCompleted, the desktop at ~30 frames/s). The plugin now sends them on its 'XGDR'
+// connection, which WindowServer's sandbox already allows (ANV's DRM ioctls use it): selector 1, scalars (surface ID,
+// 1 pending / 0 ready) -> status, 0 = taken. Surface 0 is the plugin's probe. Same checks as the escape: WindowServer
+// only, nothing while debug.nvaccel_surface_gpu_on is 0.
+static IOReturn nvXeWsMark(IOExternalMethodArguments *a)
+{
+    if (a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+    struct NVRMSurfShareEsc e; bzero(&e, sizeof e);
+    e.version = NVRM_SURFSHARE_VERSION;
+    e.surfaceID = (unsigned int)a->scalarInput[0];
+    e.plane = NVRM_SS_PLANE_GPU_MARK | (a->scalarInput[1] ? 1u : 0u);
+    a->scalarOutput[0] = nvSurfGpuEscape(&e);
+    return kIOReturnSuccess;
+}
+#endif
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
     if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_GPU_MARK)) {

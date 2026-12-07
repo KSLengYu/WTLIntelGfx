@@ -21,10 +21,20 @@
     BOOL aheadEmpty;
     BOOL claimed;
     NSArray<NVMTLBuffer *> *copyInputs;
-    BOOL copyInputsPrepared, hasHostCopies;
+    BOOL copyInputsPrepared, hasHostCopies, hostCopyInflight;
 }
 @end
 static _Atomic unsigned gsub_inflight;
+static _Atomic unsigned gsub_hostcopy_inflight;
+static inline void nvmtl_hostcopy_release(NVMTLSubmissionPart *part) {
+    if (part && part->hostCopyInflight) {
+        part->hostCopyInflight = NO;
+        atomic_fetch_sub(&gsub_hostcopy_inflight, 1);
+    }
+}
+static BOOL nvmtl_commit_ahead_on(void);
+static BOOL nvmtl_gsub_ahead_on(void);
+static void nvmtl_ahead_kick(void);
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
@@ -117,7 +127,7 @@ static BOOL nvmtl_ws_surface_wait(void) {
 }
 // What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
 // VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
-@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; } @end
+@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; BOOL early; uint64_t t0; } @end
 @implementation NVMTLSurfaceHolds @end
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
@@ -206,6 +216,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
+    holds->t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // <wsmark> commit time, for the diagnostics in mark_ready
     if (holds->early) {
         NSMutableSet *dirtied = [NSMutableSet new];
         for (NVMTLSubmissionPart *part in cb->_parts) {
@@ -249,10 +260,97 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
     for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
     return publish;
 }
+// <wsmark> 2026-11-03 14:55, Intel: 305 swaps timed out (100 ms) waiting for a ready mark and the Dock vanished. How long
+// a composite takes from commit to its release here, and how many holds stay open: a late completion shows as slow
+// releases, a leaked hold as a count that only grows. One summary line every 5 s, the first 16 slow ones in full.
+static void nvmtl_ws_mark_diag(NVMTLSurfaceHolds *holds) {
+    static _Atomic uint64_t last, n, slow, worst;
+    static _Atomic unsigned slowLogged;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), dt = holds->t0 && now > holds->t0 ? now - holds->t0 : 0;
+    atomic_fetch_add(&n, 1);
+    for (uint64_t w = atomic_load(&worst); dt > w && !atomic_compare_exchange_weak(&worst, &w, dt); ) ;
+    if (dt > 50000000ull) {
+        atomic_fetch_add(&slow, 1);
+        if (atomic_fetch_add(&slowLogged, 1) < 16) {
+            NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
+            nvlog("WindowServer marks: composite released %llu ms after its commit, surfaces %s", dt / 1000000ull,
+                  [[ids componentsJoinedByString:@","] UTF8String] ?: "?");
+        }
+    }
+    uint64_t l = atomic_load(&last);
+    if (now - l < 5000000000ull || !atomic_compare_exchange_strong(&last, &l, now)) return;
+    unsigned open = 0, distinct = 0, top = 0; uint32_t topId = 0;
+    @synchronized (nvmtl_ws_lock()) {
+        for (NSNumber *k in nvmtl_ws_pending_holds) {
+            const unsigned c = (unsigned)[nvmtl_ws_pending_holds countForObject:k];
+            distinct++; open += c;
+            if (c > top) { top = c; topId = k.unsignedIntValue; }
+        }
+    }
+    nvlog("WindowServer marks: %llu composites, %llu over 50 ms, worst %llu ms; open holds %u on %u surface(s), most %u on %#x",
+          (unsigned long long)atomic_load(&n), (unsigned long long)atomic_load(&slow), (unsigned long long)(atomic_load(&worst) / 1000000ull),
+          open, distinct, top, topId);
+}
+// <wsmark> Where a WindowServer composite's time goes (2026-11-03 15:44: ~34 ms each, the ~30 frames/s cap): commit ->
+// the GPU starts (the plugin's own work and the queue ahead), the GPU's span over all parts (device timestamps on
+// CLOCK_UPTIME_RAW), the GPU's end -> this completion. A summary every 5 s, the first 8 composites over 50 ms in full.
+static void nvmtl_ws_frame_diag(NVMTLCommandBuffer *cb, double gs, double ge, NSUInteger parts, BOOL failed) {
+    static int ws = -1; if (ws < 0) ws = getprogname() && !strcmp(getprogname(), "WindowServer");
+    if (!ws || failed || !cb->_wsCommitNs) return;
+    static _Atomic uint64_t n, untimed, qSum, gSum, dSum, tSum, pSum, qMax, gMax, dMax, tMax, last;
+    static _Atomic unsigned logged;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c = cb->_wsCommitNs;
+    const uint64_t total = now > c ? (now - c) / 1000 : 0;   // us
+    atomic_fetch_add(&n, 1); atomic_fetch_add(&tSum, total); atomic_fetch_add(&pSum, parts);
+    for (uint64_t m = atomic_load(&tMax); total > m && !atomic_compare_exchange_weak(&tMax, &m, total); ) ;
+    uint64_t q = 0, g = 0, dn = 0;
+    if (gs > 0 && ge >= gs) {
+        const uint64_t a = (uint64_t)(gs * 1e9), b = (uint64_t)(ge * 1e9);
+        q = a > c ? (a - c) / 1000 : 0; g = (b - a) / 1000; dn = now > b ? (now - b) / 1000 : 0;
+        atomic_fetch_add(&qSum, q); atomic_fetch_add(&gSum, g); atomic_fetch_add(&dSum, dn);
+        for (uint64_t m = atomic_load(&qMax); q > m && !atomic_compare_exchange_weak(&qMax, &m, q); ) ;
+        for (uint64_t m = atomic_load(&gMax); g > m && !atomic_compare_exchange_weak(&gMax, &m, g); ) ;
+        for (uint64_t m = atomic_load(&dMax); dn > m && !atomic_compare_exchange_weak(&dMax, &m, dn); ) ;
+    } else atomic_fetch_add(&untimed, 1);
+    // <framelog> every composite on its own line while /Library/GPUBundles/framelog-on exists (checked once a second):
+    // total, commit->GPU, GPU, end->done in us, parts, and what the main thread did since the previous composite: surface
+    // textures asked for (count, us), host imports (count, us), texture-barrier snapshot refreshes, textures really made.
+    {
+        extern uint64_t nvmtl_fl[12]; void nvlog_raw(const char *fmt, ...);
+        static _Atomic uint64_t chk; static _Atomic int on;
+        const uint64_t last_chk = atomic_load(&chk);
+        if (now - last_chk > 1000000000ull && atomic_compare_exchange_strong(&chk, &(uint64_t){last_chk}, now))
+            atomic_store(&on, access("/Library/GPUBundles/framelog-on", F_OK) == 0);
+        if (atomic_load(&on)) {
+            uint64_t f[10]; for (int i = 0; i < 10; i++) f[i] = __atomic_exchange_n(&nvmtl_fl[i], 0, __ATOMIC_RELAXED);
+            nvlog_raw("WSFRAME t=%llu total=%llu q=%llu g=%llu dn=%llu parts=%lu tex=%llu/%lluus imp=%llu/%lluus bar=%llu made=%llu barpx=%llu/%llu skipped=%llu passcopy=%llu",
+                      (unsigned long long)(now / 1000000ull), (unsigned long long)total, (unsigned long long)q, (unsigned long long)g,
+                      (unsigned long long)dn, (unsigned long)parts, (unsigned long long)f[0], (unsigned long long)(f[1] / 1000),
+                      (unsigned long long)f[2], (unsigned long long)(f[3] / 1000), (unsigned long long)f[4], (unsigned long long)f[5],
+                      (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8], (unsigned long long)f[9]);
+        }
+    }
+    if (total > 50000 && atomic_fetch_add(&logged, 1) < 8)
+        nvlog("WindowServer frame: %llu ms = commit->GPU start %llu ms + GPU %llu ms + GPU end->done %llu ms, %lu part(s)%s",
+              total / 1000, q / 1000, g / 1000, dn / 1000, (unsigned long)parts, gs > 0 ? "" : " (no GPU timing)");
+    uint64_t l = atomic_load(&last);
+    if (!l) { atomic_compare_exchange_strong(&last, &l, now); return; }
+    if (now - l < 5000000000ull || !atomic_compare_exchange_strong(&last, &l, now)) return;
+    const uint64_t k = atomic_exchange(&n, 0), u = atomic_exchange(&untimed, 0), t = k > u ? k - u : 0;
+    const uint64_t ts = atomic_exchange(&tSum, 0), qs = atomic_exchange(&qSum, 0), gsu = atomic_exchange(&gSum, 0),
+                   ds = atomic_exchange(&dSum, 0), ps = atomic_exchange(&pSum, 0);
+    const uint64_t tm = atomic_exchange(&tMax, 0), qm = atomic_exchange(&qMax, 0), gm = atomic_exchange(&gMax, 0), dm = atomic_exchange(&dMax, 0);
+    if (!k) return;
+    nvlog("WindowServer frames (5 s): %llu, avg %.1f ms (max %.1f) = commit->GPU %.1f (max %.1f) + GPU %.1f (max %.1f) + "
+          "end->done %.1f (max %.1f) ms; %.1f parts each; %llu without GPU timing",
+          k, ts / 1000.0 / k, tm / 1000.0, t ? qs / 1000.0 / t : 0, qm / 1000.0, t ? gsu / 1000.0 / t : 0, gm / 1000.0,
+          t ? ds / 1000.0 / t : 0, dm / 1000.0, (double)ps / k, u);
+}
 // The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
 static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     if (!holds) return;
+    nvmtl_ws_mark_diag(holds);   // <wsmark>
     NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
     NSMutableArray *settled = [NSMutableArray new];
     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
@@ -317,12 +415,44 @@ static int nvmtl_skip_empty_on(void) {
 - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)restart {
     if (!_parts) _parts = [NSMutableArray new];
     nvmtl_g79_flush(self);
+    if (_c.cb && _surfDirty.count) {
+        for (NVMTLTexture *s in _surfDirty) {
+            NVMTLTexture *r = s->_parent ? s->_parent : s;
+            if (r->_hostShadow && !r->_gpuOnlyTile4 && r->_hostState > 0 && r->_hostLin.img) {
+                uint32_t fx = 0, fy = 0, fw = r->_i.w, fh = r->_i.h;
+                BOOL flush = YES;
+                if (!_shadowMulti && _shadowTex == r) {
+                    if (_shadowDirty == 0) flush = NO;
+                    else if (_shadowDirty == 1) {
+                        int32_t x0 = _shadowDx0, y0 = _shadowDy0, x1 = _shadowDx1, y1 = _shadowDy1;
+                        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+                        if (x1 > (int32_t)r->_i.w) x1 = (int32_t)r->_i.w;
+                        if (y1 > (int32_t)r->_i.h) y1 = (int32_t)r->_i.h;
+                        if (x1 <= x0 || y1 <= y0) flush = NO;
+                        else { fx = (uint32_t)x0; fy = (uint32_t)y0; fw = (uint32_t)(x1 - x0); fh = (uint32_t)(y1 - y0); }
+                    }
+                }
+                if (flush) nvmtl_vk_cmd_flush_host_shadow(&_c, &r->_i, &r->_hostLin, &r->_hostBuf, r->_hostOff, (uint32_t)r->_hostRow, fx, fy, fw, fh);
+            }
+        }
+    }
+    _shadowTex = nil; _shadowDirty = 0; _shadowMulti = NO;
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+    // On Intel Xe (userptr, no cross-process dma_resv), default ON for non-WindowServer processes so WindowServer
+    // never samples a half-written app/browser/SecurityAgent IOSurface; WindowServer uses nvSurfWaitReady instead.
+    static int after = -1;
+    if (after < 0) {
+        const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+        if (e && *e) after = (e[0] == '1') ? 1 : 0;
+        else {
+            const int isWS = getprogname() && !strcmp(getprogname(), "WindowServer");
+            after = (!isWS && nvmtl_vk_vendor() == 0x8086) ? 1 : 0;
+        }
+    }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
@@ -431,6 +561,7 @@ static int nvmtl_skip_empty_on(void) {
         NVMTLSubmissionPart *p = _parts[i];
         if (![p isKindOfClass:[NVMTLSubmissionPart class]] || !p->inflight) continue;
         int result = nvmtl_gsub_finish(p);
+        nvmtl_hostcopy_release(p);
         if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
         else _gpuTimingInvalid = YES;
         if (result == -2) {
@@ -445,6 +576,7 @@ static int nvmtl_skip_empty_on(void) {
     double deviceStart = 0, deviceEnd = 0;
     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
+    nvmtl_ws_frame_diag(self, deviceStart, deviceEnd, _parts.count, error != nil);   // <wsmark>
     nvmtl_surface_finish_writes(self);
     [_completionCondition lock];
     _gpuStart = deviceStart; _gpuEnd = deviceEnd;
@@ -528,7 +660,7 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
                 !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
             buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
         }
-        if (!buffer || (!buffer->_hostPtr && !buffer->_shadow.map)) continue;
+        if (!buffer || ((!buffer->_hostPtr || buffer->_hostRO) && !buffer->_shadow.map)) continue;
         if (!copies) copies = [NSMutableSet new];
         [copies addObject:buffer];
     }
@@ -545,25 +677,26 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     }
     part->copyInputsPrepared = YES;
 }
-- (BOOL)nvmtlSubmitAhead {
+- (int)nvmtlSubmitAhead {
     // a commit still putting its kernel marks in (nvmtlSubmitWithEvents) must not reach the GPU before them
-    if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;   // <wtl>
+    if (_executionDone || _partsRetiring || _cbError) return 1;
+    if (!_committed || _commitMarking) return -1;   // <wtl>
     if (_nextSubmit < _nextPart) _nextSubmit = _nextPart;
     while (_nextSubmit < _parts.count) {
-        if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
+        if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return -1;
         NVMTLSubmissionPart *part = _parts[_nextSubmit];
-        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
-        if (part->claimed) return NO;
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return 1;
+        if (part->claimed) return -1;
         if (part->waitEvent) {
-            if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) return NO;
+            if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) return 0;
             part->waitFolded = YES; _nextSubmit++; nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
             continue;
         }
-        if (!part->commands.cb) return NO;
+        if (!part->commands.cb) return 0;
         if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
-            if (!nvmtl_evfold_on() || _nextSubmit + 1 >= _parts.count) return NO;
+            if (!nvmtl_evfold_on() || _nextSubmit + 1 >= _parts.count) return 0;
             [self nvmtlMarkScheduled];
-        if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_vk_cmd_abandon(&part->commands);
             part->aheadEmpty = YES; _nextSubmit++;
             nvmtl_evfold_promise_part(part);
@@ -571,22 +704,26 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             continue;
         }
         nvmtl_prepare_submission_copies(part);
-        {
+        BOOL takeHostCopy = NO;
+        if (part->hasHostCopies) {
             static int hold = -1;
             if (hold < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
-            if (hold && part->hasHostCopies) return NO;
+            if (hold && atomic_load(&gsub_hostcopy_inflight) > 0) return -1;
+            takeHostCopy = YES;
         }
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
-        if (!f) return NO;
+        if (!f) return -1;
+        if (takeHostCopy) { part->hostCopyInflight = YES; atomic_fetch_add(&gsub_hostcopy_inflight, 1); }
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         _nextSubmit++;
         if (r) {
+            nvmtl_hostcopy_release(part);
             nvmtl_vk_inflight_free(f);
             part->aheadFailed = r;
-            return NO;
+            return -1;
         }
         part->inflight = f;
         nvmtl_evfold_promise_part(part);
@@ -595,7 +732,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         atomic_fetch_add(&gsub_ahead, 1);
         nvmtl_gsub_census();
     }
-    return YES;
+    return 1;
 }
 static void nvmtl_gsub_ahead_pass1(void);
 static void nvmtl_gsub_ahead_pass(void) {
@@ -606,15 +743,24 @@ static void nvmtl_gsub_ahead_pass(void) {
     }
 }
 static void nvmtl_gsub_ahead_pass1(void) {
-    NSMutableSet *queues = [NSMutableSet new];
+    NSMutableSet *blockedQueues = nil;
     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
         id q = cb->_queue;
-        if (!q || [queues containsObject:q]) continue;
-        [queues addObject:q];
-        for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {
+        if (!q) continue;
+        if (blockedQueues && [blockedQueues containsObject:q]) continue;
+        BOOL headReady = YES;
+        for (NVMTLQueueReservation *r in cb->_queue->_reservations) {
             NVMTLCommandBuffer *b = r->buffer;
             if (!b) continue;
-            if (![b nvmtlSubmitAhead]) break;
+            if (b == cb) break;
+            if (!b->_committed || b->_commitMarking) { headReady = NO; break; }
+        }
+        if (!headReady) return;
+        const int rc = [cb nvmtlSubmitAhead];
+        if (rc < 0) return;
+        if (rc == 0) {
+            if (!blockedQueues) blockedQueues = [NSMutableSet new];
+            [blockedQueues addObject:q];
         }
     }
 }
@@ -644,6 +790,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     if (part->commands.cb || ahead) {
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        const BOOL hadHostCopy = part->hostCopyInflight;
         int result;
         if (part->inflight) result = nvmtl_gsub_finish(part);
         else if (part->aheadFailed) result = part->aheadFailed;
@@ -666,6 +813,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
+        nvmtl_hostcopy_release(part);
+        if (hadHostCopy && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
         if (!published) {
             [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
                 userInfo:@{NSLocalizedDescriptionKey:result ? @"GPU event segment submission failed" : @"Could not publish event segment writes"}]];
@@ -699,6 +848,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (_committed) return;
         [self nvmtlReserveQueue];
         _committed = YES; _commitMarking = YES;
+        _wsCommitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // <wsmark>
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
