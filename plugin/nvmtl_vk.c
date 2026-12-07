@@ -79,12 +79,18 @@ static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
     IOObjectRelease(pci);
     return v;
 }
-/* the vendor of the accelerator a Metal device was made on (0 if the port is neither of ours); the first one wins */
-uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
+/* probe the PCI vendor of an accelerator port without committing process-global g_vendor */
+uint16_t nvmtl_vk_probe_accelerator(mach_port_t accel)
 {
     uint16_t v = 0;
     if (accel && IOObjectConformsTo(accel, "NMXAccel")) { v = nvmtl_pci_vendor_of(accel); if (v != 0x1002 && v != 0x8086) v = 0; }
     else if (accel && IOObjectConformsTo(accel, "NVAccel")) v = 0x10de;
+    return v;
+}
+/* the vendor of the accelerator a Metal device was made on (0 if the port is neither of ours); the first one wins */
+uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
+{
+    uint16_t v = nvmtl_vk_probe_accelerator(accel);
     if (v && !g_vendor) g_vendor = v;
     return v;
 }

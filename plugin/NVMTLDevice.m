@@ -40,6 +40,8 @@ static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) { return nvmtl
 #endif
 int nvmtl_vk_init(void);
 void nvmtl_gl_caps_enable(void);
+#include <strings.h>
+uint16_t nvmtl_vk_probe_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
 const char *nvmtl_vk_device_name(void);
@@ -534,7 +536,46 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
 }
-static bool nvmtl_process_is_allowed(void)
+static bool nvmtl_app_wants_dgpu(const char *me)
+{
+    if (!me || !*me) return false;
+    FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
+    if (!f) return false;
+    char line[256];
+    bool match = false;
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        size_t len = strlen(s);
+        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+        if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
+    }
+    fclose(f);
+    return match;
+}
+static bool nvmtl_gpu_env_allows(uint16_t vendor)
+{
+    const char *g = getenv("NVMTL_GPU");
+    if (g && *g) {
+        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
+            return vendor == 0x10de;
+        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
+            return vendor == 0x8086;
+        return true;
+    }
+    const char *me = getprogname();
+    if (!me || !strcmp(me, "WindowServer")) return true;
+    int nx = 1, hv = 0;
+    size_t nn = sizeof nx, hn = sizeof hv;
+    if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0 &&
+        sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv == 1) {
+        return nvmtl_app_wants_dgpu(me) ? (vendor == 0x10de) : (vendor == 0x8086);
+    }
+    return true;
+}
+static bool nvmtl_process_is_allowed(uint16_t vendor)
 {
     const char *me = getprogname();
     if (!me) return false;
@@ -544,9 +585,9 @@ static bool nvmtl_process_is_allowed(void)
     // An Intel accelerator over XeGfx that owns the panel (BIOS Hybrid, NMIntelFB as its head) reports
     // debug.nmxaccel_headless 0: WindowServer composites there. Any other AMD/Intel accelerator stays apps-only.
     { int hv = 0, nx = 1; size_t hn = sizeof hv, nn = sizeof nx;
-      const int xe_owns_panel = nvmtl_vk_vendor() == 0x8086 &&
+      const int xe_owns_panel = vendor == 0x8086 &&
                                 sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
-      if (!strcmp(me, "WindowServer") && !xe_owns_panel && (nvmtl_vk_vendor() != 0x10de ||
+      if (!strcmp(me, "WindowServer") && !xe_owns_panel && (vendor != 0x10de ||
                                           (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
     if (getenv("NVMTL_ENABLE")) return true;
@@ -613,13 +654,15 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
-    {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
-           accelerator (a PC with an NVIDIA card and an AMD or Intel GPU) is refused rather than given the wrong GPU */
-        uint16_t mine = nvmtl_vk_set_accelerator(port), live = nvmtl_vk_vendor();
-        if (mine && mine != live) { nvlog("  accelerator vendor %04x, but this process runs Metal on %04x: no second device", mine, live); return nil; }
+    {   /* probe & filter BEFORE committing g_vendor, so a rejected accelerator (e.g. headless NVAccel in WindowServer
+           or filtered by NVMTL_GPU) does not poison process-global g_vendor before the active GPU is probed */
+        uint16_t mine = nvmtl_vk_probe_accelerator(port);
+        if (mine && !nvmtl_gpu_env_allows(mine)) { nvlog("  NVMTL_GPU=%s skipped vendor %04x", getenv("NVMTL_GPU"), mine); return nil; }
+        if (!nvmtl_process_is_allowed(mine ? mine : nvmtl_vk_vendor())) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
+        uint16_t committed = nvmtl_vk_set_accelerator(port), live = nvmtl_vk_vendor();
+        if (committed && committed != live) { nvlog("  accelerator vendor %04x, but this process runs Metal on %04x: no second device", committed, live); return nil; }
         nvlog("  GPU vendor %04x (%s)", live, live == 0x1002 ? "AMD, RADV" : live == 0x8086 ? "Intel, ANV" : "NVIDIA, NVK");
     }
-    if (!nvmtl_process_is_allowed()) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
     nvlog("MTLIOAccelDevice's initWithAcceleratorPort: -> %p", (__bridge void *)self);
     gNVMTLMainDevice = self;
     nvmtl_install_hw_resource_pools(self);
@@ -635,6 +678,12 @@ static void nvmtl_install_hw_resource_pools(id dev)
         nvmtl_nvdec_hevc_register();
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
+    } else if (nvmtl_vk_vendor() == 0x8086) {
+        /* Hybrid dual-GPU: libnvencvt talks directly to NVRM via IOKit, so Intel iGPU apps
+           (e.g. OBS using display-backed OpenGL-on-Metal) can still use RTX NVENC hardware */
+        int hv = 0; size_t hn = sizeof hv;
+        if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv == 1)
+            nvmtl_nvencvt_register();
     }
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {

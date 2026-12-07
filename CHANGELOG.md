@@ -2,6 +2,13 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
+## v0.3 (2026-12-07, fork on 137618a)
+
+- `plugin/nvmtl_vk.{c,h}` & `plugin/NVMTLDevice.m`: split `nvmtl_vk_probe_accelerator()` from `nvmtl_vk_set_accelerator()`, moved vendor allow-list and headless checks (`nvmtl_process_is_allowed(uint16_t)`) before setting `g_vendor` so rejected accelerators cannot lock the process onto the wrong GPU.
+- `plugin/NVMTLDevice.m` & `plugin/NVMTLObjects.m`: added `/Library/GPUBundles/nvmtl-dgpu.txt` per-app routing (`WindowServer` and unlisted apps stay on Intel `0x8086`, listed apps route to NVIDIA `0x10de` when `debug.nmxaccel_headless=0 && debug.nvaccel_headless=1`) and `NVMTL_GPU=` per-launch override exempted from the `NVMTL_RELEASE` `unsetenv` scrub.
+- `plugin/NVMTLDevice.m`: added `nvmtl_nvencvt_register()` call on the Intel `0x8086` path when `debug.nvaccel_headless=1`, so OpenGL-on-Metal apps using the display-backed iGPU (e.g. OBS) keep hardware OpenGL (`4.1 Metal - 90.5`) instead of falling back to `Apple Software Renderer` while registering `org.nvenc.videoencoder.{avc,hevc,av1}`.
+- Cold-boot Hybrid dual-GPU check (RTX 5070 PCIe Gen5 x8, `NVRM 3.0` + headless `NVAccel 3.0`, `WindowServer` continuous on Intel iGPU): `bench_mtl` default Intel `ws_quads 215.50 ms` (`iosurface_churn 250.24 ms`) vs dGPU-listed RTX 5070 `ws_quads 56.56 ms` (`iosurface_churn 280.50 ms`); default Swift check confirmed Intel OpenGL `Intel Arrow Lake Xe-LPG` (`4.1 Metal - 90.5`) + `org.nvenc.videoencoder.avc` encoding 3/3 720p H.264 frames (`status=0`) without env overrides.
+
 ## v0.2 (2026-12-06, fork on 137618a)
 
 - `plugin/nvmtl_vk.c`: added 32-entry per-CB descriptor set cache `scache[2][32]` (`NVMTL_NO_SET_CACHE=1` to disable) and `{VkCommandPool, VkCommandBuffer}` warm reuse via `vkResetCommandPool` (`NVMTL_NO_POOL_RESET=1` to disable); 0 new compiler warnings, `codesign -v` ok.
