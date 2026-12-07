@@ -2,51 +2,21 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
-## Fork v0.2 — Arrow Lake-HX (`8086:7D67`, 2026-12-06，基于上游 / based on `137618a`)
+## v0.2 (2026-12-06, fork on 137618a)
 
-- **增量核心 / Incremental Focus**：在 `v0.1`（`XeGfxAccel 0.9.13` + `XeGfxIntelFB 0.10.16` + `-O2` `NVMTLDriver`）基础上，针对 `WindowServer` 合成期间的 `nvmtl_snapshot_set_c`、`anv_descriptor_set_write` 与命令缓冲批缓冲分配热点追加优化。
+- `plugin/nvmtl_vk.c`: added 32-entry per-CB descriptor set cache `scache[2][32]` (`NVMTL_NO_SET_CACHE=1` to disable) and `{VkCommandPool, VkCommandBuffer}` warm reuse via `vkResetCommandPool` (`NVMTL_NO_POOL_RESET=1` to disable); 0 new compiler warnings, `codesign -v` ok.
+- `drag_bench` 8s run (middle 5s steady-state window, `dl_hz=164.85`, `scaler=0`, `async_worker=1`, `threads=16`): opaque `161.5 FPS` (809 flips in 5.009 s, `scale_us=1238`), blur `153.5 FPS` (769 flips in 5.008 s, `scale_us=1213`), `drop=0`, `timeouts=0`.
+- `drag_bench` 3s full-process wall clock (includes ~0.5 s startup, background `/usr/bin/log` at 72%-79% CPU): opaque 472 (`134.3 FPS`) / 523 (`142.3 FPS`) flips, blur 479 (`133.5 FPS`) / 481 (`135.1 FPS`) flips, `drop=0`, `timeouts=0`, `iop_fail=0`.
+- `bench_mtl` (CPU < 2%): `iosurface_churn` `303.28` / `287.52 ms` (v0.1 baseline `299.85` / `291.14 ms`), `ws_quads` `218.54` / `218.39 ms` (`1821.2` / `1819.9 us/frame`).
 
-### 改动摘要 / Changes (`plugin/nvmtl_vk.c`)
-- **Opt 12A — 32 项每命令缓冲描述符集精确缓存 (`scache[2][32]`) / Per-CB Exact-Match Descriptor Set Cache**：在 `nvmtl_bindtable` 增加 `nvmtl_setcache_entry scache[2][32]`；对 `hi == 0` 且非地址表活跃槽位 `<= 16` 的常见绘制命中后直接复用既有 `VkDescriptorSet` 并通过 `nvmtl_address_snapshot` 更新同页动态 UBO 偏移，保持 `t->last` / `t->dirty` / `t->chg` 状态机不变（`NVMTL_NO_SET_CACHE=1` 可关闭）。
-- **Opt 12B — 热 `(VkCommandPool, VkCommandBuffer)` 复位复用 / Warm Pool+CB Reuse via `vkResetCommandPool`**：`DEVICE_FNS` 引入 `vkResetCommandPool`，`g_keep_pool` 改为 `nvmtl_kept_pool` 成对保留 `{pool, cb}`，`nvmtl_cmd_retire` 跳过 `pvkFreeCommandBuffers`，`nvmtl_vk_cmd_begin` 通过 `pvkResetCommandPool(g_dev, pool, 0)` 直接复用（`NVMTL_NO_POOL_RESET=1` 可关闭）。
-- **构建检查 / Build Hygiene**：`nvmtl_vk.c` 编译 **0 新增警告**，`codesign -v` 验证通过。
+## v0.1 (2026-12-06, fork on 137618a)
 
-### 实测与性能数据 / Measured Verification & Telemetry (2026-12-06)
-- **完整 3 秒进程窗连续验收实测（`drag_bench 3`，`3.515s–3.676s` 全时窗，含约 0.5s 进程启停时间；测试期间后台 `/usr/bin/log` 占用 72%–79% CPU） / Full-Process 3s `drag_bench` Acceptance Runs (incl. ~0.5s process startup/teardown)**：
-  - **`opaque 3s`**：第 1 轮 **`472` 次翻页**（全时窗 `3.515s` 折算 **`134.3 FPS`**，主循环 `move_fps=162.47`、`dl_hz=164.46`）；第 2 轮 **`523` 次翻页**（全时窗 `3.676s` 折算 **`142.3 FPS`**，主循环 `move_fps=162.65`、`dl_hz=164.65`）。
-  - **`blur 3s` (`NSVisualEffectView`)**：第 1 轮 **`479` 次翻页**（全时窗 `3.587s` 折算 **`133.5 FPS`**）；第 2 轮 **`481` 次翻页**（全时窗 `3.560s` 折算 **`135.1 FPS`**）。
-- **拖动中段 5 秒稳态窗口实测（`drag_bench 8` 截取 `1.5s–6.5s` 中段，剔除进程启停低速段，`dl_hz=164.85`，`scaler=0`、`async_worker=1`、`threads=16`） / 5s Steady-State Mid-Drag Benchmark (middle `1.5s–6.5s`, excluding startup/teardown)**：
-  - **不透明窗口拖窗 (`opaque`)**：**`161.5 FPS`**（`809` 次翻页 / `5.009s`，占 165 Hz 面板刷新率 **98.0%**，`scale_us=1238`）。
-  - **毛玻璃半透明拖窗 (`blur`)**：**`153.5 FPS`**（`769` 次翻页 / `5.008s`，占 165 Hz 面板刷新率 **93.1%**，`scale_us=1213`）。
-- **零丢帧与零超时 / Zero Drops & Timeouts**：以上全部轮次均保持 **`drop=0`**、**`timeouts=0`**、**`iop_fail=0`**。
-- **离屏 Metal 回归测试 (`bench_mtl`, CPU 空闲 < 2%) / Offscreen `bench_mtl` Sanity Check**：
-  - `iosurface_churn` (`200 x 1024x1024`)：`303.28 ms` / `287.52 ms`（基线 `299.85 / 291.14 ms`）；`ws_quads` (`120 x 32 quads`)：`218.54 ms` / `218.39 ms`（`1821.2 / 1819.9 us/frame`，受全屏 GPU 填充与 `waitUntilCompleted` 同步支配，无退化）。
-
----
-
-## Fork v0.1 — Arrow Lake-HX (`8086:7D67`, 2026-12-06，基于上游 / based on `137618a`)
-
-- **版本与默认配置 / Components & Defaults**：`XeGfxAccel 0.9.13`（`debug.nvaccel_xeflip_scaler=0`、`debug.nvaccel_xeflip_async_worker=1`、`debug.nvaccel_xeflip_threads=16`）+ `XeGfxIntelFB 0.10.16` + `NVMTLDriver`（`-O2` 编译），运行于上游 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.1` 之上。
-- **测试平台 / Test Hardware**：Lenovo Legion 5 Pro 2025（Core Ultra 7 255HX，Arrow Lake-HX iGPU `8086:7D67`）、三星 OLED `ATNA60HS01-0` `2560×1600 @ 165 Hz`（系统运行 `1920×1200` HiDPI = 渲染 `3840×2400` 缩放至 `2560×1600`）、macOS `26.7.3`（`25G342`）。
-
-### 改动摘要 / Changes
-- **`XeGfxAccel 0.9.13`**（`kexts/XeGfxAccel/accel/`）：单一常驻异步翻页内核线程（`nvXeFlipAsyncWorkerMain`，完整 `retain`/`release` 与 `gXfLock` 串行化 `iopMapSurface`）；SWAR 3:2 缩放核提取共用子表达式 + 预取 + 64B 顺序 `movntiq` 写回（默认 16 线程）；GGTT 槽位扩至 `40 MiB`（`0x02800000u`）与硬件缩放异步路径就绪（默认保持 `scaler=0`）。
-- **`XeGfxIntelFB 0.10.16`**（`kexts/XeGfxIntelFB/`）：面向 Legion `8086:7D67` 将 `samwu07` 的 ThinkBook `bootvram` 思路移植至 `0.10` 并适配去 PWM 的三星 OLED 桌面点亮（解决 `XeGfxAGDC noidx 1` / `WindowServer 0xe00002be`），同时包含 OLED eDP DPCD AUX nits 调光（`4–500 nits`、`XeGfxBacklight` on `APP0002`）、16:10 HiDPI 缩放模式/指针坐标同步与 Pipe A VBL 中断。
-- **`NVMTLDriver`**（`plugin/`、`build/build_plugin.sh`）：跨队列严格提交顺序 + 单在途 `hostCopy`（`NVMTLEventSync.m`）；`_hostRO` 跳过只读缓冲 `memcpy`；`xe-live` 降频轮询；`__builtin_ctzll` 位扫描与紧凑栈索引；IOSurface 静态格式缓存；为 `WindowServer` 禁用 `g_mutable` 与新增 `g_set_freelist`（2048 集复用池）；`-O2` 编译（保留 `watchthelight` / `NullMoth` / `samwu07` / `jxy333967` 上游与社区补丁基础）。
-
-### 实测与性能数据 / Measured Verification & Telemetry (2026-12-06)
-- **视觉问题修复验证 / Visual Fixes**：锁屏界面输入密码圆点卡顿/丢失、高速拖拽窗口切片残影均已在真机完全解决（Lock Screen password input lag and fast window-drag slicing/ghosting both verified resolved）。
-- **异步翻页实测（3 秒 `drag_bench`，`1920×1200` HiDPI 空载桌面，`scaler=0`） / Async Flip Drag Benchmark**：
-  - **不透明窗口拖窗 (`opaque 3s`, `async_worker=1`)**：实际屏幕翻页 **`104.5 FPS`**（3.004 秒内完成 `flips=314`、`async_flips=314`、`validate=314`、`perform=314`、`surf_waits=314`，应用端 `move_fps=159.80`、`dl_hz=164.46`）。
-  - **毛玻璃半透明拖窗 (`blur 3s`, `NSVisualEffectView`, `async_worker=1`)**：实际屏幕翻页 **`88.9 FPS`**（3.002 秒内 `flips=267`、`async_flips=267`、`move_fps=162.88`）。
-- **`async_worker` 开关 A/B 对比 (`opaque 3s`) / `async_worker` A/B Delta**：
-  - **`+26%` 翻页帧率提升**：`async_worker=0`（同步）为 `249` 次翻页（**`82.9 FPS`**，`scale_us=1545`）→ `async_worker=1`（异步）为 `314` 次翻页（**`104.5 FPS`**）。
-- **稳定性与零丢帧 / Drop & Timeout Counters**：
-  - 全部拖窗基准实测 **`drop=0`**、**`timeouts=0`**、**`iop_fail=0`**（日常解锁累计 `125,882` 次异步翻页下同样保持 `async_drop=0`、`iop_fail=0`）。
-- **硬件平面缩放（`debug.nvaccel_xeflip_scaler=1`）A/B 对比 / HW Plane Scaler A/B**：
-  - **与 CPU 16 线程缩放帧率无差异 / No FPS difference**：`scaler=1` 下 `opaque 3s` 为 `280` 次翻页（**`93.3 FPS`**，`copied=0`，`flip_us=3 us`）、`blur 3s` 为 `269` 次翻页（**`89.5 FPS`**）；同条件下 `scaler=0` 为 `285` 次（**`94.9 FPS`**）/ `267` 次（**`88.9 FPS`**）。因 `scaler=1` 在 `3840×2400 -> 2560×1600 @ 165 Hz` 下移动窗口会引发黑屏且字体失真，故保持 `debug.nvaccel_xeflip_scaler=0` 为默认安全值。
-- **`WindowServer` CPU 采样分析 / CPU Sample**：
-  - 启用 `g_mutable=0`（仅 `WindowServer`）+ `g_set_freelist` 后，锁屏空载 `WindowServer` 2 秒采样中的 `anv_AllocateDescriptorSets`、`_platform_bzero` 与 `anv_descriptor_set_write.cold.1` 均降至 `0` 次采样（锁屏 CPU `28.1% -> 8.4%`）；高负载拖拽期间 `WindowServer` 仍占用约 `66.9%` CPU，后续瓶颈集中在每 Draw 描述符集写入与批缓冲分配。
+- `XeGfxAccel 0.9.13`: switched async flip to one persistent kernel thread (`nvXeFlipAsyncWorkerMain`, `async_worker=1`) with lock-free refcount release and `gXfLock`-serialized `iopMapSurface()`; tuned SWAR 3:2 downscaler with `movntiq` (`threads=16`); expanded GGTT slot stride to 40 MiB (`0x02800000u`).
+- `XeGfxIntelFB 0.10.16`: ported `samwu07` ThinkBook `bootvram` onto `0.10` for Legion 5 Pro `8086:7D67` + Samsung OLED `ATNA60HS01-0`, skipped PWM backlight matching, added DPCD AUX brightness (`0x340`-`0x357`, `4-500 nits`, `APP0002`), 16:10 HiDPI modes, cursor scaling, and Pipe A ~165 Hz VBL.
+- `NVMTLDriver`: ordered cross-queue `submitAhead` and single-in-flight `hostCopy` in `NVMTLEventSync.m` (fixed lock-screen dot lag and drag ghosting); added `_hostRO` fast-skip for read-only `newBufferWithBytesNoCopy:`; moved `xe-live` polling to commit; added `__builtin_ctzll` descriptor scan, 64-entry IOSurface format cache, `g_mutable=0` for `WindowServer`, 2048-set `g_set_freelist`, and `-O2` build.
+- `drag_bench` 3s idle (`scaler=0`): opaque `104.5 FPS` (314 flips) with `async_worker=1` vs `82.9 FPS` (249 flips) with `async_worker=0`; blur `88.9 FPS` (267 flips); `drop=0`, `timeouts=0`, `iop_fail=0` across 125,882 daily flips.
+- `debug.nvaccel_xeflip_scaler=1` A/B (`3840x2400 -> 2560x1600 @ 165 Hz`): opaque `93.3 FPS` (280 flips, `copied=0`, `flip_us=3 us`), blur `89.5 FPS` (269 flips) vs `94.9`/`88.9 FPS` at `scaler=0`; triggers black screens on window move and blurry fonts, kept at `0`.
+- `WindowServer` 2s CPU sample: lock-screen CPU fell from `28.1%` to `8.4%` (`anv_AllocateDescriptorSets` / `_platform_bzero` / `anv_descriptor_set_write.cold.1` dropped to 0); active drag CPU still `66.9%` on descriptor writes and batch allocation.
 
 ---
 ## Unreleased (plugin, booted: N-384, 2026-11-26)

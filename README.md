@@ -1,46 +1,50 @@
-# WTLIntelGfx: Intel Xe graphics acceleration for macOS (Hackintosh)
+# WTLIntelGfx
 
-## KSLengYu Fork (`v0.2`) — Arrow Lake-HX (`8086:7D67`) HiDPI & 异步低延迟优化版 / HiDPI & Low-Latency Async Flip
+[中文](README.zh-CN.md)
 
-> **上游基线 / Upstream Baseline**：[`watchthelight-labs/WTLIntelGfx`](https://github.com/watchthelight-labs/WTLIntelGfx) `main` @ [`137618a`](https://github.com/watchthelight-labs/WTLIntelGfx/commit/137618a55b8ae067b44596a7fe759c25b5f1a99b)（`137618a55b8ae067b44596a7fe759c25b5f1a99b`）
+Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX iGPU (`8086:7D67`) on Lenovo Legion 5 Pro 2025 (Samsung OLED `ATNA60HS01-0`, `2560x1600 @ 165 Hz`, macOS `26.7.3` `25G342`, running `1920x1200` HiDPI = `3840x2400 -> 2560x1600`).
 
-### 地基署名与社区 Issue 贡献致谢 / Foundations & Community Issue Attributions
+## Credits
 
-- **`watchthelight`**（[`watchthelight-labs/WTLIntelGfx`](https://github.com/watchthelight-labs/WTLIntelGfx)）：本项目所有核显底层驱动、XNU LinuxKPI / drm-kmod 适配层、`XeGfxIntelFB`、`XeGfxAGDC`、构建脚本及基础 `xeflip` / `NVMTL` 架构的原作者与维护者（Core `XeGfx`, `XeGfxIntelFB`, `XeGfxAGDC`, build toolchain, and base `xeflip` / `NVMTL` integration）。
-- **`NullMoth Systems`**（[`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver)）：`NMXAccel`（`kexts/XeGfxAccel/`、`kexts/XeGfxAGDC/`）及 Metal-to-Vulkan 插件 `NVMTLDriver`（`plugin/`）的地基原作者，遵循 **PolyForm Noncommercial 1.0.0** 协议（Foundation of `NMXAccel` and `NVMTLDriver`, licensed under PolyForm Noncommercial 1.0.0）。
-- **`samwu07`**（[`samwu07/xegfx-thinkbook14plus-mtl`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl)、[`WTLIntelGfx#31`](https://github.com/watchthelight-labs/WTLIntelGfx/issues/31)）：贡献了社区补丁思路与问题排查，包括 ThinkBook 14+ 原版 `bootvram`（`XeGfxIntelFB 0.9.x`）补丁设计、`backlight` / `auxbl`、`wsmark` / `hostsync` / `hostalias` / `framelog` / `surfpin` / `barrier-region`、`renderfix` 下游日志限频，以及 Issue `#31` 中的只读 2D buffer-backed mipmap 替身修复；本 Fork 在此基础上完成了 Legion 5 Pro (`8086:7D67` + OLED) 上的 `XeGfxIntelFB 0.10` 移植、去 PWM 适配与实机桌面点亮验证（`samwu07` provided the community patch designs including the original ThinkBook `bootvram` patch and issue `#31` fix; this fork ported `bootvram` to `XeGfxIntelFB 0.10` and validated desktop bring-up on Legion 5 Pro `8086:7D67` + OLED）。
-- **`jxy333967`**（[`samwu07/xegfx-thinkbook14plus-mtl#2`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/2)、[`jxy333967/jianxunyun@dfeaac89c81a`](https://github.com/jxy333967/jianxunyun/commit/dfeaac89c81a)）：贡献了 `renderfix-plugin.patch`，修复 `NVMTLDriver` 渲染屏障自读快照刷新与只读 `bytesPerRow` 行距回退（Render-barrier snapshot refresh & read-only row-pitch fallback in `NVMTLDriver`）。
-- **`zdienos`**（[`samwu07/xegfx-thinkbook14plus-mtl#7`](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/7)）：分享了 Zenbook UX3405MA / 三星 OLED 面板的 eDP DPCD AUX nits 调光实机测试与接口细节，支撑了 `XeGfxIntelFB` 的 `auxbl` OLED 原生调光实现（OLED eDP DPCD AUX brightness report & notes underpinning `XeGfxIntelFB` `auxbl`）。
+- `watchthelight` ([watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)): core `XeGfx`, `XeGfxIntelFB`, `XeGfxAGDC`, build scripts, and base `xeflip` / `NVMTL` integration.
+- NullMoth Systems ([nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)): `NMXAccel` (`kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`) and `NVMTLDriver` (`plugin/`), PolyForm Noncommercial 1.0.0.
+- `samwu07` ([samwu07/xegfx-thinkbook14plus-mtl](https://github.com/samwu07/xegfx-thinkbook14plus-mtl), [WTLIntelGfx#31](https://github.com/watchthelight-labs/WTLIntelGfx/issues/31)): original ThinkBook patch stack (`bootvram` for `XeGfxIntelFB 0.9.x`, `auxbl`, `wsmark`, `hostsync`, `hostalias`, `framelog`, `surfpin`, `barrier-region`, `renderfix` log throttling) and issue `#31` 2D buffer-backed mipmap stand-in fix. Porting `bootvram` to `XeGfxIntelFB 0.10`, skipping PWM backlight matching for OLED, and Legion 5 Pro (`8086:7D67`) bring-up were done in this fork.
+- `jxy333967` ([xegfx-thinkbook14plus-mtl#2](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/2), [jianxunyun@dfeaac8](https://github.com/jxy333967/jianxunyun/commit/dfeaac89c81a)): `renderfix-plugin.patch` (texture barrier self-read snapshot refresh and read-only `bytesPerRow` fallback).
+- `zdienos` ([xegfx-thinkbook14plus-mtl#7](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/7)): Samsung OLED eDP DPCD AUX brightness notes used for `auxbl`.
 
----
+## Changes in this fork
 
-### 本 Fork 增量改动清单 (`v0.2`) / Fork Incremental Changes (`v0.2`)
+- **XeGfxAccel 0.9.13** (`kexts/XeGfxAccel/accel/`):
+  - Replaced `thread_call` async flips with one persistent kernel thread (`nvXeFlipAsyncWorkerMain`), refcounting queued `IOSurface` / `NVDisplayPipe` outside locks and serializing `iopMapSurface()` under `gXfLock`. Default `debug.nvaccel_xeflip_async_worker=1`.
+  - Tuned the 16-thread SWAR 3:2 downscaler (`xeflip_core.h`) with CSE, source prefetch, and 64-byte stack-buffered `movntiq` writes.
+  - Raised `XF_SLOT_STRIDE` to 40 MiB (`0x02800000u`) so `3840x2400` surfaces fit contiguous GGTT scanout slots for `debug.nvaccel_xeflip_scaler=1`.
+- **XeGfxIntelFB 0.10.16** (`kexts/XeGfxIntelFB/`):
+  - Ported `bootvram` stolen-memory range + `IOFBDependentID`/`IOFBDependentIndex`/EDID `NVRMTiming` fixes onto `0.10` and bypassed PWM backlight matching on OLED (`XeGfxAGDC noidx 1` / `0xe00002be` on Legion).
+  - Added OLED DPCD AUX brightness (`0x340`-`0x357`, `4-500 nits`, `APP0002`), 16:10 HiDPI modes, hardware cursor scaling, and Pipe A ~165 Hz VBL delivery.
+- **NVMTLDriver** (`plugin/`, `build/build_plugin.sh`):
+  - Reworked cross-queue `submitAhead` commit ordering and single-in-flight `hostCopy` gating in `NVMTLEventSync.m`.
+  - Added `_hostRO` flag on read-only `newBufferWithBytesNoCopy:` pages to skip redundant per-frame `memcpy`.
+  - Built with `-O2`; polled `xe-live` via CAS on commit; disabled `VK_EXT_mutable_descriptor_type` for `WindowServer`; added `__builtin_ctzll` descriptor scanning, 64-entry IOSurface format cache, and 2048-set `g_set_freelist`.
+  - **v0.2** (`plugin/nvmtl_vk.c`): added 32-entry per-CB exact-match descriptor set cache (`scache[2][32]`, disable with `NVMTL_NO_SET_CACHE=1`) and warm `{VkCommandPool, VkCommandBuffer}` reuse via `vkResetCommandPool` (disable with `NVMTL_NO_POOL_RESET=1`).
 
-- **`XeGfxAccel` (`0.9.13`)** — [`kexts/XeGfxAccel/accel/`](kexts/XeGfxAccel/accel/)：
-  - **单常驻异步翻页内核线程（默认 `debug.nvaccel_xeflip_async_worker=1`） / Persistent single-thread async flip worker (`async_worker=1` default)**：用单一常驻内核线程（`nvXeFlipAsyncWorkerMain` + `IOLockSleep/Wakeup`）接管等待/缩放/翻页，对排队 `IOSurface` 与 `NVDisplayPipe` 均做完整 `retain`/`release`（锁外释放），并将 `pipe->iopMapSurface()` 移入 `gXfLock` 保护，彻底消除 `thread_call_enter` 重入死锁与黑屏隐患。
-  - **SWAR 3:2 抗锯齿 HiDPI 缩放优化（`3840×2400 -> 2560×1600`，默认 `debug.nvaccel_xeflip_threads=16`） / Optimized SWAR 3:2 downscaler (`threads=16` default)**：提取公共子表达式、增加源行预取并以 64 字节缓存行栈缓冲做顺序 `movntiq` 非临时写入，消除 `d0`/`d1` 交替写引发的写合并抖动。
-  - **40 MiB GGTT 硬件平面缩放路径就绪（默认 `debug.nvaccel_xeflip_scaler=0`） / 40 MiB GGTT HW plane scaler path ready (`scaler=0` safe default)**：将 `XF_SLOT_STRIDE` 从 32 MiB 扩至 `40 MiB`（`0x02800000u`）以容纳 `3840×2400`（35.16 MiB）表面，实现连续物理段扫描与硬件路径 `xf_flip_async`。由于 `scaler=1` 在本机 `3840×2400 -> 2560×1600 @ 165 Hz` 下移动窗口会触发黑屏和字体失真，且 A/B 测得帧率无提升，故默认保持 `0`。
-- **`XeGfxIntelFB` (`0.10.16`)** — [`kexts/XeGfxIntelFB/`](kexts/XeGfxIntelFB/)：
-  - **Legion `8086:7D67` stolen-memory `bootvram` 移植与桌面点亮（基于 `samwu07` 原案） / Legion `8086:7D67` `bootvram` port onto `0.10` (adapted from `samwu07`)**：将 `samwu07` ThinkBook 的 `bootvram` 思路移植到 `XeGfxIntelFB 0.10`（追加 UEFI 控制台 stolen-memory 显存范围、补齐 `IOFBDependentID`/`IOFBDependentIndex` 与 EDID `NVRMTiming`），并跳过不兼容 OLED 的 PWM 背光类，解决原生 `0.10` 下 `XeGfxAGDC noidx 1` 与 `WindowServer` `0xe00002be` 失败问题，成功在 Legion 5 Pro 2025 上点亮加速桌面。
-  - **三星 OLED 原生 DPCD AUX 亮度控制 / OLED DPCD AUX nits backlight (`4–500 nits`)**：集成 `auxbl`（DPCD `0x340`–`0x357`）与 `XeGfxBacklight`（`APP0002`），按 `IODisplayParameters` (`max=128`) 缩放亮度并持久化到 NVRAM。
-  - **16:10 HiDPI 模式与 165 Hz VBL / HiDPI modes, cursor scaling & Pipe A VBL**：发布 `IOFBScalerInfo` / `IOFBTimingRange` 与多档 16:10 HiDPI 模式，同步缩放硬件指针坐标，并以 Pipe A 帧计数器实现 ~165 Hz VBL 中断交付。
-- **`NVMTLDriver`** — [`plugin/`](plugin/) & [`build/build_plugin.sh`](build/build_plugin.sh)：
-  - **跨队列严格提交顺序 + 单在途 `hostCopy` / Strict commit-order cross-queue `submitAhead` (`NVMTLEventSync.m`)**：改用严格按提交序号推进的多队列调度与单在途 `hostCopy` 门控，彻底修复锁屏输入密码点延迟/丢失以及高速拖动窗口“留一节”残影问题。
-  - **只读 `newBufferWithBytesNoCopy:` 跳过冗余拷贝 / `_hostRO` fast-skip**：通过 `_hostRO` 标记只读页缓冲，跳过每帧约 1.26–1.69 MB 的无效 `memcpy` 与同步跟踪。
-  - **渲染与描述符热路径减负 / Descriptor & draw hot-path optimizations**：`xe-live` 状态改至每次 `commit` CAS 轮询；`nvmtl_snapshot_set_md` 改用 `__builtin_ctzll` 位扫描与紧凑栈索引；`nvmtl_vk_image_create_buffer_alias_lifetime_body` 增加 64 项静态格式能力缓存；为 `WindowServer` 禁用 `VK_EXT_mutable_descriptor_type`（`g_mutable=0`）；命令缓冲回收时通过 `g_set_freelist`（上限 2048）复用 `VkDescriptorSet`；构建脚本默认开启 `-O2`。
-  - **`v0.2` 描述符集精确缓存与热命令池复位复用 (`plugin/nvmtl_vk.c`) / Per-CB Descriptor Set Cache & Warm Pool Reset (`v0.2`)**：
-    - 在 `nvmtl_bindtable` 中引入 32 项每命令缓冲描述符集精确匹配缓存 `scache[2][32]`（覆盖 `hi == 0` 且非地址表绑定数 `<= 16` 的高频绘制，支持 `NVMTL_NO_SET_CACHE=1` 运行时关闭）；命中且在同一 address page 时跳过描述符集分配与 `vkUpdateDescriptorSets`，仅刷新动态 UBO 偏移。
-    - 将 `g_keep_pool` 升级为成对缓存 `{VkCommandPool, VkCommandBuffer}`，回收时不再释放命令缓冲，复用前调用 `vkResetCommandPool` 直接重建录制状态（支持 `NVMTL_NO_POOL_RESET=1` 运行时关闭）。
-    - 在 `1920×1200` HiDPI（`3840×2400 -> 2560×1600 @ 165 Hz`、`scaler=0`、`async_worker=1`）下的两种口径实测（均保持 `drop=0`、`timeouts=0`、`iop_fail=0` / measured under two explicit windows, zero drops/timeouts）：
-      - 完整 3 秒 `drag_bench 3` 进程全时窗（`3.515–3.676s` 墙钟时间，含约 `0.5s` 进程启停窗口）：**`opaque` `134.3–142.3 FPS`**（`472–523` flips）、**`blur` `133.5–135.1 FPS`**（`479–481` flips）。
-      - 拖动中段 5 秒稳态窗口（`drag_bench 8` 截取 `1.5s–6.5s` 中段，剔除进程启停收尾低速段）：**`opaque` `161.5 FPS`**（`809` flips / `5.009s`）、**`blur` `153.5 FPS`**（`769` flips / `5.008s`）。
+## Benchmarks
 
-### 许可证与仅源码发布说明 / License & Source-Only Release Policy
+Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560x1600`, `dl_hz=164.85`, `debug.nvaccel_xeflip_scaler=0`, `async_worker=1`, `threads=16`):
 
-依据上游 [`NOTICE`](NOTICE) 与 [`licenses/PolyForm-Noncommercial-1.0.0.md`](licenses/PolyForm-Noncommercial-1.0.0.md)：`kexts/XeGfxIntelFB/`、`shim/` 与 `build/` 适用 **BSD 2-Clause**；`plugin/` 与 `kexts/XeGfxAccel/` 继承自 NullMoth Systems，适用 **PolyForm Noncommercial 1.0.0**（仅限非商业用途，且须完整保留原始声明与许可证文本）。为严格遵守多协议边界并保持仓库整洁，**本 Git 仓库仅包含源码与构建脚本，不附带预先编译好的 `.kext` 或 Mach-O 二进制产物**。
+- **v0.2** (`drag_bench` 8s run, middle 5s steady-state window): opaque `161.5 FPS` (`809` flips in `5.009 s`, `scale_us=1238`), blur `153.5 FPS` (`769` flips in `5.008 s`, `scale_us=1213`), `drop=0`, `timeouts=0`.
+- `v0.2` (`drag_bench` 3s full-process wall-clock incl. ~0.5 s startup, background `/usr/bin/log` at `72%-79%` CPU): opaque `472` (`134.3 FPS`) and `523` (`142.3 FPS`) flips; blur `479` (`133.5 FPS`) and `481` (`135.1 FPS`) flips; `drop=0`, `timeouts=0`, `iop_fail=0`.
+- `v0.1` (`drag_bench` 3s idle): opaque `104.5 FPS` (`314` flips) with `async_worker=1` vs `82.9 FPS` (`249` flips) with `async_worker=0` (+26%); blur `88.9 FPS` (`267` flips).
 
-详见 [`CHANGELOG.md`](CHANGELOG.md) 中的实际测试平台配置与全部实测帧率数据。  
-See [`CHANGELOG.md`](CHANGELOG.md) for verified benchmark numbers on Arrow Lake-HX.
+## Known issues
+
+- `debug.nvaccel_xeflip_scaler=1` causes black screens when dragging windows and distorted fonts on `3840x2400 -> 2560x1600 @ 165 Hz`; `drag_bench` flips match `scaler=0` (`93.3`/`89.5` vs `94.9`/`88.9 FPS`), so default stays `0`.
+- Only tested on Lenovo Legion 5 Pro 2025 (`8086:7D67`, Samsung OLED `ATNA60HS01-0`) with `XeGfx 0.0.48` and `XeGfxAGDC 0.1.1`.
+
+## License
+
+`kexts/XeGfxIntelFB/`, `shim/`, and `build/` follow BSD 2-Clause (`NOTICE`). `plugin/` and `kexts/XeGfxAccel/` follow PolyForm Noncommercial 1.0.0 (`licenses/PolyForm-Noncommercial-1.0.0.md`). Source and build scripts only; no prebuilt `.kext` or Mach-O binaries are included.
+
+See [CHANGELOG.md](CHANGELOG.md) for all version logs.
 
 ---
 
