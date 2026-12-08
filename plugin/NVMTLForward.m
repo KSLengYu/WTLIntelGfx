@@ -234,14 +234,17 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
 }
 
 static const char *const kNVFwdClasses[] = {
-    "NVMTLDevice", "NVMTLCommandQueue", "NVMTLCommandBuffer", "NVMTLBuffer", "NVMTLTexture",
-    "NVMTLLibrary", "NVMTLFunction", "NVMTLArgumentEncoder", "NVMTLRenderPipelineState",
-    "NVMTLRenderCommandEncoder", "NVMTLBlitCommandEncoder", "NVMTLComputeCommandEncoder",
-    "NVMTLAccelerationStructureCommandEncoder", "NVMTLAccelerationStructure",
-    "NVMTLComputePipelineState", "NVMTLDepthStencilState", "NVMTLSamplerState", "NVMTLFence",
-    "NVMTLHeap", "NVMTLIndirectCommand", "NVMTLIndirectCommandBuffer",
-    "NVMTLParallelRenderCommandEncoder", "NVMTLRenderPipelineReflection", "NVMTLComputePipelineReflection", "NVMTLArgument",
-    "NVMTLStructType", "NVMTLStructMember", "NVMTLPointerType", "NVMTLTextureReferenceType", "NVMTLVertexAttribute",
+    NVMTL_CLASS_PREFIX "Device", NVMTL_CLASS_PREFIX "CommandQueue", NVMTL_CLASS_PREFIX "CommandBuffer",
+    NVMTL_CLASS_PREFIX "Buffer", NVMTL_CLASS_PREFIX "Texture", NVMTL_CLASS_PREFIX "Library",
+    NVMTL_CLASS_PREFIX "Function", NVMTL_CLASS_PREFIX "ArgumentEncoder", NVMTL_CLASS_PREFIX "RenderPipelineState",
+    NVMTL_CLASS_PREFIX "RenderCommandEncoder", NVMTL_CLASS_PREFIX "BlitCommandEncoder", NVMTL_CLASS_PREFIX "ComputeCommandEncoder",
+    NVMTL_CLASS_PREFIX "AccelerationStructureCommandEncoder", NVMTL_CLASS_PREFIX "AccelerationStructure",
+    NVMTL_CLASS_PREFIX "ComputePipelineState", NVMTL_CLASS_PREFIX "DepthStencilState", NVMTL_CLASS_PREFIX "SamplerState",
+    NVMTL_CLASS_PREFIX "Fence", NVMTL_CLASS_PREFIX "Heap", NVMTL_CLASS_PREFIX "IndirectCommand",
+    NVMTL_CLASS_PREFIX "IndirectCommandBuffer", NVMTL_CLASS_PREFIX "ParallelRenderCommandEncoder",
+    NVMTL_CLASS_PREFIX "RenderPipelineReflection", NVMTL_CLASS_PREFIX "ComputePipelineReflection",
+    NVMTL_CLASS_PREFIX "Argument", NVMTL_CLASS_PREFIX "StructType", NVMTL_CLASS_PREFIX "StructMember",
+    NVMTL_CLASS_PREFIX "PointerType", NVMTL_CLASS_PREFIX "TextureReferenceType", NVMTL_CLASS_PREFIX "VertexAttribute",
     NULL
 };
 

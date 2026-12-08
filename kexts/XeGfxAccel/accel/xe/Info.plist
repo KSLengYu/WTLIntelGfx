@@ -8,8 +8,8 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>XeGfxAccel</string>
 	<key>CFBundlePackageType</key><string>KEXT</string>
-	<key>CFBundleShortVersionString</key><string>0.9.13</string>
-	<key>CFBundleVersion</key><string>0.9.13</string>
+	<key>CFBundleShortVersionString</key><string>0.9.18</string>
+	<key>CFBundleVersion</key><string>0.9.18</string>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
@@ -35,8 +35,8 @@
 			<key>IOPropertyMatch</key><dict><key>nmxgpu-claimed</key><true/></dict>
 			<key>IOMatchCategory</key><string>IOAccelerator</string>
 			<key>IOProbeScore</key><integer>100</integer>
-			<key>MetalPluginName</key><string>../../../Library/GPUBundles/NVMTLDriver</string>
-			<key>MetalPluginClassName</key><string>NVMTLDevice</string>
+			<key>MetalPluginName</key><string>../../../Library/GPUBundles/XeMTLDriver</string>
+			<key>MetalPluginClassName</key><string>XeMTLDevice</string>
 		</dict>
 	</dict>
 </dict>

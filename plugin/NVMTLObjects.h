@@ -274,8 +274,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
-@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; BOOL _wsDisplaySwap; BOOL _wsOffscreenWait; } @end
+@interface NVMTLTexture () { @public nvk_image _stTwin; nvk_image _stTwinR8; void *_stTwinA8Set; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
 @interface NVMTLComputePipelineState () { @public NSString *_label; } @end

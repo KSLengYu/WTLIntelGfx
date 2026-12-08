@@ -5,6 +5,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import "XeMTLPrefix.h"
 #import <IOKit/IOKitLib.h>   // the decode service finds the GPU in the I/O registry (#175)
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -184,7 +185,7 @@ static nvk_queue *nvmtl_device_queue(void) {
 static bool nvmtl_accel_armed(void)
 {
     int v = 0; size_t n = sizeof v;
-    if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) != 0) return false;
+    if (sysctlbyname(NVMTL_ACCELFB_SYSCTL, &v, &n, NULL, 0) != 0) return false;
     return v != 0;
 }
 #include <dlfcn.h>
@@ -473,6 +474,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
               g_video_blackwell ? "Blackwell" : "before Blackwell");
         nvmtl_nvdec_register();
         nvmtl_nvdec_hevc_register();
+        nvmtl_nvencvt_register();
     });
 }
 static void nvmtl_nvenc_hevc_register(void)
@@ -555,6 +557,78 @@ static bool nvmtl_app_wants_dgpu(const char *me)
     fclose(f);
     return match;
 }
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <limits.h>
+static bool nvmtl_main_binary_links_opengl(void)
+{
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64) return false;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
+            lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LAZY_LOAD_DYLIB) {
+            const struct dylib_command *dc = (const struct dylib_command *)lc;
+            if (dc->dylib.name.offset < dc->cmdsize) {
+                const char *name = (const char *)dc + dc->dylib.name.offset;
+                if (strstr(name, "OpenGL.framework") || strstr(name, "GLEngine") || strstr(name, "GLUT.framework"))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+static bool nvmtl_is_system_apple_binary(const char *me)
+{
+    if (me && !strcmp(me, "legacyScreenSaver")) return false;
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return false;
+    char real[PATH_MAX];
+    const char *p = realpath(exe, real) ? real : exe;
+    return !strncmp(p, "/System/", 8) || !strncmp(p, "/usr/libexec/", 13) || !strncmp(p, "/usr/sbin/", 10);
+}
+static bool nvmtl_fb_has_display(const char *fbClass)
+{
+    io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(fbClass));
+    if (!fb) return false;
+    io_iterator_t it = IO_OBJECT_NULL;
+    bool online = false;
+    if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &it) == KERN_SUCCESS) {
+        for (io_object_t c; (c = IOIteratorNext(it)); IOObjectRelease(c)) {
+            if (IOObjectConformsTo(c, "IODisplayConnect")) online = true;
+        }
+        IOObjectRelease(it);
+    }
+    IOObjectRelease(fb);
+    return online;
+}
+static bool nvmtl_has_nvaccel(void)
+{
+    io_service_t nva = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
+    if (nva) { IOObjectRelease(nva); return true; }
+    return false;
+}
+static bool nvmtl_hybrid_state(bool *out_nv_headless)
+{
+    int nx = 1, hv = 0;
+    size_t nn = sizeof nx, hn = sizeof hv;
+    if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0 &&
+        sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0) {
+        if (out_nv_headless) *out_nv_headless = (hv != 0);
+        return true;
+    }
+    // App Sandboxes block sysctlbyname("debug.*") with EPERM; fall back to live IOKit service presence.
+    io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+    io_service_t xfb = nmx ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGfxIntelFramebuffer")) : IO_OBJECT_NULL;
+    io_service_t nva = xfb ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel")) : IO_OBJECT_NULL;
+    const bool dual = (nmx != IO_OBJECT_NULL && xfb != IO_OBJECT_NULL && nva != IO_OBJECT_NULL);
+    if (nva) IOObjectRelease(nva);
+    if (xfb) IOObjectRelease(xfb);
+    if (nmx) IOObjectRelease(nmx);
+    if (dual && out_nv_headless) *out_nv_headless = !nvmtl_fb_has_display("NVRMNVDAFramebuffer");
+    return dual;
+}
 static bool nvmtl_gpu_env_allows(uint16_t vendor)
 {
     const char *g = getenv("NVMTL_GPU");
@@ -563,33 +637,68 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
             return vendor == 0x10de;
         if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
             return vendor == 0x8086;
+        if (!strcasecmp(g, "all") || !strcasecmp(g, "both"))
+            return true;
         return true;
     }
     const char *me = getprogname();
     if (!me || !strcmp(me, "WindowServer")) return true;
-    int nx = 1, hv = 0;
-    size_t nn = sizeof nx, hn = sizeof hv;
-    if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0 &&
-        sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv == 1) {
-        return nvmtl_app_wants_dgpu(me) ? (vendor == 0x10de) : (vendor == 0x8086);
+    bool nv_headless = false;
+    if (!nvmtl_hybrid_state(&nv_headless)) return true;
+    const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
+    const bool uses_gl = nvmtl_main_binary_links_opengl();
+    // AppleMetalOpenGLRenderer (gldChoosePixelFormat) calls _gldCreateDevice on every online display's
+    // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
+    // (!nv_headless), expose both GPUs to all user/third-party apps (plus dGPU-listed or OpenGL binaries)
+    // while keeping built-in /System & /usr/libexec daemons offloaded onto Intel iGPU.
+    if (!nv_headless) {
+        if (wants_dgpu || uses_gl || !nvmtl_is_system_apple_binary(me))
+            return true;
+        return vendor == 0x8086;
     }
-    return true;
+    if (wants_dgpu)
+        return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
+    return vendor == 0x8086;
 }
 static bool nvmtl_process_is_allowed(uint16_t vendor)
 {
     const char *me = getprogname();
     if (!me) return false;
-    // A headless NVIDIA GPU (the display is on the Intel or AMD GPU) is a Metal device for apps only: WindowServer stays
-    // on the GPU that owns the display, as on Apple's two-GPU Macs. The list below cannot express this: "*" matches
-    // WindowServer before its "!WindowServer" line is reached.
-    // An Intel accelerator over XeGfx that owns the panel (BIOS Hybrid, NMIntelFB as its head) reports
-    // debug.nmxaccel_headless 0: WindowServer composites there. Any other AMD/Intel accelerator stays apps-only.
-    { int hv = 0, nx = 1; size_t hn = sizeof hv, nn = sizeof nx;
-      const int xe_owns_panel = vendor == 0x8086 &&
-                                sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
-      if (!strcmp(me, "WindowServer") && !xe_owns_panel && (vendor != 0x10de ||
-                                          (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
-          nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+#ifdef XEMTL_BUNDLE
+    if (vendor != 0x8086) {
+        nvlog("  XeMTLDriver skips non-Intel vendor %04x", vendor);
+        return false;
+    }
+#else
+    if (vendor == 0x8086) {
+        nvlog("  NVMTLDriver skips Intel vendor 8086 (served by XeMTLDriver)");
+        return false;
+    }
+#endif
+    // Dual-GPU multi-monitor / hybrid routing for WindowServer:
+    // - Intel XeGfx (0x8086): WindowServer allowed when debug.nmxaccel_headless == 0.
+    // - NVIDIA NVRM (0x10de): WindowServer allowed ONLY when debug.nvaccel_headless == 0 (external display attached).
+    if (!strcmp(me, "WindowServer")) {
+        if (vendor == 0x8086) {
+            int nx = 1; size_t nn = sizeof nx;
+            if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) != 0 || nx != 0) {
+                nvlog("  headless Intel GPU: no WindowServer Metal device (nmx_hl=%d)", nx);
+                return false;
+            }
+        } else if (vendor == 0x10de) {
+            if (access("/Library/GPUBundles/nvmtl-ws-off", F_OK) == 0) {
+                nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off");
+                return false;
+            }
+            int hv = 1; size_t hn = sizeof hv;
+            if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0 || hv != 0) {
+                nvlog("  headless NVIDIA GPU: no WindowServer Metal device (nva_hl=%d)", hv);
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
     if (getenv("NVMTL_ENABLE")) return true;
     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
     FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
@@ -605,7 +714,7 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
         if (*p == '!') { armedOnly = true; p++; while (*p == ' ' || *p == '\t') p++; }
         if (strcmp(p, "*") && strcmp(p, me)) continue;
         if (armedOnly && !nvmtl_accel_armed()) {
-            nvlog("  '%s' is armed-only and debug.nvaccelfb reads 0 -- no device (arm it with sysctl -w debug.nvaccelfb=1)", me);
+            nvlog("  '%s' is armed-only and %s reads 0 -- no device", me, NVMTL_ACCELFB_SYSCTL);
             break;
         }
         ok = true; break;
@@ -619,7 +728,7 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
-    nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
+    nvlog("%sDevice +load in pid %d (static class, image-owned) image %s at %s", NVMTL_CLASS_PREFIX, getpid(),
           nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
 }
 static void nvmtl_fill_pool_args(uint8_t *a, int second)
@@ -678,12 +787,17 @@ static void nvmtl_install_hw_resource_pools(id dev)
         nvmtl_nvdec_hevc_register();
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
-    } else if (nvmtl_vk_vendor() == 0x8086) {
-        /* Hybrid dual-GPU: libnvencvt talks directly to NVRM via IOKit, so Intel iGPU apps
-           (e.g. OBS using display-backed OpenGL-on-Metal) can still use RTX NVENC hardware */
-        int hv = 0; size_t hn = sizeof hv;
-        if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv == 1)
-            nvmtl_nvencvt_register();
+    } else if (nvmtl_vk_vendor() == 0x8086 && !nvmtl_gpu_env_allows(0x10de)) {
+        /* Hybrid / Dual-GPU: libnvencvt / libnvdec / libnvenc talk directly to NVRM via IOKit,
+           so Intel-only apps (e.g. Safari/browsers, system players) still use RTX NVDEC+NVENC hardware
+           without duplicate registration when NVMTLDriver (0x10de) is also active in the same process. */
+        if (nvmtl_has_nvaccel()) {
+            nvmtl_nvdec_register();
+            nvmtl_nvenc_register();
+            nvmtl_nvdec_hevc_register();
+            nvmtl_nvenc_hevc_register();
+            nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
+        }
     }
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
@@ -994,8 +1108,12 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
-    if (wantStex && !t->_stex) { static unsigned long lost; lost++;
-        if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
+    if (wantStex && !t->_stex) {
+        if (d.textureType != MTLTextureType2D || d.mipmapLevelCount > 1 || d.arrayLength > 1 || d.depth > 1 || (!a8 && nvmtl_vk_int_format(vkf))) {
+            static unsigned long lost; lost++;
+            if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost);
+        }
+    }
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
@@ -1619,7 +1737,7 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
             0x00020013, 2, 0x00030021, 3, 2,
             0x00050036, 2, 1, 0, 3, 0x000200F8, 4, 0x000100FD, 0x00010038 };
         NVMTLFunction *f = [NVMTLFunction new];
-        f->_spirv = [NSData dataWithBytes:w length:sizeof w]; f->_fname = @"(no fragment function)"; f->_stage = @"fragment";
+        f->_spirv = [NSData dataWithBytes:w length:sizeof w]; f->_fname = @"(no fragment function)"; f->_stage = @"fragment"; f->_refl = @{};
         fn = f;
     });
     return fn;
@@ -1727,8 +1845,9 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
         NSString *why = nil; NSData *fa = nvmtl_translate_samplers(ff, nil, a8mask, &why);
         if (!fa) return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: A8 target variant of %@ REFUSED: %@", ff->_fname, why ?: @"?"]);
         if (fa != ff->_spirv) {
+            (void)nvmtl_function_reflection(ff);
             ffx = [NVMTLFunction new]; ffx->_spirv = fa; ffx->_fname = ff->_fname; ffx->_stage = ff->_stage; ffx->_fc = ff->_fc;
-            ffx->_refl = ff->_refl; ffx->_airNames = ff->_airNames; ffx->_arguments = ff->_arguments; ffx->_embedded = ff->_embedded;
+            ffx->_refl = ff->_refl ?: @{}; ffx->_airNames = ff->_airNames; ffx->_arguments = ff->_arguments; ffx->_embedded = ff->_embedded;
             static _Atomic unsigned na8; if (atomic_fetch_add(&na8, 1) < 8)
                 nvlog("pipeline: %s writes alpha into A8 target(s) mask %#x (%lu B variant)", ff->_fname.UTF8String, a8mask, (unsigned long)fa.length);
         }
@@ -2205,6 +2324,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     uint64_t ws = nvmtl_vk_working_set();
     nvlog("recommendedMaxWorkingSetSize -> %llu MB", (unsigned long long)(ws >> 20));
     return ws;
+}
+- (BOOL)isLowPower {
+    const char *me = getprogname();
+    if (me && !strcmp(me, "WindowServer")) return NO;
+    return NVMTL_BUNDLE_VENDOR == 0x8086u;
 }
 - (BOOL)hasUnifiedMemory {
     // the Intel GPU shares system RAM; NVMTL_XE_UNIFIED=1 (nvrm610.conf) says so, off until an xe-guard run proves it

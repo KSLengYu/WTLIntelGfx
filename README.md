@@ -2,13 +2,13 @@
 
 [中文](README.zh-CN.md)
 
-Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX iGPU (`8086:7D67`) on Lenovo Legion 5 Pro 2025 (Samsung OLED `ATNA60HS01-0`, `2560x1600 @ 165 Hz`, macOS `26.7.3` `25G342`, running `1920x1200` HiDPI = `3840x2400 -> 2560x1600`).
+Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX iGPU (`8086:7D67`) + RTX 5070 Laptop (`10de:2D58`) Hybrid mode on Lenovo Legion 5 Pro 2025 (internal Samsung OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz` running `1920x1200` HiDPI + external `2560x1440 @ 200 Hz` DisplayPort monitor on macOS `26.7.3` `25G342`).
 
-Experimental fork, not ready for daily use. Tested on a single machine; stability and Hybrid dual-GPU behavior are still unverified for normal use.
+Experimental fork tested on one machine; source and scripts only.
 
 ## Credits
 
-- `watchthelight` ([watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)): core `XeGfx`, `XeGfxIntelFB`, `XeGfxAGDC`, build scripts, and base `xeflip` / `NVMTL` integration.
+- `watchthelight` ([watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx), [watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)): `XeGfx`, `XeGfxIntelFB`, `XeGfxAGDC`, `LegionHybrid`, build scripts, and base `xeflip` / `NVMTL` integration.
 - NullMoth Systems ([nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)): `NMXAccel` (`kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`) and `NVMTLDriver` (`plugin/`), PolyForm Noncommercial 1.0.0.
 - `samwu07` ([samwu07/xegfx-thinkbook14plus-mtl](https://github.com/samwu07/xegfx-thinkbook14plus-mtl), [WTLIntelGfx#31](https://github.com/watchthelight-labs/WTLIntelGfx/issues/31)): original ThinkBook patch stack (`bootvram` for `XeGfxIntelFB 0.9.x`, `auxbl`, `wsmark`, `hostsync`, `hostalias`, `framelog`, `surfpin`, `barrier-region`, `renderfix` log throttling) and issue `#31` 2D buffer-backed mipmap stand-in fix. Porting `bootvram` to `XeGfxIntelFB 0.10`, skipping PWM backlight matching for OLED, and Legion 5 Pro (`8086:7D67`) bring-up were done in this fork.
 - `jxy333967` ([xegfx-thinkbook14plus-mtl#2](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/2), [jianxunyun@dfeaac8](https://github.com/jxy333967/jianxunyun/commit/dfeaac89c81a)): `renderfix-plugin.patch` (texture barrier self-read snapshot refresh and read-only `bytesPerRow` fallback).
@@ -16,24 +16,26 @@ Experimental fork, not ready for daily use. Tested on a single machine; stabilit
 
 ## Changes in this fork
 
-- **XeGfxAccel 0.9.13** (`kexts/XeGfxAccel/accel/`):
+- **XeGfxAccel 0.9.18** (`kexts/XeGfxAccel/accel/`):
   - Replaced `thread_call` async flips with one persistent kernel thread (`nvXeFlipAsyncWorkerMain`), refcounting queued `IOSurface` / `NVDisplayPipe` outside locks and serializing `iopMapSurface()` under `gXfLock`. Default `debug.nvaccel_xeflip_async_worker=1`.
-  - Tuned the 16-thread SWAR 3:2 downscaler (`xeflip_core.h`) with CSE, source prefetch, and 64-byte stack-buffered `movntiq` writes.
-  - Raised `XF_SLOT_STRIDE` to 40 MiB (`0x02800000u`) so `3840x2400` surfaces fit contiguous GGTT scanout slots for `debug.nvaccel_xeflip_scaler=1`.
-- **XeGfxIntelFB 0.10.16** (`kexts/XeGfxIntelFB/`):
+  - Tuned the 16-thread SWAR 3:2 downscaler (`xeflip_core.h`) with CSE, source prefetch, 64-byte stack-buffered `movntiq` writes, and 10-bit `L10R` unpack/narrow handling.
+  - Raised `XF_SLOT_STRIDE` to 40 MiB (`0x02800000u`), raised `gSurfGpuWaitMs` to 300 ms, added kernel scanout surface tracking (`debug.xegfx_scanout_sids`) + sleep/shutdown `nvXeFlipShutdown`, and pointed `MetalPluginName` at `XeMTLDriver` (`XeMTLDevice`).
+- **XeGfxIntelFB 0.10.20** & **XeGfxAGDC 0.1.2** (`kexts/XeGfxIntelFB/`, `kexts/XeGfxAGDC/`):
   - Ported `bootvram` stolen-memory range + `IOFBDependentID`/`IOFBDependentIndex`/EDID `NVRMTiming` fixes onto `0.10` and bypassed PWM backlight matching on OLED (`XeGfxAGDC noidx 1` / `0xe00002be` on Legion).
-  - Added OLED DPCD AUX brightness (`0x340`-`0x357`, `4-500 nits`, `APP0002`), 16:10 HiDPI modes, hardware cursor scaling, and Pipe A ~165 Hz VBL delivery.
-- **NVMTLDriver** (`plugin/`, `build/build_plugin.sh`):
-  - Reworked cross-queue `submitAhead` commit ordering and single-in-flight `hostCopy` gating in `NVMTLEventSync.m`.
-  - Added `_hostRO` flag on read-only `newBufferWithBytesNoCopy:` pages to skip redundant per-frame `memcpy`.
-  - Built with `-O2`; polled `xe-live` via CAS on commit; disabled `VK_EXT_mutable_descriptor_type` for `WindowServer`; added `__builtin_ctzll` descriptor scanning, 64-entry IOSurface format cache, and 2048-set `g_set_freelist`.
+  - Added OLED DPCD AUX brightness (`0x340`-`0x357`, `4-500 nits`, `APP0002`) + 0-nit panel blanking (`debug.xeintelfb_blank`), 16:10 HiDPI modes, HiDPI hardware cursor image scaling (`debug.xeintelfb_cursor_scale`), 10-bpc AGDC reporting, and Pipe A ~165 Hz VBL delivery.
+- **NVMTLDriver & XeMTLDriver** (`plugin/`, `build/build_plugin.sh`, `tools/hybrid/`):
+  - Reworked cross-queue `submitAhead` commit ordering and single-in-flight `hostCopy` gating in `NVMTLEventSync.m`; routed Intel `'XGDR'` surface completion marks to `NMXAccel`.
+  - Added `_hostRO` flag on read-only `newBufferWithBytesNoCopy:` pages to skip redundant per-frame `memcpy`, 256B-aligned buffer-texture row repack views, and `RGBA16F` / `A8Unorm` compute-swizzled storage twins.
+  - Polled `xe-live` via CAS on commit; disabled `VK_EXT_mutable_descriptor_type` for `WindowServer`; added `__builtin_ctzll` descriptor scanning, 64-entry IOSurface format cache, and 2048-set `g_set_freelist`.
   - **v0.2** (`plugin/nvmtl_vk.c`): added 32-entry per-CB exact-match descriptor set cache (`scache[2][32]`, disable with `NVMTL_NO_SET_CACHE=1`) and warm `{VkCommandPool, VkCommandBuffer}` reuse via `vkResetCommandPool` (disable with `NVMTL_NO_POOL_RESET=1`).
-  - **v0.3** (`plugin/NVMTLDevice.m`, `plugin/NVMTLObjects.m`, `plugin/nvmtl_vk.{c,h}`): split `nvmtl_vk_probe_accelerator()` from `nvmtl_vk_set_accelerator()` and moved vendor allow-list and headless checks before setting `g_vendor` so a rejected accelerator cannot lock the process onto the wrong GPU; added `NVMTL_GPU` override (`intel`/`nvidia`/`8086`/`10de`/`igpu`/`dgpu`, kept past the `NVMTL_RELEASE` env scrub) and `/Library/GPUBundles/nvmtl-dgpu.txt` per-app routing so `WindowServer` and unlisted apps stay on Intel iGPU while listed apps offload to RTX 5070; Intel iGPU processes also run `nvmtl_nvencvt_register()` when `debug.nvaccel_headless=1` so apps using display-backed Intel OpenGL (such as OBS) keep hardware OpenGL (`4.1 Metal - 90.5`) alongside RTX 5070 NVENC.
+  - **v0.3** (`plugin/NVMTLDevice.m`, `plugin/NVMTLObjects.m`, `plugin/nvmtl_vk.{c,h}`): split `nvmtl_vk_probe_accelerator()` from `nvmtl_vk_set_accelerator()`, added `NVMTL_GPU` override and `/Library/GPUBundles/nvmtl-dgpu.txt` per-app routing, and wired cross-GPU `NVDEC`/`NVENC` registration for Intel processes.
+  - **v0.4** (`plugin/XeMTLPrefix.h`, `plugin/NVMTLDevice.m`, `plugin/NVMTLObjects.m`, `plugin/nvmtl_vk.c`, `tools/hybrid/`): built isolated `XeMTLDriver` (`0x8086`) + `NVMTLDriver` (`0x10de`) bundles (`67` `XeMTL*` classes, `0` collisions) for simultaneous dual-display zero-copy `WindowServer` compositing; enabled `VK_EXT_attachment_feedback_loop_layout` across all processes and preserved AIR reflection on specialized/cloned pipelines to fix macOS 26 `RenderBox` 2-MRT layered icon alpha holes; exposed both GPUs (`isLowPower=YES` on Intel, `NO` on NVIDIA) to user/OpenGL apps when both displays are online (fixing `AppleMetalOpenGLRenderer` `gldChoosePixelFormat +767` crash in OBS) while keeping `/System` and `/usr/libexec` daemons on Intel iGPU with IOKit sandbox fallback; added `autostart-boot.sh` and `shutdown-quiesce.sh`.
 
 ## Benchmarks
 
 Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560x1600`, `dl_hz=164.85`, `debug.nvaccel_xeflip_scaler=0`, `async_worker=1`, `threads=16`):
 
+- **v0.4** (Hybrid dual-display zero-copy cold boot, internal `1920x1200 @ 165 Hz` HiDPI on Intel `xeflip` `copied=0` `flip_us=2 us` + external `LG ULTRAGEAR 2560x1440 @ 200 Hz` on RTX 5070 `iop_flip`, `-O1` release build): `bench_mtl` Intel `ws_quads 210-220 ms`, RTX 5070 `ws_quads 55.66 ms`; `ISGenerationRequest` pixel diff vs Apple M1 Pro across 6 layered Tahoe icons 42/42 points within `+-1/255` (`10/10` apps `1024/1024` center pixels `alpha >= 245`); OBS 33.0.3 Finder launch runs RTX 5070 OpenGL (`4.1 Metal - 90.5`, `virtualScreens=3`) + `NVENC` H.264/HEVC while 20+ `/System` daemons stay on Intel `NMXAccel`; 5 consecutive `shutdown -r now` cycles finished in `9.26 s`, `2.63 s`, `10.30 s`, `12.09 s`, `13.61 s` (`ssh` up in `44.14-55.37 s`, `shutdownStall +0`, `0` panics).
 - **v0.3** (Hybrid dual-GPU cold boot, `debug.nmxaccel_headless=0`, `debug.nvaccel_headless=1`, RTX 5070 PCIe Gen5 x8): `bench_mtl` default (Intel Arrow Lake Xe-LPG) `ws_quads 215.50 ms` (`iosurface_churn 250.24 ms`) vs dGPU-listed (NVIDIA RTX 5070 Laptop GPU, `NVK GB206-B`) `ws_quads 56.56 ms` (`iosurface_churn 280.50 ms`); default Swift probe verified Intel `4.1 Metal - 90.5` OpenGL + `org.nvenc.videoencoder.{avc,hevc,av1}` (`NVMTL_NVENCVT=1`, 3/3 720p H.264 frames `status=0`) in one process while `WindowServer` stayed on iGPU.
 - **v0.2** (`drag_bench` 8s run, middle 5s steady-state window): opaque `161.5 FPS` (`809` flips in `5.009 s`, `scale_us=1238`), blur `153.5 FPS` (`769` flips in `5.008 s`, `scale_us=1213`), `drop=0`, `timeouts=0`.
 - `v0.2` (`drag_bench` 3s full-process wall-clock incl. ~0.5 s startup, background `/usr/bin/log` at `72%-79%` CPU): opaque `472` (`134.3 FPS`) and `523` (`142.3 FPS`) flips; blur `479` (`133.5 FPS`) and `481` (`135.1 FPS`) flips; `drop=0`, `timeouts=0`, `iop_fail=0`.
@@ -43,9 +45,11 @@ Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560
 
 - `debug.nvaccel_xeflip_scaler=1` causes black screens when dragging windows and distorted fonts on `3840x2400 -> 2560x1600 @ 165 Hz`; `drag_bench` flips match `scaler=0` (`93.3`/`89.5` vs `94.9`/`88.9 FPS`), so default stays `0`.
 - Only tested on Lenovo Legion 5 Pro 2025 (`8086:7D67`, Samsung OLED `ATNA60HS01-0`) with `XeGfx 0.0.48` and `XeGfxAGDC 0.1.1`.
-- External displays, HDMI/DP audio, and sleep/wake are not supported (`XeGfxIntelFB` only drives the built-in eDP panel).
-- Hybrid dual-GPU mode on Legion 5 Pro 2025 requires NullMoth `NVRM 3.0` + `NVAccel 3.0` (without `NVRMFB`/`NVRMAGDC`), a PCI power-on helper for `RP01` (`/PC00/RP01@60000`, ACPI `/_SB/PC00/RP01@60000`), and 4 OpenCore `ACPI -> Patch` entries converting module-level `Store` statements (`_SB.PGPI.SBRG`, `PC00.RP01.{RSTG,PWRG,WAKG}`) to `Method`s.
-- `NVRM 3.0` built-in RTD3 (`nvrtd3=1` / `nvrtd3res`) fails on `AppleACPIPlatform` (`0xe00002c2` on backslash/dot paths), so RTX 5070 stays powered while `NVRM` is attached until reboot; boot without dGPU power-on when running on battery.
+- `XeGfxIntelFB` only drives the internal eDP panel. External displays connect through RTX 5070 ports (`NVRM 3.0` with 1-byte `_nvDPLibSetAdaptiveSync` `0x403a84: 0x41 -> 0xc3` NULL-vtable guard, `NVRMFB 3.0` with `headOff`/`wake` VBlank unregister trampoline, and `NVRMAGDC 0.1`).
+- Plugging in an external monitor after booting headless (`debug.nvaccel_headless=1`) does not auto-switch `WindowServer` yet; plug in before boot or restart `WindowServer` after arming `debug.nvaccel_iop_flip=1`.
+- No DP/HDMI audio on RTX 5070 (`10de:22eb` attaches after `VoodooHDA`), no S3/S0ix system sleep/wake (`pmset sleep 0`), and 10-bit/HDR/VRR (`nvfb10bit`, `nvfbhdr`, `nvfbvrr`) stay off.
+- Hybrid dual-GPU PCIe hot-add on Legion 5 Pro 2025 uses `LegionHybrid 0.2.3` (`RP01` `/PC00/RP01@60000`, `legionhybrid=arm`) and 4 OpenCore `ACPI -> Patch` entries converting module-level `Store` statements (`_SB.PGPI.SBRG`, `PC00.RP01.{RSTG,PWRG,WAKG}`) to `Method`s.
+- `NVRM 3.0` built-in RTD3 (`nvrtd3=1` / `nvrtd3res`) fails on `AppleACPIPlatform` (`0xe00002c2` on backslash/dot paths, plus `RP01` `LDIS` must clear before `PXP._ON`), so RTX 5070 stays powered until reboot once brought online; run `sudo legion-dgpu auto-off` for 0W pure-iGPU battery boots.
 - No Intel QuickSync VideoToolbox encoder exists in `XeGfx`; use RTX 5070 NVENC in dual-GPU mode or software `x264` in iGPU-only mode.
 
 ## License

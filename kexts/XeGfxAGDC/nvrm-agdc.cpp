@@ -18,7 +18,7 @@ extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_retur
 // the same AGDC for the Intel GPU over XeGfx (branch xe): IOPresentment pairs a framebuffer with its display pipe only
 // through an AGDC service on the GPU, so without one WindowServer finds no pipe for the boot framebuffer (N-249).
 // Own class, bundle and sysctl names, because NVRMAGDC loads on the same machine.
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.1", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.2", _start, _stop) }
 #define NVDADeviceControl XeGfxDeviceControl
 #define NVDAGDCLoader     XeGfxAGDCLoader
 #define AGDC_FB_CLASS     "IONDRVFramebuffer"
@@ -64,6 +64,8 @@ extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.1", _start, _s
 #define sysctl__debug_nvrmfb_agdc_fbcapex_asked sysctl__debug_xegfx_agdc_fbcapex_asked
 #define nvrmfb_agdc_fbcapex_served xegfx_agdc_fbcapex_served
 #define sysctl__debug_nvrmfb_agdc_fbcapex_served sysctl__debug_xegfx_agdc_fbcapex_served
+#define nvrmfb_agdc_bpc xegfx_agdc_bpc
+#define sysctl__debug_nvrmfb_agdc_bpc sysctl__debug_xegfx_agdc_bpc
 #else
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVRMAGDC, "0.1", _start, _stop) }
 #define AGDC_FB_CLASS     "NVRMNVDAFramebuffer"
@@ -114,6 +116,7 @@ static SInt64 gAgdcClientSet = 0;
 // the plane-scaler one alone. The masks show which types WindowServer asked for (bit t = type t) and which we served. </wtl>
 static int    gAgdcFbcapex = 0;
 static int    gAgdcFbcapexAsked = 0, gAgdcFbcapexServed = 0;
+static int    gAgdcBpc = 10;
 #endif
 // Slot-table rescans done while answering 0x980 (see nvdaAgdcRescanForReply).
 static SInt64 gAgdcRescans = 0;
@@ -163,7 +166,12 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
     const UInt32 bit = (idx >= 0 && idx < 32) ? (1u << idx) : 0;
     if (bit) OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5Asked);
-    if (r == NVK5_R_LINK) { OSAddAtomic64(1, &gAgdcK5Link); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask); return kIOReturnSuccess; }
+    if (r == NVK5_R_LINK) {
+#ifdef NMX_XEGFX
+        if (gAgdcBpc >= 10 && out) ((struct NVAGDCLinkConfig *)out)->timing.bitsPerColorComponent = 0x0004;
+#endif
+        OSAddAtomic64(1, &gAgdcK5Link); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask); return kIOReturnSuccess;
+    }
     if (r == NVK5_R_CAPS) { OSAddAtomic64(1, &gAgdcK5Caps); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5CapsMask); return kIOReturnSuccess; }
     if (r == NVK5_R_UNSUPPORTED) return kIOReturnUnsupported;
     if (r == NVK5_R_NOTFOUND && idx >= 0 && (unsigned)idx < nh && !slot[idx]) why = 0x30;
@@ -395,6 +403,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_client_set, CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_fbcapex, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gAgdcFbcapex, 0, "1 = also answer 0x711 types 1, 2, 4, 8 (needs K5; boot-arg xegfxagdc_fbcapex sets it at load)");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_fbcapex_asked, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcFbcapexAsked, 0, "bit t = a 0x711 request named type t");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_fbcapex_served, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcFbcapexServed, 0, "bit t = a 0x711 request for type t answered by the fbcapex switch");
+SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_bpc, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gAgdcBpc, 0, "10 = report 10 bpc in AGDC LinkConfig; 8 = 8 bpc");
 #endif
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_rescans, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcRescans, "slot-table rescans done while answering 0x980 (a framebuffer that started after boot)");
 SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_maxfb,   CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcMaxFBOut, 0, "maxFramebuffers in our last 0x980 reply (0 = never asked)");
@@ -416,6 +425,7 @@ static void nvdaAgdcRemoveSysctl(void)
 #ifdef NMX_XEGFX
     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex); sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_asked);
     sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_served);
+    sysctl_unregister_oid(&sysctl__debug_nvrmfb_agdc_bpc);
 #endif
 }
 static void nvdaAgdcInstallSysctl(void)
@@ -432,6 +442,7 @@ static void nvdaAgdcInstallSysctl(void)
 #ifdef NMX_XEGFX
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_asked);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbcapex_served);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_bpc);
 #endif
 }
 
@@ -450,6 +461,11 @@ bool NVDAGDCLoader::start(IOService *provider)
     if (!IOService::start(provider)) return false;
 #ifdef NMX_XEGFX
     { int v = 0; if (PE_parse_boot_argn("xegfxagdc_fbcapex", &v, sizeof v)) gAgdcFbcapex = v != 0; }   // <wtl> A/B switch, off by default </wtl>
+    {
+        int no10 = 0, val10 = 1;
+        if (PE_parse_boot_argn("-xeintelfbno10bit", &no10, sizeof no10)) gAgdcBpc = 8;
+        else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10) && !val10) gAgdcBpc = 8;
+    }
 #endif
     nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
 }

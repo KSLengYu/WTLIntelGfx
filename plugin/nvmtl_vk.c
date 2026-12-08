@@ -889,7 +889,8 @@ static int nvmtl_vk_initialize(void)
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, v12.pNext, VK_TRUE };
             v12.pNext = &fblf;
             g_feedback_loop = 1;
-            g_feedback_loop_ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+            const char *nofbl = getenv("NVMTL_NO_FBLOOP");
+            g_feedback_loop_ws = !(nofbl && nofbl[0] == '1');
         }
     }
     nvlog("vk: VK_EXT_attachment_feedback_loop_layout %s (ws=%d)", g_feedback_loop ? "ON" : "OFF", g_feedback_loop_ws);
@@ -2022,10 +2023,18 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 static int nvmtl_gpu_headless(void)
 {
     static int h = -1;
-    /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
+    /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so IOSurfaces copy to sysmem */
     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
-    if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
+    if (h < 0) {
+        int v = 0, nx = 1; size_t n = sizeof v, nn = sizeof nx;
+        int nv_hl = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
+        int xe_active = sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
+        const char *me = getprogname();
+        int is_ws = me && !strcmp(me, "WindowServer");
+        h = nv_hl || (xe_active && !is_ws);
+        if (h) nvlog("headless/dual-GPU sync (%s): IOSurfaces are copied out to system memory (nv_hl=%d xe=%d ws=%d)",
+                     me ?: "?", nv_hl, xe_active, is_ws);
+    }
     return h;
 }
 int nvmtl_vk_surface_share_on(void)
@@ -2070,8 +2079,11 @@ static uint32_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // NVAccel on NVIDIA, NMXAccel over XeGfx (nmx_accel_names.h), as the accelerator lookup above
-        io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
+        // Hybrid dual-GPU: on Intel/AMD (non-0x10de), 'XGDR' lives on NMXAccel (XeGfxAccel), NOT NVIDIA NVAccel.
+        io_service_t s = IO_OBJECT_NULL;
+        if (nvmtl_vk_vendor() != 0x10de)
+            s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (!s) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
         if (!s) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
         if (!s) { nvlog("WindowServer marks: no NVAccel/NMXAccel service"); return; }
         kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0x58474452u /* 'XGDR' */, &g_xgdr_mark);
@@ -2100,11 +2112,11 @@ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
 {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
-    // <wsmark> NMXAccel over XeGfx (nmx_accel_names.h) publishes NVAccelSurfaceWait too. Looked up only as NVAccel, the
-    // Intel desktop kept the late release order with its kernel waits on (2026-11-03 15:44: "marked newest after the GPU
-    // finishes"), and every swap that waited in a transaction for a mark the completion thread could only send after
-    // publishing (which needs the accelerator) ran into the 100 ms timeout: 116 timeouts, 116 late ready marks.
+    io_service_t s = IO_OBJECT_NULL;
+    if (nvmtl_vk_vendor() != 0x10de)
+        s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+    // <wsmark> NMXAccel over XeGfx (nmx_accel_names.h) publishes NVAccelSurfaceWait too.
+    if (!s) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
     if (!s) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
     if (!s) return 0;
     CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfaceWait"), kCFAllocatorDefault, 0);
@@ -4015,7 +4027,7 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
     // loop Vulkan allows), and every pass declares them so every pipeline of the pass stays compatible
     VkAttachmentReference iref[NVMTL_NCOL];
     const int fetch = nvmtl_fbfetch_on() && ncol;
-    const int fbl = g_feedback_loop_ws && ncol && !fetch;
+    const int fbl = g_feedback_loop_ws && ncol;
     for (uint32_t i = 0; (fetch || fbl) && i < ncol; i++) {
         if (cref[i].attachment != VK_ATTACHMENT_UNUSED)
             cref[i].layout = fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
@@ -4029,7 +4041,7 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, fbl ? VK_ACCESS_SHADER_READ_BIT : (VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT),
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, (fetch ? VK_ACCESS_INPUT_ATTACHMENT_READ_BIT : 0) | VK_ACCESS_SHADER_READ_BIT,
           fbl ? 0 : VK_DEPENDENCY_BY_REGION_BIT } };
     VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, atts, 1, &sp, (fetch || fbl) ? 3u : 2u, deps };
     return pvkCreateRenderPass(g_dev, &rpci, NULL, out);
@@ -5589,7 +5601,7 @@ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *p, uint32_t loa
     VkSubpassDescriptionDepthStencilResolve dsr = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE, NULL, dm, sm, &drref };
     VkAttachmentReference2 iref2[NVMTL_NCOL];
     const int fetch = nvmtl_fbfetch_on() && ncol;
-    const int fbl = g_feedback_loop_ws && ncol && !fetch;
+    const int fbl = g_feedback_loop_ws && ncol;
     for (uint32_t i = 0; (fetch || fbl) && i < ncol; i++) {
         if (cref[i].attachment != VK_ATTACHMENT_UNUSED)
             cref[i].layout = fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
@@ -5604,7 +5616,7 @@ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *p, uint32_t loa
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, fbl ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, (fetch ? VK_ACCESS_INPUT_ATTACHMENT_READ_BIT : 0) | VK_ACCESS_SHADER_READ_BIT,
           fbl ? 0 : VK_DEPENDENCY_BY_REGION_BIT, 0 } };
     VkRenderPassCreateInfo2 rci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, NULL, 0, n, atts, 1, &sp, (fetch || fbl) ? 3u : 2u, deps2, 0, NULL };
     return pvkCreateRenderPass2(g_dev, &rci, NULL, out);
@@ -7604,6 +7616,146 @@ int nvmtl_vk_cmd_sum_occlusion(nvk_cmdbuf *c, nvk_buffer *src, size_t first, uin
     return 0;
 }
 
+#include "nvmtl_a8_swiz_spv.h"
+enum { NVMTL_MAX_A8_POOLS = 16 };
+typedef struct { VkDescriptorPool pool; VkDescriptorSet set; } nvk_a8_dset;
+static pthread_mutex_t g_a8_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkDescriptorSetLayout g_a8_dlayout;
+static VkPipelineLayout g_a8_layout;
+static VkPipeline g_a8_pipeline;
+static VkDescriptorPool g_a8_pools[NVMTL_MAX_A8_POOLS];
+static unsigned g_a8_npools;
+
+static int nvmtl_a8_init_locked(void)
+{
+    if (g_a8_pipeline) return 0;
+    VkDescriptorSetLayoutBinding b[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b };
+    if (pvkCreateDescriptorSetLayout(g_dev, &dli, NULL, &g_a8_dlayout) != VK_SUCCESS) return -1;
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_a8_dlayout, 1, &push };
+    if (pvkCreatePipelineLayout(g_dev, &li, NULL, &g_a8_layout) != VK_SUCCESS) {
+        pvkDestroyDescriptorSetLayout(g_dev, g_a8_dlayout, NULL); g_a8_dlayout = VK_NULL_HANDLE; return -1;
+    }
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo sm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                   sizeof nvmtl_a8_swiz_spv, nvmtl_a8_swiz_spv };
+    if (pvkCreateShaderModule(g_dev, &sm, NULL, &mod) != VK_SUCCESS) {
+        pvkDestroyPipelineLayout(g_dev, g_a8_layout, NULL); g_a8_layout = VK_NULL_HANDLE;
+        pvkDestroyDescriptorSetLayout(g_dev, g_a8_dlayout, NULL); g_a8_dlayout = VK_NULL_HANDLE; return -1;
+    }
+    VkPipelineShaderStageCreateInfo stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+                                             VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL };
+    VkComputePipelineCreateInfo pi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+                                       stage, g_a8_layout, VK_NULL_HANDLE, -1 };
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult r = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &pipe);
+    pvkDestroyShaderModule(g_dev, mod, NULL);
+    if (r != VK_SUCCESS || !pipe) {
+        pvkDestroyPipelineLayout(g_dev, g_a8_layout, NULL); g_a8_layout = VK_NULL_HANDLE;
+        pvkDestroyDescriptorSetLayout(g_dev, g_a8_dlayout, NULL); g_a8_dlayout = VK_NULL_HANDLE;
+        nvlog("a8 swizzle compute pipeline create FAILED (%d)", (int)r);
+        return -1;
+    }
+    g_a8_pipeline = pipe;
+    return 0;
+}
+
+int nvmtl_vk_a8_twin_create(uint32_t w, uint32_t h, nvk_image *out_rgba, nvk_image *out_r8, void **out_dset)
+{
+    if (!w || !h || !out_rgba || !out_r8 || !out_dset) return -1;
+    *out_dset = NULL;
+    memset(out_rgba, 0, sizeof *out_rgba);
+    memset(out_r8, 0, sizeof *out_r8);
+    pthread_mutex_lock(&g_a8_lock);
+    int ir = nvmtl_a8_init_locked();
+    pthread_mutex_unlock(&g_a8_lock);
+    if (ir) return -1;
+    if (nvmtl_vk_image_create_typed(w, h, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, 2, 1, out_rgba) || !out_rgba->storage) {
+        if (out_rgba->img) nvmtl_vk_image_destroy(out_rgba);
+        memset(out_rgba, 0, sizeof *out_rgba); return -1;
+    }
+    if (nvmtl_vk_image_create_typed(w, h, VK_FORMAT_R8_UNORM, 1, 0, 1, 1, 2, 1, out_r8) || !out_r8->storage) {
+        if (out_r8->img) nvmtl_vk_image_destroy(out_r8);
+        nvmtl_vk_image_destroy(out_rgba);
+        memset(out_rgba, 0, sizeof *out_rgba); memset(out_r8, 0, sizeof *out_r8); return -1;
+    }
+    nvk_a8_dset *ds = (nvk_a8_dset *)calloc(1, sizeof *ds);
+    if (!ds) {
+        nvmtl_vk_image_destroy(out_r8); nvmtl_vk_image_destroy(out_rgba); return -1;
+    }
+    pthread_mutex_lock(&g_a8_lock);
+    VkDescriptorPool chosen = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    for (unsigned i = 0; i < g_a8_npools; i++) {
+        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_a8_pools[i], 1, &g_a8_dlayout };
+        if (pvkAllocateDescriptorSets(g_dev, &ai, &set) == VK_SUCCESS) { chosen = g_a8_pools[i]; break; }
+    }
+    if (!chosen && g_a8_npools < NVMTL_MAX_A8_POOLS) {
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024 };
+        VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
+                                           VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512, 1, &ps };
+        VkDescriptorPool np = VK_NULL_HANDLE;
+        if (pvkCreateDescriptorPool(g_dev, &pci, NULL, &np) == VK_SUCCESS && np) {
+            g_a8_pools[g_a8_npools++] = np;
+            VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, np, 1, &g_a8_dlayout };
+            if (pvkAllocateDescriptorSets(g_dev, &ai, &set) == VK_SUCCESS) chosen = np;
+        }
+    }
+    pthread_mutex_unlock(&g_a8_lock);
+    if (!chosen || !set) {
+        free(ds); nvmtl_vk_image_destroy(out_r8); nvmtl_vk_image_destroy(out_rgba); return -1;
+    }
+    VkDescriptorImageInfo ii[2] = {
+        { VK_NULL_HANDLE, (VkImageView)out_r8->view, VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, (VkImageView)out_rgba->view, VK_IMAGE_LAYOUT_GENERAL },
+    };
+    VkWriteDescriptorSet wds[2] = {
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[0], NULL, NULL },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1], NULL, NULL },
+    };
+    pvkUpdateDescriptorSets(g_dev, 2, wds, 0, NULL);
+    ds->pool = chosen; ds->set = set;
+    *out_dset = ds;
+    return 0;
+}
+
+void nvmtl_vk_a8_twin_destroy(nvk_image *rgba, nvk_image *r8, void *dset)
+{
+    if (dset) {
+        nvk_a8_dset *ds = (nvk_a8_dset *)dset;
+        if (ds->pool && ds->set) {
+            pthread_mutex_lock(&g_a8_lock);
+            pvkFreeDescriptorSets(g_dev, ds->pool, 1, &ds->set);
+            pthread_mutex_unlock(&g_a8_lock);
+        }
+        free(ds);
+    }
+    if (r8 && r8->img) nvmtl_vk_image_destroy(r8);
+    if (rgba && rgba->img) nvmtl_vk_image_destroy(rgba);
+}
+
+int nvmtl_vk_cmd_a8_twin_sync(nvk_cmdbuf *c, nvk_image *r8, nvk_image *rgba, void *dset, uint32_t w, uint32_t h, uint32_t dir)
+{
+    if (!c || c->in_rp || !r8 || !rgba || !r8->img || !rgba->img || !dset || !w || !h || !g_a8_pipeline) return -1;
+    nvk_a8_dset *ds = (nvk_a8_dset *)dset;
+    img_to(c, r8, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    img_to(c, rgba, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    nvmtl_vk_cmd_barrier(c);
+    pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_a8_pipeline);
+    pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_a8_layout, 0, 1, &ds->set, 0, NULL);
+    struct { uint32_t w, h, dir; } pc = { w, h, dir };
+    pvkCmdPushConstants(c->cb, g_a8_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    pvkCmdDispatch(c->cb, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    nvmtl_vk_cmd_barrier(c);
+    return 0;
+}
+
 enum { NVMTL_OCCLUSION_PAGE = 128 };
 typedef struct nvmtl_occlusion_page {
     struct nvmtl_occlusion_page *next;
@@ -8672,6 +8824,24 @@ int nvmtl_vk_srgb_format(uint32_t fmt)
     case VK_FORMAT_R8_SRGB: case VK_FORMAT_R8G8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
     case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;
     default: return 0;
+    }
+}
+int nvmtl_vk_int_format(uint32_t vkfmt)
+{
+    switch (vkfmt) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+        return 1;
+    default:
+        return 0;
     }
 }
 int nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, uint32_t w, uint32_t h)

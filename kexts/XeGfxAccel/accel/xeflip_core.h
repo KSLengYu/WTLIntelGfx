@@ -37,6 +37,9 @@ typedef unsigned char xf_u8;
 static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 
 #define XF_TRANSCONF(p)		(0x70008u + (xf_u32)(p) * 0x1000u)
+#define XF_CDCLK_CTL		0x46000u
+#define XF_TRANS_HTOTAL(p)	(0x60000u + (xf_u32)(p) * 0x1000u)
+#define XF_TRANS_VTOTAL(p)	(0x6000cu + (xf_u32)(p) * 0x1000u)
 #define XF_FRMCOUNT(p)		(0x70040u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_CTL(p)		(0x70180u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_STRIDE(p)	(0x70188u + (xf_u32)(p) * 0x1000u)
@@ -44,6 +47,11 @@ static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 #define XF_PLANE_SURF(p)	(0x7019cu + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_SURFLIVE(p)	(0x701acu + (xf_u32)(p) * 0x1000u)
 #define XF_PIPE_SRCSZ(p)	(0x6001cu + (xf_u32)(p) * 0x1000u)
+#define XF_PIPE_MISC(p)		(0x70030u + (xf_u32)(p) * 0x1000u)
+#define XF_PIPE_MISC_DITHER_EN	(1u << 4)
+#define XF_PLANE_CTL_FMT_MASK	(0x1fu << 23)
+#define XF_PLANE_CTL_FMT_XRGB8888	(8u << 23)
+#define XF_PLANE_CTL_FMT_XRGB2101010	(4u << 23)
 #define XF_PLANE_POS(p)		(0x7018cu + (xf_u32)(p) * 0x1000u)
 #define XF_PS_WIN_POS(p)	(0x68170u + (xf_u32)(p) * 0x800u)
 #define XF_PS_WIN_SZ(p)		(0x68174u + (xf_u32)(p) * 0x800u)
@@ -87,7 +95,8 @@ struct xf {
 	xf_u32 base[XF_SLOTS];		/* GGTT address of each slot once xf_place() ran; 0 = no usable range */
 	int placed;
 	xf_u32 panel_w, panel_h, boot_stride, cur_w, cur_h, cur_pitch;
-	int scaler_on;
+	xf_u32 boot_ctl, boot_pipe_misc;
+	int scaler_on, cur_10bit;
 };
 
 /* the kernel sleeps here (IOSleep), the host test advances its fake panel */
@@ -127,7 +136,8 @@ static int xf_pipe_native(volatile xf_u8 *bar, xf_u32 *pw_out, xf_u32 *ph_out, x
 		xf_u32 stride = (xf_rd(bar, XF_PLANE_STRIDE(p)) & 0x7ffu) * 64u;
 		if (!(xf_rd(bar, XF_TRANSCONF(p)) & 0x80000000u) || !(ctl & 0x80000000u))
 			continue;
-		if (((ctl >> 23) & 0x1fu) != 8 || ((ctl >> 10) & 0x7u) != 0) {
+		xf_u32 fmt = (ctl >> 23) & 0x1fu;
+		if ((fmt != 8u && fmt != 4u) || ((ctl >> 10) & 0x7u) != 0) {
 			why = XF_PLANE_FMT;
 			continue;
 		}
@@ -139,6 +149,31 @@ static int xf_pipe_native(volatile xf_u8 *bar, xf_u32 *pw_out, xf_u32 *ph_out, x
 		}
 	}
 	return why;
+}
+
+static inline xf_u32 xf_scaler_phase(xf_u32 src, xf_u32 dst)
+{
+	xf_u64 scale = dst ? (((xf_u64)src << 16) / dst) : 0x10000ull;
+	xf_u64 phase = (scale > 0x10000ull) ? ((scale - 0x10000ull) >> 1) : 0ull;
+	return ((xf_u32)((phase >> 16) & 0x1fu) << 16) | ((xf_u32)((phase & 0xffffu) >> 1) << 1);
+}
+
+static inline int xf_scaler_cdclk_ok(volatile xf_u8 *bar, int p, xf_u32 src_w, xf_u32 src_h, xf_u32 pw, xf_u32 ph)
+{
+	xf_u32 cdclk_ctl = xf_rd(bar, XF_CDCLK_CTL);
+	xf_u32 cdclk_khz = ((cdclk_ctl & 0x7ffu) + 2u) * 500u;
+	xf_u32 htotal = ((xf_rd(bar, XF_TRANS_HTOTAL(p)) >> 16) & 0x1fffu) + 1u;
+	xf_u32 vtotal = ((xf_rd(bar, XF_TRANS_VTOTAL(p)) >> 16) & 0x1fffu) + 1u;
+	xf_u64 req_khz;
+
+	if (cdclk_khz < 100000u || cdclk_khz > 1000000u || htotal < pw || vtotal < ph)
+		return 0;
+	req_khz = ((xf_u64)htotal * (xf_u64)vtotal * 165ull) / 1000ull;
+	if (src_w > pw)
+		req_khz = (req_khz * src_w + pw - 1u) / pw;
+	if (src_h > ph)
+		req_khz = (req_khz * src_h + ph - 1u) / ph;
+	return req_khz <= ((xf_u64)cdclk_khz * 2ull * 95ull) / 100ull;
 }
 
 /* the pipe that shows a linear XRGB8888 plane matching (w,h,pitch) or scalable via Display 14 plane scaler */
@@ -153,21 +188,24 @@ static int xf_pipe_find(volatile xf_u8 *bar, xf_u32 w, xf_u32 h, xf_u32 pitch, i
 		xf_u32 ph = (srcs & 0xffffu) + 1u;
 		if (!(xf_rd(bar, XF_TRANSCONF(p)) & 0x80000000u) || !(ctl & 0x80000000u))
 			continue;
-		if (((ctl >> 23) & 0x1fu) != 8 || ((ctl >> 10) & 0x7u) != 0) {
+		xf_u32 fmt = (ctl >> 23) & 0x1fu;
+		if ((fmt != 8u && fmt != 4u) || ((ctl >> 10) & 0x7u) != 0) {
 			why = XF_PLANE_FMT;
 			continue;
 		}
 		if (w == pw && h == ph) {
 			if ((xf_rd(bar, XF_PLANE_STRIDE(p)) & 0x7ffu) * 64u == pitch)
 				return p;
-			if (allow_scale && (pitch & 63u) == 0 && (pitch / 64u) <= 0x7ffu)
+			if (allow_scale && (pitch & 63u) == 0 && (pitch / 64u) <= 0x7ffu &&
+			    xf_scaler_cdclk_ok(bar, p, w, h, pw, ph))
 				return p;
 			why = XF_PITCH;
 			continue;
 		}
 		if (allow_scale && pw >= 640u && ph >= 480u &&
 		    w >= 640u && h >= 480u && w <= 3840u && h <= 2400u &&
-		    (pitch & 63u) == 0 && (pitch / 64u) <= 0x7ffu)
+		    (pitch & 63u) == 0 && (pitch / 64u) <= 0x7ffu &&
+		    xf_scaler_cdclk_ok(bar, p, w, h, pw, ph))
 			return p;
 	}
 	return why;
@@ -287,6 +325,24 @@ static int xf_show(struct xf *x, xf_u32 surf)
 	return (xf_rd(bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu) == surf;
 }
 
+static void xf_apply_plane_fmt(struct xf *x, int is10)
+{
+	volatile xf_u8 *bar = x->bar;
+	int p = x->pipe;
+	xf_u32 ctl, new_ctl, misc;
+
+	if (!bar || p < 0 || p >= 4)
+		return;
+	ctl = xf_rd(bar, XF_PLANE_CTL(p));
+	new_ctl = (ctl & ~XF_PLANE_CTL_FMT_MASK) | (is10 ? XF_PLANE_CTL_FMT_XRGB2101010 : XF_PLANE_CTL_FMT_XRGB8888);
+	if (new_ctl != ctl)
+		xf_wr(bar, XF_PLANE_CTL(p), new_ctl);
+	misc = is10 ? (x->boot_pipe_misc | XF_PIPE_MISC_DITHER_EN) : x->boot_pipe_misc;
+	if (xf_rd(bar, XF_PIPE_MISC(p)) != misc)
+		xf_wr(bar, XF_PIPE_MISC(p), misc);
+	x->cur_10bit = is10 ? 1 : 0;
+}
+
 static void xf_restore_native_plane(struct xf *x)
 {
 	volatile xf_u8 *bar = x->bar;
@@ -296,6 +352,7 @@ static void xf_restore_native_plane(struct xf *x)
 		return;
 	xf_wr(bar, XF_PS_CTRL(p), 0);
 	xf_wr(bar, XF_PS_WIN_SZ(p), 0);
+	xf_apply_plane_fmt(x, 0);
 	xf_wr(bar, XF_PLANE_STRIDE(p), x->boot_stride);
 	xf_wr(bar, XF_PLANE_POS(p), 0);
 	xf_wr(bar, XF_PLANE_SIZE(p), ((x->panel_h - 1u) << 16) | (x->panel_w - 1u));
@@ -306,7 +363,7 @@ static void xf_restore_native_plane(struct xf *x)
 }
 
 /* show slot i at (src_w x src_h, src_pitch) with Display 14 plane scaler when scaled */
-static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u32 src_pitch)
+static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u32 src_pitch, int is10)
 {
 	volatile xf_u8 *bar = x->bar;
 	int p = x->pipe;
@@ -317,6 +374,9 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 		xf_u32 srcs = xf_rd(bar, XF_PIPE_SRCSZ(p));
 		x->boot = xf_rd(bar, XF_PLANE_SURF(p)) & ~0xfffu;
 		x->boot_stride = xf_rd(bar, XF_PLANE_STRIDE(p));
+		x->boot_ctl = xf_rd(bar, XF_PLANE_CTL(p));
+		x->boot_pipe_misc = xf_rd(bar, XF_PIPE_MISC(p));
+		x->cur_10bit = (((x->boot_ctl >> 23) & 0x1fu) == 4u);
 		x->panel_w = ((srcs >> 16) & 0xffffu) + 1u;
 		x->panel_h = (srcs & 0xffffu) + 1u;
 		x->cur_w = x->panel_w;
@@ -325,16 +385,18 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 	}
 	need_scale = (src_w != x->panel_w || src_h != x->panel_h);
 	if (x->front == want && x->cur_w == src_w && x->cur_h == src_h &&
-	    x->cur_pitch == src_pitch && x->scaler_on == need_scale)
+	    x->cur_pitch == src_pitch && x->scaler_on == need_scale && x->cur_10bit == (is10 ? 1 : 0))
 		return XF_OK;
+	if (x->cur_10bit != (is10 ? 1 : 0))
+		xf_apply_plane_fmt(x, is10);
 	if (x->cur_w != src_w || x->cur_h != src_h || x->cur_pitch != src_pitch || x->scaler_on != need_scale) {
 		xf_wr(bar, XF_PLANE_STRIDE(p), (x->boot_stride & ~0xfffu) | ((src_pitch / 64u) & 0x7ffu));
 		xf_wr(bar, XF_PLANE_POS(p), 0);
 		xf_wr(bar, XF_PLANE_SIZE(p), ((src_h - 1u) << 16) | (src_w - 1u));
 		if (need_scale) {
 			xf_wr(bar, XF_PS_CTRL(p), XF_PS_CTRL_PLANE1);
-			xf_wr(bar, XF_PS_VPHASE(p), 0);
-			xf_wr(bar, XF_PS_HPHASE(p), 0);
+			xf_wr(bar, XF_PS_VPHASE(p), xf_scaler_phase(src_h, x->panel_h));
+			xf_wr(bar, XF_PS_HPHASE(p), xf_scaler_phase(src_w, x->panel_w));
 			xf_wr(bar, XF_PS_WIN_POS(p), 0);
 			xf_wr(bar, XF_PS_WIN_SZ(p), (x->panel_w << 16) | x->panel_h);
 		} else if (x->scaler_on) {
@@ -377,10 +439,10 @@ static int xf_home(struct xf *x)
 {
 	if (!x->boot || !x->bar)
 		return 1;
-	if (x->front == x->boot && !x->scaler_on &&
+	if (x->front == x->boot && !x->scaler_on && !x->cur_10bit &&
 	    (!x->panel_w || (x->cur_w == x->panel_w && x->cur_h == x->panel_h && x->cur_pitch == (x->boot_stride & 0x7ffu) * 64u)))
 		return 1;
-	if (x->scaler_on || (x->panel_w && (x->cur_w != x->panel_w || x->cur_h != x->panel_h || x->cur_pitch != (x->boot_stride & 0x7ffu) * 64u)))
+	if (x->scaler_on || x->cur_10bit || (x->panel_w && (x->cur_w != x->panel_w || x->cur_h != x->panel_h || x->cur_pitch != (x->boot_stride & 0x7ffu) * 64u)))
 		xf_restore_native_plane(x);
 	if (!xf_show(x, x->boot))
 		return 0;

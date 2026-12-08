@@ -65,7 +65,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.10.15", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.10.20", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -369,6 +369,12 @@ static bool xifbAuxSetNits(int n)
     gAuxNits = n;
     return true;
 }
+static bool xifbAuxSetZero()
+{
+    if (gAuxMode != 1) return false;
+    uint8_t b[4] = { 0, 0, 0, 0 };
+    return xifbDpcd(true, 0x354, b, 4) == 4;
+}
 // </auxbl>
 static int xifbBlGet()
 {
@@ -482,13 +488,27 @@ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_dpcd, CTLTYPE_STRING | CTLFLAG_RW | CTLF
 // </backlight>
 
 static void xifbBlAttachHandler(IOService *fb);   // <auxbl> 0.10.4
+class XeGfxIntelFramebuffer;
+static XeGfxIntelFramebuffer *gXifbMain = nullptr;
+static int gCurScale = 1;
+static int gPanelBlank = 0;
+static int g10Bit = 1;
+static int xifb_cursor_scale_sysctl SYSCTL_HANDLER_ARGS;
+static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cursor_scale, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            0, 0, xifb_cursor_scale_sysctl, "I", "1 = scale hardware cursor image to HiDPI ratio; 0 = raw 1:1");
+SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            0, 0, xifb_blank_sysctl, "I", "1 = blank OLED panel (plane off + 0 nits, eDP link kept); 0 = active");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_10bit, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &g10Bit, 0,
+           "1 = expose 30-bit (10 bpc) display pixel format; 0 = 24-bit only");
+
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
     struct XifbMode { IODisplayModeID id; uint32_t w, h; };
     bool fHiDpiOn = false, fHasEdidT = false;
     IODisplayModeID fBootMode = 0, fCurMode = 0;
-    IOIndex fBootDepth = 0;
+    IOIndex fBootDepth = 0, fCurDepth = 0;
     uint32_t fNativeW = 0, fNativeH = 0, fCurW = 0, fCurH = 0;
     uint32_t fEdidT[13] = {};
     XifbMode fExtraModes[8] = {}; uint32_t fExtraCount = 0;
@@ -576,6 +596,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     IOMemoryMap *fMmio = nullptr; volatile uint32_t *fR = nullptr;
     IOBufferMemoryDescriptor *fCurMem = nullptr; IOMemoryMap *fCurMap = nullptr; uint32_t *fCurKva = nullptr;
+    uint32_t *fCurSrc = nullptr; uint32_t fCurSrcW = 0, fCurSrcH = 0; IOLock *fCurImgLock = nullptr;
+    bool fPanelBlank = false; uint32_t fSavedPlaneCtl = 0; int fSavedBlLevel = -1; IOLock *fBlankLock = nullptr;
     uint64_t fCurPte[XIFB_CUR_DIM * XIFB_CUR_DIM * 4 / 4096] = {};
     IOSimpleLock *fCurLock = nullptr; bool fCurReady = false, fCurDdb = false, fCurOn = false;
     bool fCurWanted = false, fCurOffSaid = false; uint64_t fCurOffAt = 0; uint32_t fCurWhy = 1;   // <lab> memori kursor siap; PLANE_SURF terakhir yang dicatat saat menunggu
@@ -610,8 +632,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             fCurPte[i] = pa | 1 | (1ull << 53);
         }
         bzero(fCurKva, bytes); __asm__ __volatile__("sfence" ::: "memory");
+        fCurSrc = (uint32_t *)IOMalloc(bytes);
+        if (!fCurSrc) { XIFBLOG("hw cursor off: no source buffer"); return false; }
+        bzero(fCurSrc, bytes);
+        fCurImgLock = IOLockAlloc();
         fCurLock = IOSimpleLockAlloc();
-        return fCurLock != nullptr;
+        return fCurImgLock != nullptr && fCurLock != nullptr;
     }
     // Same checks as upstream 0.10's curSetup(): the firmware framebuffer (PLANE_SURF for PLANE_STRIDE x height) must end at
     // or below our 64 pages, linear, cursor plane idle, plane 1 holding all 2048 DBUF blocks.
@@ -647,9 +673,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         fCurDdb = true;
     }
     void curRegs(SInt32 x, SInt32 y, bool on) {
+        if (fPanelBlank) on = false;
         if (fHiDpiOn && fCurW && fCurH && (fCurW != fNativeW || fCurH != fNativeH)) {
-            x = (SInt32)(((int64_t)x * (int64_t)fNativeW) / (int64_t)fCurW);
-            y = (SInt32)(((int64_t)y * (int64_t)fNativeH) / (int64_t)fCurH);
+            const int64_t xn = (int64_t)x * (int64_t)fNativeW;
+            const int64_t yn = (int64_t)y * (int64_t)fNativeH;
+            x = (SInt32)(xn >= 0 ? (xn + (int64_t)fCurW / 2) / (int64_t)fCurW : -((-xn + (int64_t)fCurW / 2) / (int64_t)fCurW));
+            y = (SInt32)(yn >= 0 ? (yn + (int64_t)fCurH / 2) / (int64_t)fCurH : -((-yn + (int64_t)fCurH / 2) / (int64_t)fCurH));
         }
         uint32_t pos = (x < 0 ? (1u << 15) | (uint32_t)(-x & 0xfff) : (uint32_t)(x & 0xfff)) |
                        (y < 0 ? (1u << 31) | ((uint32_t)(-y & 0xfff) << 16) : ((uint32_t)(y & 0xfff) << 16));
@@ -657,8 +686,148 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         wr(XIFB_CUR_CTL, on ? (1u << 14) | 0x23u : 0);  // trickle feed off, 256x256 ARGB (0x27 is 64x64)
         wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);                // arms CTL, POS, WM and BUF_CFG
     }
+    void curUploadLocked(uint32_t *outW = nullptr, uint32_t *outH = nullptr) {
+        if (!fCurKva || !fCurSrc || !fCurSrcW || !fCurSrcH) return;
+        const uint32_t sw = fCurSrcW, sh = fCurSrcH;
+        const uint32_t cw = fCurW, ch = fCurH, nw = fNativeW, nh = fNativeH;
+        const bool doScale = (gCurScale != 0) && fHiDpiOn && cw && ch && nw && nh && (cw != nw || ch != nh);
+        if (!doScale) {
+            for (unsigned y = 0; y < XIFB_CUR_DIM; y++)
+                for (unsigned x = 0; x < XIFB_CUR_DIM; x++)
+                    fCurKva[y * XIFB_CUR_DIM + x] = (y < sh && x < sw) ? fCurSrc[y * XIFB_CUR_DIM + x] : 0;
+            __asm__ __volatile__("sfence" ::: "memory");
+            if (outW) *outW = sw;
+            if (outH) *outH = sh;
+            return;
+        }
+        uint32_t dstW = (uint32_t)(((uint64_t)sw * nw + (cw / 2)) / cw);
+        uint32_t dstH = (uint32_t)(((uint64_t)sh * nh + (ch / 2)) / ch);
+        if (dstW < 1) dstW = 1;
+        if (dstW > XIFB_CUR_DIM) dstW = XIFB_CUR_DIM;
+        if (dstH < 1) dstH = 1;
+        if (dstH > XIFB_CUR_DIM) dstH = XIFB_CUR_DIM;
+        const bool downscale = (cw >= nw || ch >= nh);
+        const uint64_t maxSx = (uint64_t)sw * 256u, maxSy = (uint64_t)sh * 256u;
+        for (uint32_t dy = 0; dy < XIFB_CUR_DIM; dy++) {
+            for (uint32_t dx = 0; dx < XIFB_CUR_DIM; dx++) {
+                if (dy >= dstH || dx >= dstW) { fCurKva[dy * XIFB_CUR_DIM + dx] = 0; continue; }
+                uint32_t a = 0, r = 0, g = 0, b = 0;
+                if (downscale) {
+                    uint64_t sx0 = ((uint64_t)dx * cw * 256u) / nw;
+                    uint64_t sx1 = ((uint64_t)(dx + 1u) * cw * 256u) / nw;
+                    uint64_t sy0 = ((uint64_t)dy * ch * 256u) / nh;
+                    uint64_t sy1 = ((uint64_t)(dy + 1u) * ch * 256u) / nh;
+                    if (sx0 >= maxSx) sx0 = maxSx - 1u;
+                    if (sx1 > maxSx) sx1 = maxSx;
+                    if (sx1 <= sx0) sx1 = sx0 + 1u;
+                    if (sy0 >= maxSy) sy0 = maxSy - 1u;
+                    if (sy1 > maxSy) sy1 = maxSy;
+                    if (sy1 <= sy0) sy1 = sy0 + 1u;
+                    uint32_t ix0 = (uint32_t)(sx0 >> 8), ix1 = (uint32_t)((sx1 - 1u) >> 8);
+                    uint32_t iy0 = (uint32_t)(sy0 >> 8), iy1 = (uint32_t)((sy1 - 1u) >> 8);
+                    if (ix1 >= sw) ix1 = sw - 1u;
+                    if (iy1 >= sh) iy1 = sh - 1u;
+                    uint64_t sumA = 0, sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+                    for (uint32_t iy = iy0; iy <= iy1; iy++) {
+                        uint64_t yTop = (uint64_t)iy * 256u, yBot = yTop + 256u;
+                        uint64_t wy = (yBot < sy1 ? yBot : sy1) - (yTop > sy0 ? yTop : sy0);
+                        for (uint32_t ix = ix0; ix <= ix1; ix++) {
+                            uint64_t xL = (uint64_t)ix * 256u, xR = xL + 256u;
+                            uint64_t wx = (xR < sx1 ? xR : sx1) - (xL > sx0 ? xL : sx0);
+                            uint64_t w = wx * wy;
+                            uint32_t p = fCurSrc[iy * XIFB_CUR_DIM + ix];
+                            sumA += ((p >> 24) & 0xffu) * w;
+                            sumR += ((p >> 16) & 0xffu) * w;
+                            sumG += ((p >> 8) & 0xffu) * w;
+                            sumB += (p & 0xffu) * w;
+                            sumW += w;
+                        }
+                    }
+                    if (sumW) {
+                        a = (uint32_t)((sumA + sumW / 2u) / sumW);
+                        r = (uint32_t)((sumR + sumW / 2u) / sumW);
+                        g = (uint32_t)((sumG + sumW / 2u) / sumW);
+                        b = (uint32_t)((sumB + sumW / 2u) / sumW);
+                    }
+                } else {
+                    uint64_t fx = dstW > 1u ? ((uint64_t)dx * (sw - 1u) * 256u) / (dstW - 1u) : 0;
+                    uint64_t fy = dstH > 1u ? ((uint64_t)dy * (sh - 1u) * 256u) / (dstH - 1u) : 0;
+                    uint32_t ix0 = (uint32_t)(fx >> 8), iy0 = (uint32_t)(fy >> 8);
+                    uint32_t ix1 = (ix0 + 1u < sw) ? ix0 + 1u : ix0;
+                    uint32_t iy1 = (iy0 + 1u < sh) ? iy0 + 1u : iy0;
+                    uint32_t wx1 = (uint32_t)(fx & 0xffu), wx0 = 256u - wx1;
+                    uint32_t wy1 = (uint32_t)(fy & 0xffu), wy0 = 256u - wy1;
+                    uint32_t p00 = fCurSrc[iy0 * XIFB_CUR_DIM + ix0], p10 = fCurSrc[iy0 * XIFB_CUR_DIM + ix1];
+                    uint32_t p01 = fCurSrc[iy1 * XIFB_CUR_DIM + ix0], p11 = fCurSrc[iy1 * XIFB_CUR_DIM + ix1];
+                    uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+                    a = (((p00 >> 24) & 0xffu) * w00 + ((p10 >> 24) & 0xffu) * w10 + ((p01 >> 24) & 0xffu) * w01 + ((p11 >> 24) & 0xffu) * w11 + 32768u) >> 16;
+                    r = (((p00 >> 16) & 0xffu) * w00 + ((p10 >> 16) & 0xffu) * w10 + ((p01 >> 16) & 0xffu) * w01 + ((p11 >> 16) & 0xffu) * w11 + 32768u) >> 16;
+                    g = (((p00 >> 8)  & 0xffu) * w00 + ((p10 >> 8)  & 0xffu) * w10 + ((p01 >> 8)  & 0xffu) * w01 + ((p11 >> 8)  & 0xffu) * w11 + 32768u) >> 16;
+                    b = ((p00 & 0xffu) * w00 + (p10 & 0xffu) * w10 + (p01 & 0xffu) * w01 + (p11 & 0xffu) * w11 + 32768u) >> 16;
+                }
+                if (a > 255u) a = 255u;
+                if (r > a) r = a;
+                if (g > a) g = a;
+                if (b > a) b = a;
+                fCurKva[dy * XIFB_CUR_DIM + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        __asm__ __volatile__("sfence" ::: "memory");
+        if (outW) *outW = dstW;
+        if (outH) *outH = dstH;
+    }
     SInt32 fCurX = 0, fCurY = 0; bool fCurVis = false, fCurImg = false;
 public:
+    void curReupload() {
+        if (!fCurReady || !fCurImg || !fCurImgLock) return;
+        IOLockLock(fCurImgLock);
+        uint32_t dw = 0, dh = 0;
+        curUploadLocked(&dw, &dh);
+        const uint32_t sw = fCurSrcW, sh = fCurSrcH;
+        IOLockUnlock(fCurImgLock);
+        IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+        curPtes(); if (fCurDdb) curRegs(fCurX, fCurY, fCurVis && fCurImg);
+        IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+        static unsigned nr;
+        if (++nr <= 16) XIFBLOG("hw cursor rescaled: %ux%u -> %ux%u (mode %ux%u, scale=%d)", sw, sh, dw, dh, fCurW, fCurH, gCurScale);
+    }
+    void setPanelBlank(bool blank) {
+        if (!fR) return;
+        if (fBlankLock) IOLockLock(fBlankLock);
+        if (blank == fPanelBlank) { if (fBlankLock) IOLockUnlock(fBlankLock); return; }
+        if (blank) {
+            uint32_t ctl = rd(XIFB_P1_CTL);
+            if (ctl & 0x80000000u) fSavedPlaneCtl = ctl;
+            fSavedBlLevel = xifbBlGet();
+            fPanelBlank = true; gPanelBlank = 1;
+            if (fCurLock) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                wr(XIFB_CUR_CTL, 0); wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            if (fSavedPlaneCtl & 0x80000000u) {
+                wr(XIFB_P1_CTL, fSavedPlaneCtl & ~0x80000000u);
+                wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));
+            }
+            if (gAuxMode == 1) xifbAuxSetZero();
+            else if (xifbBlFreq() && gBlRegs) gBlRegs[XIFB_BL_DUTY / 4] = 0;
+            XIFBLOG("display sleep: OLED blanked (saved ctl %08x, bl %d)", fSavedPlaneCtl, fSavedBlLevel);
+        } else {
+            fPanelBlank = false; gPanelBlank = 0;
+            if (fSavedPlaneCtl & 0x80000000u) {
+                wr(XIFB_P1_CTL, fSavedPlaneCtl);
+                wr(XIFB_P1_SURF, rd(XIFB_P1_SURF));
+            }
+            if (fCurReady && fCurDdb && fCurLock) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                curPtes(); curRegs(fCurX, fCurY, fCurVis && fCurImg);
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            if (fSavedBlLevel >= 0) { xifbBlSetRaw((uint32_t)fSavedBlLevel); fSavedBlLevel = -1; }
+            XIFBLOG("display wake: OLED restored (ctl %08x)", fSavedPlaneCtl);
+        }
+        if (fBlankLock) IOLockUnlock(fBlankLock);
+    }
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
         if (attr == kIOHardwareCursorAttribute) { if (value) *value = fCurWanted; return kIOReturnSuccess; }   // <lab> mampu sejak boot
         return IONDRVFramebuffer::getAttribute(attr, value);
@@ -681,18 +850,21 @@ public:
             if (!fCurOffSaid && fCurOffAt && mach_absolute_time() > fCurOffAt) { fCurOffSaid = true; curArm(true); }
             IOFree(st, bytes); return kIOReturnUnsupported;
         }
+        uint32_t dw = 0, dh = 0;
         if (ok) {
-            // premultiplied ARGB, rows of 256 pixels
+            IOLockLock(fCurImgLock);
             for (unsigned y = 0; y < XIFB_CUR_DIM; y++)
                 for (unsigned x = 0; x < XIFB_CUR_DIM; x++) {
                     uint32_t p = (y < ci.cursorHeight && x < ci.cursorWidth) ? st[y * ci.cursorWidth + x] : 0, a = p >> 24;
                     uint32_t r = (((p >> 16) & 255) * a + 127) / 255, g = (((p >> 8) & 255) * a + 127) / 255, b = ((p & 255) * a + 127) / 255;
-                    fCurKva[y * XIFB_CUR_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    fCurSrc[y * XIFB_CUR_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
                 }
-            __asm__ __volatile__("sfence" ::: "memory");
+            fCurSrcW = (uint32_t)ci.cursorWidth; fCurSrcH = (uint32_t)ci.cursorHeight;
+            curUploadLocked(&dw, &dh);
+            IOLockUnlock(fCurImgLock);
         }
         IOFree(st, bytes);
-        static unsigned n, nd; if (ok ? ++n <= 4 : ++nd <= 2) XIFBLOG("hw cursor image %u: %s %ux%u", ok ? n : nd, ok ? "ok" : "declined", (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight);
+        static unsigned n, nd; if (ok ? ++n <= 8 : ++nd <= 2) XIFBLOG("hw cursor image %u: %s %ux%u -> %ux%u", ok ? n : nd, ok ? "ok" : "declined", (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, dw, dh);
         if (!ok) return kIOReturnUnsupported;
         curDdb();   // once: waits two frames, so here (thread context) and not in setCursorState
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
@@ -758,6 +930,14 @@ public:
         gCurTest = xifbCurTestLoad();
         if (gCurTest) XIFBLOG("hw cursor test: %s set, curArm() fails for this whole boot", XIFB_CURTEST_VAR);
         fCurWanted = curAlloc(); fCurReady = false; clock_interval_to_deadline(60, kSecondScale, &fCurOffAt);
+        fBlankLock = IOLockAlloc();
+        gXifbMain = this;
+        {
+            int no10 = 0, val10 = 1;
+            if (PE_parse_boot_argn("-xeintelfbno10bit", &no10, sizeof no10)) g10Bit = 0;
+            else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
+        }
+        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); } }
         if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
         if (fR && !xifbBlOff()) {   // <backlight>
             gBlRegs = fR;
@@ -807,7 +987,7 @@ public:
                 bootPi.activeWidth && bootPi.activeHeight) {
                 fNativeW = bootPi.activeWidth; fNativeH = bootPi.activeHeight;
             }
-            fCurMode = fBootMode; fCurW = fNativeW; fCurH = fNativeH;
+            fCurMode = fBootMode; fCurDepth = fBootDepth; fCurW = fNativeW; fCurH = fNativeH;
             int nohidpi = 0;
             if (!PE_parse_boot_argn("-xeintelfbnohidpi", &nohidpi, sizeof nohidpi) && fNativeW && fNativeH) {
                 fHiDpiOn = true;
@@ -894,6 +1074,24 @@ public:
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
         if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
+        if (fHiDpiOn && value) {
+            if (attr == kConnectionColorModesSupported || attr == kConnectionColorMode) {
+                *value = 0x00000001u;
+                return kIOReturnSuccess;
+            }
+            if (attr == kConnectionColorDepthsSupported || attr == kConnectionControllerDepthsSupported) {
+                *value = g10Bit ? 0x00000006u : 0x00000002u;
+                return kIOReturnSuccess;
+            }
+            if (attr == kConnectionControllerColorDepth) {
+                *value = g10Bit ? 0x00000004u : 0x00000002u;
+                return kIOReturnSuccess;
+            }
+            if (attr == kConnectionControllerDitherControl) {
+                *value = g10Bit ? 0x00000001u : 0x00000000u;
+                return kIOReturnSuccess;
+            }
+        }
         IOReturn r = IONDRVFramebuffer::getAttributeForConnection(ci, attr, value);
         // <backlight> the panel is the built-in display (AppleBacklightDisplay looks for this flag)
         if (attr == kConnectionFlags && value && xifbBlGet() >= 0) {
@@ -901,6 +1099,13 @@ public:
             *value |= kIOConnectionBuiltIn;
         }
         return r;
+    }
+    IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
+        if (attr == kConnectionPower) {
+            setPanelBlank(value == 0);
+            return kIOReturnSuccess;
+        }
+        return IONDRVFramebuffer::setAttributeForConnection(ci, attr, value);
     }
     // <backlight> and a TFT panel, the other half of AppleBacklightDisplay's probe
     IOReturn getAppleSense(IOIndex ci, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
@@ -923,7 +1128,7 @@ public:
                     fNativeW = bootPi.activeWidth; fNativeH = bootPi.activeHeight;
                 }
             }
-            fCurMode = fBootMode; fCurW = fNativeW; fCurH = fNativeH;
+            fCurMode = fBootMode; fCurDepth = fBootDepth; fCurW = fNativeW; fCurH = fNativeH;
             xifbPopulateExtraModes();
             xifbPublishScalerProps();
             char msg[64];
@@ -955,7 +1160,7 @@ public:
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         if (!fHiDpiOn) return IONDRVFramebuffer::getCurrentDisplayMode(mode, depth);
         if (mode) *mode = fCurMode;
-        if (depth) *depth = fBootDepth;
+        if (depth) *depth = fCurDepth;
         return kIOReturnSuccess;
     }
     bool xifbIopArmed() {
@@ -966,18 +1171,34 @@ public:
         if (!fHiDpiOn) return IONDRVFramebuffer::setDisplayMode(mode, depth);
         uint32_t w = 0, h = 0;
         if (!xifbLookupMode(mode, &w, &h)) return kIOReturnBadArgument;
+        const IOIndex maxD = g10Bit ? 1 : 0;
+        if (depth < 0 || depth > maxD) return kIOReturnUnsupportedMode;
+        if (depth == 1 && !xifbIopArmed()) {
+            XIFBLOG("setDisplayMode %d depth 1 deferred until xegfx-iop-armed", (int)mode);
+            return kIOReturnUnsupportedMode;
+        }
         if (mode != fBootMode && (uint64_t)w * (uint64_t)h > (uint64_t)fNativeW * (uint64_t)fNativeH && !xifbIopArmed()) {
             XIFBLOG("setDisplayMode %d (%ux%u) deferred until xegfx-iop-armed (staying on %ux%u)", (int)mode, w, h, fCurW, fCurH);
             return kIOReturnUnsupportedMode;
         }
-        fCurMode = mode; fCurW = w; fCurH = h;
-        XIFBLOG("setDisplayMode %d -> %ux%u (native %ux%u)", (int)mode, w, h, fNativeW, fNativeH);
+        fCurMode = mode; fCurDepth = depth; fCurW = w; fCurH = h;
+        if (fPanelBlank) setPanelBlank(false);
+        if (fCurReady && fCurImg) curReupload();
+        XIFBLOG("setDisplayMode %d depth %d -> %ux%u (native %ux%u)", (int)mode, (int)depth, w, h, fNativeW, fNativeH);
         return kIOReturnSuccess;
+    }
+    const char *getPixelFormats() override {
+        if (fHiDpiOn && g10Bit) {
+            static const char kFmts10[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0";
+            return kFmts10;
+        }
+        return IONDRVFramebuffer::getPixelFormats();
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         if (fHiDpiOn) {
             uint32_t w = 0, h = 0;
             if (xifbLookupMode(mode, &w, &h)) mode = fBootMode;
+            if (g10Bit && depth == 1) depth = 0;
         }
         return IONDRVFramebuffer::getPixelFormatsForDisplayMode(mode, depth);
     }
@@ -990,7 +1211,10 @@ public:
             if (fHz16) info->refreshRate = fHz16;
             if (fEdidLen && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
             info->flags |= kDisplayModeValidForHiResFlag;
-            if (fHiDpiOn) info->flags |= kDisplayModeNativeFlag | kDisplayModeDefaultFlag;
+            if (fHiDpiOn) {
+                info->flags |= kDisplayModeNativeFlag | kDisplayModeDefaultFlag;
+                info->maxDepthIndex = g10Bit ? 1 : 0;
+            }
             return r;
         }
         uint32_t w = 0, h = 0;
@@ -999,7 +1223,7 @@ public:
         info->nominalWidth = w;
         info->nominalHeight = h;
         info->refreshRate = fHz16 ? fHz16 : (60u << 16);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = g10Bit ? 1 : 0;
         if (fEdidLen && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag | kDisplayModeNotPresetFlag;
         return kIOReturnSuccess;
@@ -1041,9 +1265,29 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info) override {
-        if (!fHiDpiOn || mode == fBootMode) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, info);
+        if (!fHiDpiOn) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, info);
+        if (depth > (g10Bit ? 1 : 0)) return kIOReturnUnsupportedMode;
+        if (mode == fBootMode && depth == 0) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, info);
         uint32_t w = 0, h = 0;
-        if (!xifbLookupMode(mode, &w, &h) || !info) return kIOReturnBadArgument;
+        if (mode == fBootMode) { w = fNativeW; h = fNativeH; }
+        else if (!xifbLookupMode(mode, &w, &h)) return kIOReturnBadArgument;
+        if (!info || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
+        if (depth == 1) {
+            bzero(info, sizeof(*info));
+            info->activeWidth = w;
+            info->activeHeight = h;
+            info->bytesPerRow = ((w * 4u) + 255u) & ~255u;
+            info->bytesPerPlane = 0;
+            info->bitsPerPixel = 32;
+            info->pixelType = kIORGBDirectPixels;
+            info->componentCount = 3;
+            info->bitsPerComponent = 10;
+            info->componentMasks[0] = 0x3FF00000u;
+            info->componentMasks[1] = 0x000FFC00u;
+            info->componentMasks[2] = 0x000003FFu;
+            strlcpy(info->pixelFormat, kIO30BitDirectPixels, sizeof(info->pixelFormat));
+            return kIOReturnSuccess;
+        }
         IOReturn r = IONDRVFramebuffer::getPixelInformation(fBootMode, 0, aperture, info);
         if (r == kIOReturnSuccess) {
             info->activeWidth = w;
@@ -1102,6 +1346,24 @@ public:
 };
 
 OSDefineMetaClassAndStructors(XeGfxIntelFramebuffer, IONDRVFramebuffer)
+
+static int xifb_cursor_scale_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gCurScale;
+    const int e = sysctl_handle_int(oidp, &v, 0, req);
+    if (e || !req->newptr) return e;
+    gCurScale = v ? 1 : 0;
+    if (gXifbMain) gXifbMain->curReupload();
+    return 0;
+}
+static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gPanelBlank;
+    const int e = sysctl_handle_int(oidp, &v, 0, req);
+    if (e || !req->newptr) return e;
+    if (gXifbMain) gXifbMain->setPanelBlank(v != 0);
+    return 0;
+}
 
 // <backlight> The brightness parameter of the built-in panel's IODisplay. Matches the PNLF device (APP0002), so IODisplay
 // finds it under the "backlight" service; it serves only displays on XeGfxIntelFramebuffer.
@@ -1203,10 +1465,17 @@ public:
             static uint64_t fullAt; uint64_t now; clock_get_uptime(&now); uint64_t ns; absolutetime_to_nanoseconds(now - fullAt, &ns);
             if (name == gIODisplayBrightnessKey) {
                 if (value >= pmax) fullAt = now;
-                // display sleep: 0 dims the panel (not saved), the next non-zero value puts the user's level back
-                static int before = -1;
-                if (value == 0 && before < 0) { before = xifbBlGet(); xifbBlSetRaw(0); XIFBLOG("backlight: brightness = 0: panel dimmed, level %d kept", before); return true; }
-                if (value != 0 && before >= 0) { xifbBlSetRaw((uint32_t)before); XIFBLOG("backlight: brightness = %u: level %d put back", (unsigned)value, before); before = -1; return true; }
+                if (value == 0) {
+                    if (gXifbMain) gXifbMain->setPanelBlank(true);
+                    else xifbAuxSetZero();
+                    XIFBLOG("backlight: brightness = 0: panel blanked");
+                    return true;
+                }
+                if (gPanelBlank) {
+                    if (gXifbMain) gXifbMain->setPanelBlank(false);
+                    XIFBLOG("backlight: brightness = %u: panel woken", (unsigned)value);
+                    return true;
+                }
                 static unsigned q; if (q++ < 30) XIFBLOG("backlight: brightness = %u/%u not followed (level stays %d) [%u]", (unsigned)value, pmax, xifbBlGet(), q);
                 return true;
             }

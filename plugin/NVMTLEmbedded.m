@@ -100,7 +100,7 @@ static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st)
     if ([lo isKindOfClass:[NSNumber class]]) d.lodMinClamp = lo.floatValue;
     if ([hi isKindOfClass:[NSNumber class]]) d.lodMaxClamp = hi.floatValue;
     if (bad) return nil;
-    return [MTLCreateSystemDefaultDevice() newSamplerStateWithDescriptor:d];
+    return [(id<MTLDevice>)gNVMTLMainDevice newSamplerStateWithDescriptor:d];
 }
 static const void *NVMTL_SSAMP_KEY = &NVMTL_SSAMP_KEY;
 static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)

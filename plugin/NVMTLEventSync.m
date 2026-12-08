@@ -110,7 +110,7 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
+static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return nvmtl_vk_surface_gpu_mark(sid, pending); }
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -206,11 +206,18 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
     NSMutableSet *ids = nil;
+    NSMutableSet *nonTileIds = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
         for (NVMTLTexture *t in part->surfaces) if (t->_surf) {
             if (!ids) ids = [NSMutableSet new];
-            [ids addObject:@(IOSurfaceGetID(t->_surf))];
+            NSNumber *num = @(IOSurfaceGetID(t->_surf));
+            [ids addObject:num];
+            NVMTLTexture *r = t->_parent ?: t;
+            if (!r->_vramOn && !r->_gpuOnlyTile4 && !r->_wantTile4) {
+                if (!nonTileIds) nonTileIds = [NSMutableSet new];
+                [nonTileIds addObject:num];
+            }
         }
     }
     if (!ids) return;
@@ -226,10 +233,18 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
+    BOOL offscreen = NO;
+    const BOOL isIntel = (nvmtl_vk_vendor() == 0x8086);
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        for (NSNumber *n in ids) {
+            [nvmtl_ws_pending_holds addObject:n];
+            const uint32_t st = nvmtl_ws_mark(n.unsignedIntValue, YES);
+            if (isIntel && !(st & 0x80000000u) && !(st & 0x2u) && [nonTileIds containsObject:n])
+                offscreen = YES;
+        }
     }
+    if (offscreen) cb->_wsOffscreenWait = YES;
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut

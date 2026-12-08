@@ -350,6 +350,10 @@ int  nvmtl_vk_cmd_copy_image_sub(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
 int  nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, uint32_t w, uint32_t h);
 /* 1 when the VkFormat is an 8-bit sRGB colour format. */
 int  nvmtl_vk_srgb_format(uint32_t fmt);
+int  nvmtl_vk_int_format(uint32_t vkfmt);
+int  nvmtl_vk_a8_twin_create(uint32_t w, uint32_t h, nvk_image *out_rgba, nvk_image *out_r8, void **out_dset);
+void nvmtl_vk_a8_twin_destroy(nvk_image *rgba, nvk_image *r8, void *dset);
+int  nvmtl_vk_cmd_a8_twin_sync(nvk_cmdbuf *c, nvk_image *r8, nvk_image *rgba, void *dset, uint32_t w, uint32_t h, uint32_t dir);
 int  nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz, nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t depth);
 int  nvmtl_vk_image_view_create_aspect(nvk_image *img, uint32_t vkfmt, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, void **out_view);
 void nvmtl_vk_heap_destroy(nvk_heap *h);
