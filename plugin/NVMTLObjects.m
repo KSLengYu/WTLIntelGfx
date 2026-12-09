@@ -5668,7 +5668,8 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     _wsDisplaySwap = (ws != 0);
     [self commit];
     // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    if (ws) { if (!nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; }
+    else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
 // I-119 bisect: WindowServer waits for the command buffers whose encoder kinds match the mask in this file (1 blit,
@@ -5918,9 +5919,11 @@ static void nvmtl_ws_dump_record(NVMTLTexture *r, uint8_t sw, uint32_t kinds, BO
     nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
-    @synchronized ([NVMTLCommandBuffer class]) {
-        [self nvmtlReleaseReservation];
-        nvmtl_pump_buffers();
+    if (_reservation) {
+        @synchronized ([NVMTLCommandBuffer class]) {
+            [self nvmtlReleaseReservation];
+            nvmtl_pump_buffers();
+        }
     }
 }
 - (CFTimeInterval)GPUStartTime {

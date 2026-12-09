@@ -13,6 +13,7 @@ RDEF=""; [ -n "${RELEASE:-}" ] && RDEF="-DNVMTL_RELEASE=1"
 OPT=${NVMTL_OPT:--O1}
 cd "$R/plugin"
 xcrun clang -arch x86_64 -bundle -fobjc-arc $OPT $RDEF -Wno-protocol -Wno-incomplete-implementation \
+  -Wl,-exported_symbol,"_OBJC_*" \
   -mmacosx-version-min=15.0 -I"$DEPS/Vulkan-Headers/include" -o "$O/NVMTLDriver" NVMTLDevice.m \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>"$O/NVMTLDriver.err" \
   || { echo "NVMTLDriver compile failed"; grep -A2 ': error:' "$O/NVMTLDriver.err" | head -30; exit 5; }
@@ -21,6 +22,7 @@ echo "NVMTLDriver $(git -C "$R" rev-parse --short HEAD) sha $(shasum -a256 "$O/N
 echo "$O/NVMTLDriver"
 
 xcrun clang -arch x86_64 -bundle -fobjc-arc $OPT $RDEF -DXEMTL_BUNDLE=1 -Wno-protocol -Wno-incomplete-implementation \
+  -Wl,-exported_symbol,"_OBJC_*" \
   -mmacosx-version-min=15.0 -I"$DEPS/Vulkan-Headers/include" -o "$O/XeMTLDriver" NVMTLDevice.m \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>"$O/XeMTLDriver.err" \
   || { echo "XeMTLDriver compile failed"; grep -A2 ': error:' "$O/XeMTLDriver.err" | head -30; exit 5; }

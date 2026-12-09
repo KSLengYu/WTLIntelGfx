@@ -1910,20 +1910,25 @@ static void nvXeScaleRows(const XfScaleJob *job, unsigned y0, unsigned y1)
 }
 
 static const int kXfMaxWorkers = 15;
+static const unsigned kXfScaleChunkRows = 32u;
 static IOLock *gXfPoolLock = nullptr;
 static XfScaleJob gXfJob = {};
 static volatile SInt32 gXfJobGen = 0;
 static volatile SInt32 gXfJobDone = 0;
+static volatile SInt32 gXfJobNextChunk = 0;
 static int gXfWorkersStarted = 0;
 
-static void xfScaleSliceBounds(unsigned dstH, int nThreads, int tid, unsigned *y0, unsigned *y1)
+static void xfScaleRunChunks(const XfScaleJob *local)
 {
-    if (tid < 0 || tid >= nThreads) { *y0 = 0; *y1 = 0; return; }
-    const unsigned pairs = dstH >> 1;
-    const unsigned p0 = (unsigned)(((uint64_t)tid * pairs) / (uint64_t)nThreads);
-    const unsigned p1 = (unsigned)(((uint64_t)(tid + 1) * pairs) / (uint64_t)nThreads);
-    *y0 = (tid == 0) ? 0u : (p0 << 1);
-    *y1 = (tid + 1 == nThreads) ? dstH : (p1 << 1);
+    const SInt32 total = (SInt32)((local->dstH + kXfScaleChunkRows - 1u) / kXfScaleChunkRows);
+    for (;;) {
+        const SInt32 c = __atomic_fetch_add(&gXfJobNextChunk, 1, __ATOMIC_RELAXED);
+        if (c >= total) break;
+        const unsigned y0 = (unsigned)c * kXfScaleChunkRows;
+        unsigned y1 = y0 + kXfScaleChunkRows;
+        if (y1 > local->dstH) y1 = local->dstH;
+        nvXeScaleRows(local, y0, y1);
+    }
 }
 static void xfScaleWorkerMain(void *arg, wait_result_t)
 {
@@ -1935,11 +1940,8 @@ static void xfScaleWorkerMain(void *arg, wait_result_t)
         const XfScaleJob local = gXfJob;
         seen = gXfJobGen;
         IOLockUnlock(gXfPoolLock);
-        if (wid > 0 && wid < local.nThreads) {
-            unsigned y0 = 0, y1 = 0;
-            xfScaleSliceBounds(local.dstH, local.nThreads, wid, &y0, &y1);
-            nvXeScaleRows(&local, y0, y1);
-        }
+        if (wid > 0 && wid < local.nThreads)
+            xfScaleRunChunks(&local);
         __sync_synchronize();
         OSIncrementAtomic((volatile SInt32 *)&gXfJobDone);
     }
@@ -1980,14 +1982,13 @@ static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, u
     IOLockLock(gXfPoolLock);
     gXfJob = job;
     gXfJobDone = 0;
+    __atomic_store_n(&gXfJobNextChunk, 0, __ATOMIC_RELEASE);
     __sync_synchronize();
     gXfJobGen++;
     IOLockWakeup(gXfPoolLock, (void *)&gXfJobGen, false);
     IOLockUnlock(gXfPoolLock);
 
-    unsigned y0 = 0, y1 = 0;
-    xfScaleSliceBounds(dstH, job.nThreads, 0, &y0, &y1);
-    nvXeScaleRows(&job, y0, y1);
+    xfScaleRunChunks(&job);
 
     const uint64_t t0 = mach_absolute_time();
     while (gXfJobDone < expectDone) {

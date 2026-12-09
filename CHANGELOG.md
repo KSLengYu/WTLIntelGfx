@@ -2,6 +2,14 @@
 
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
+## v0.5 (2026-12-09, fork on 137618a — Intel iGPU only)
+
+- Removed `tools/hybrid/` dual-GPU/dGPU scripts and withheld hybrid hotplug/RTD3 code from this repository (moving to a separate `LegionHybrid` repository).
+- `XeGfxIntelFB 0.10.25` (`kexts/XeGfxIntelFB/intelfb.cpp`): added Pipe A hardware LRR switching (`TRANS_VTOTAL_A`, `TRANS_VRR_VMAX_A` / `TRANS_VRR_FLIPLINE_A` / `TRANS_PUSH_A`, `DPCD[0x107]=0x80`) exposing native `ProMotion` (`165 <-> 60 Hz`, `verticalBlankingExtension=2856`) alongside fixed `120 Hz` and `60 Hz` modes (`debug.xeintelfb_promotion`, `debug.xeintelfb_rr_hw`, `debug.xeintelfb_hw_hz`, `debug.xeintelfb_10bit`).
+- `XeGfxIntelFB 0.10.25`: expanded hardware cursor to 3 GGTT slots (`0xfffa0000`, `0xfef80000`, `0xfef40000`) with `CUR_SURFLIVE` avoidance, `512x512` `convertCursorImage` decoding, `clflushopt + mfence` cache-line flushes before `CUR_BASE` arming, `CUR_CTL -> CUR_POS -> CUR_BASE` write order, and frame-synced commits (`debug.xeintelfb_cur_sync=2`), eliminating Shake-to-Locate shrink tearing and ghosting; widened `measureHwHz100` wait to 25 ms (`59.90 Hz` in `60 Hz` lock, `165.16-165.70 Hz` active).
+- `XeGfxAccel 0.9.20` (`kexts/XeGfxAccel/accel/`): enabled 1-frame async `xeflip` pipelining (`debug.nvaccel_xeflip_pipeline=1`), lowered `XF_PLACE_LO` to `0x08000000u`, and switched 16-thread SWAR 3:2 scaling to 32-row atomic chunks (`xfScaleRunChunks`); `drag_bench` `1920x1200` HiDPI at `ProMotion 165 Hz` measured `159.8-161.9 FPS` opaque and `163.4 FPS` blur (`98.2%` intervals at `6.06 ms`), `114.3 FPS` at `120 Hz`, and `58.0 / 59.4 FPS` at `60 Hz`.
+- `XeMTLDriver` (`plugin/`, `build/build_plugin.sh`): added `xemtl_sidecar_shim_autoload()` constructor (`dlopen` `libxevencvt.dylib` in `avconferenced`, `SidecarDisplayAgent`, and `vcp*` for `SidecarFix-Xe`), expanded per-CB descriptor cache (`NVMTL_SCACHE_CAP=64`, `NVMTL_SCACHE_SLOTS=32`), exported only `_OBJC_*` symbols, fixed `NVMTLEventSync.m` `submitAhead` mutex/condvar synchronization and `_wsDisplaySwap` pacing, and made `nvmtl_vk_init()` retryable.
+
 ## v0.4 (2026-12-08, fork on 137618a)
 
 - `plugin/XeMTLPrefix.h`, `plugin/NVMTLDevice.m`, `kexts/XeGfxAccel/accel/xe/Info.plist`, `build/build_plugin.sh`: split the Metal bundle into `XeMTLDriver.bundle` (`XeMTL*`, 67 ObjC classes, Intel `0x8086` ANV) and `NVMTLDriver.bundle` (`NVMTL*`, NVIDIA `0x10de` NVK) with 0 class collisions so `WindowServer` and multi-GPU apps load both drivers in one process; kept `/Library/GPUBundles/nvmtl-ws-off` kill-switch for `WindowServer` on NVIDIA.

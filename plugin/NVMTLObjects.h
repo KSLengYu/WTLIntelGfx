@@ -151,7 +151,6 @@ extern id gNVMTLMainDevice;
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value;
 - (void)nvmtlSubmitWithEvents;
 - (BOOL)nvmtlAdvancePart;
-- (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlReleaseCapacity;
 - (void)nvmtlRecordEncodingError:(NSError *)error;
 - (void)nvmtlFinishCallbacks;

@@ -371,10 +371,12 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
+static bool g_xemtl_sidecar_loaded = false;
 static void nvmtl_nvencvt_register(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        if (g_xemtl_sidecar_loaded) return;
         const char *me = getprogname();
         const char *sel = getenv("NVMTL_NVENCVT");
         if (!sel || !*sel || !strcmp(sel, "0")) return;
@@ -660,6 +662,31 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
         return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
     return vendor == 0x8086;
 }
+#ifdef XEMTL_BUNDLE
+__attribute__((constructor)) static void xemtl_sidecar_shim_autoload(void)
+{
+    const char *dis = getenv("SIDECARFIX_DISABLE");
+    if (dis && !strcmp(dis, "1")) return;
+    const char *me = getprogname();
+    if (!me) return;
+    if (strcmp(me, "avconferenced") != 0 &&
+        strcmp(me, "SidecarDisplayAgent") != 0 &&
+        strncmp(me, "vcp", 3) != 0)
+        return;
+    const char *force = getenv("SIDECARFIX_FORCE_XE");
+    if (!(force && !strcmp(force, "1")) && !nvmtl_gpu_env_allows(0x8086))
+        return;
+    Dl_info di;
+    if (!dladdr((const void *)xemtl_sidecar_shim_autoload, &di) || !di.dli_fname) return;
+    char dir[1024], path[1200];
+    strlcpy(dir, di.dli_fname, sizeof dir);
+    snprintf(path, sizeof path, "%s/libxevencvt.dylib", dirname(dir));
+    if (!nvmtl_loadable_root_only(path)) return;
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (h) g_xemtl_sidecar_loaded = true;
+    else syslog(LOG_ERR, "XeMTLDriver: dlopen %s failed in %s: %s", path, me, dlerror());
+}
+#endif
 static bool nvmtl_process_is_allowed(uint16_t vendor)
 {
     const char *me = getprogname();
@@ -759,12 +786,26 @@ static void nvmtl_install_hw_resource_pools(id dev)
     set(dev, NSSelectorFromString(@"setHwResourcePool:count:"), pools, 3);
     nvlog("  hw resource pools: installed 3 (slot 2 + count)");
 }
++ (instancetype)allocWithZone:(struct _NSZone *)zone {
+#ifdef XEMTL_BUNDLE
+    const uint16_t bundle_vendor = 0x8086;
+#else
+    const uint16_t bundle_vendor = nvmtl_has_nvaccel() ? 0x10de : 0;
+#endif
+    if (bundle_vendor) {
+        if (!nvmtl_gpu_env_allows(bundle_vendor) || !nvmtl_process_is_allowed(bundle_vendor)) {
+            nvlog("+[%sDevice allocWithZone:] rejected vendor %04x in %s before allocation",
+                  NVMTL_CLASS_PREFIX, bundle_vendor, getprogname());
+            return nil;
+        }
+    }
+    return [super allocWithZone:zone];
+}
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
-    {   /* probe & filter BEFORE committing g_vendor, so a rejected accelerator (e.g. headless NVAccel in WindowServer
-           or filtered by NVMTL_GPU) does not poison process-global g_vendor before the active GPU is probed */
+    {
         uint16_t mine = nvmtl_vk_probe_accelerator(port);
         if (mine && !nvmtl_gpu_env_allows(mine)) { nvlog("  NVMTL_GPU=%s skipped vendor %04x", getenv("NVMTL_GPU"), mine); return nil; }
         if (!nvmtl_process_is_allowed(mine ? mine : nvmtl_vk_vendor())) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
@@ -777,7 +818,8 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvmtl_install_hw_resource_pools(self);
     [self nvmtlProbeGPUPass];
     if (nvmtl_vk_init()) {
-        nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
+        if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
+        nvlog("  NVK init FAILED in this process - refusing to be the Metal device for %s", getprogname());
         return nil;
     }
     nvmtl_gl_caps_enable();

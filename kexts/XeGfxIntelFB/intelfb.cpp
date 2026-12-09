@@ -65,7 +65,7 @@ static void xifbGuardClear()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.10.20", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.10.25", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -217,12 +217,16 @@ static bool xifbAddConsoleRange(IOService *pci)
 // The GOP maps a GGTT block for its framebuffer (0xff000000 on the Legion, 0xff600000 on another laptop's firmware, so
 // the address is read from PLANE_SURF, not assumed). Our 64 pages at XIFB_CUR_GGTT lie in i915's reserved top of GGTT, so
 // pointing them at our own pages leaves everything else alone as long as the GOP block ends below them (curSetup checks).
-#define XIFB_CUR_DIM   256u
-#define XIFB_CUR_GGTT  0xfffa0000u
-#define XIFB_GSM       0x800000u                     // GGTT PTEs in BAR0
-#define XIFB_CUR_CTL   0x70080
-#define XIFB_CUR_BASE  0x70084
-#define XIFB_CUR_POS   0x70088
+#define XIFB_CUR_DIM       256u
+#define XIFB_CUR_SRC_DIM   512u
+#define XIFB_CUR_GGTT      0xfffa0000u
+#define XIFB_CUR_GGTT_ALT  0xfef80000u   // second 256 KiB slot above GUC_GGTT_TOP (0xfee00000) for VBlank ping-pong
+#define XIFB_CUR_GGTT_ALT2 0xfef40000u   // third 256 KiB slot so rapid shake-to-magnify never overwrites scanning-out slot
+#define XIFB_GSM           0x800000u     // GGTT PTEs in BAR0
+#define XIFB_CUR_CTL       0x70080
+#define XIFB_CUR_BASE      0x70084
+#define XIFB_CUR_POS       0x70088
+#define XIFB_CUR_SURFLIVE  0x700ac
 #define XIFB_CUR_WM0   0x70140
 #define XIFB_CUR_SAGV  0x70158
 #define XIFB_CUR_BUF   0x7017c
@@ -493,36 +497,79 @@ static XeGfxIntelFramebuffer *gXifbMain = nullptr;
 static int gCurScale = 1;
 static int gPanelBlank = 0;
 static int g10Bit = 1;
+static int gProMotion = 1;
+static int gRrHw = 1;
+static int gVrrModes = 1;
+static int gCurSync = 2;
 static int xifb_cursor_scale_sysctl SYSCTL_HANDLER_ARGS;
 static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS;
+static int xifb_hw_hz_sysctl SYSCTL_HANDLER_ARGS;
+static int xifb_cur_info_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cursor_scale, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             0, 0, xifb_cursor_scale_sysctl, "I", "1 = scale hardware cursor image to HiDPI ratio; 0 = raw 1:1");
 SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             0, 0, xifb_blank_sysctl, "I", "1 = blank OLED panel (plane off + 0 nits, eDP link kept); 0 = active");
 SYSCTL_INT(_debug, OID_AUTO, xeintelfb_10bit, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &g10Bit, 0,
            "1 = expose 30-bit (10 bpc) display pixel format; 0 = 24-bit only");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_promotion, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gProMotion, 0,
+           "1 = adaptive 60-165 Hz ProMotion when a 165 Hz/ProMotion mode is active; 0 = locked max Hz");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_rr_hw, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gRrHw, 0,
+           "1 = hardware Pipe A LRR timing switch (TRANS_VTOTAL_A); 0 = software VBL period fallback");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_vrr_modes, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrModes, 0,
+           "1 = ProMotion verticalBlankingExtension exposed on 165 Hz modes");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_cur_sync, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gCurSync, 0,
+           "cursor MMIO sync: 0=immediate+evade, 1=1x/frame pre-VBL coalesced (default), 2=1x/frame post-VBL");
+SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_hw_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            0, 0, xifb_hw_hz_sysctl, "I", "live measured Pipe A frame counter rate * 100 (e.g. 16500 = 165.00 Hz)");
+SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cur_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            0, 0, xifb_cur_info_sysctl, "A", "hardware cursor diagnostics (slots, ok, declined, max size)");
 
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
-    struct XifbMode { IODisplayModeID id; uint32_t w, h; };
+    struct XifbMode { IODisplayModeID id; uint32_t w, h, hz16; uint16_t vtot, vblankExt; };
     bool fHiDpiOn = false, fHasEdidT = false;
     IODisplayModeID fBootMode = 0, fCurMode = 0;
     IOIndex fBootDepth = 0, fCurDepth = 0;
-    uint32_t fNativeW = 0, fNativeH = 0, fCurW = 0, fCurH = 0;
+    uint32_t fNativeW = 0, fNativeH = 0, fCurW = 0, fCurH = 0, fCurHz16 = 0;
+    uint32_t fBootVTotalReg = 0, fBootVBlankReg = 0, fBootVSyncReg = 0;
+    uint32_t fBootVrrCtl = 0, fBootVrrMax = 0, fBootVrrMin = 0, fBootVrrFlip = 0;
+    uint16_t fBootVtot = 0, fCurVtot = 0, fCurVblankExt = 0, fHwVtot = 0;
+    bool fMsaaIgnoreReady = false;
+    IOLock *fRrLock = nullptr;
+    uint32_t fLastSurf = 0; volatile uint64_t fLastActivityAbs = 0;
+    uint64_t fIdleThreshAbs = 0, fHwSwitchAtSyn = 0;
     uint32_t fEdidT[13] = {};
-    XifbMode fExtraModes[8] = {}; uint32_t fExtraCount = 0;
+    XifbMode fExtraModes[32] = {}; uint32_t fExtraCount = 0;
     IODetailedTimingInformationV2 fDT[24] = {}; uint32_t fDTCount = 0;
-    bool xifbLookupMode(IODisplayModeID mode, uint32_t *w, uint32_t *h) const {
+    bool xifbLookupMode(IODisplayModeID mode, uint32_t *w, uint32_t *h, uint32_t *hz16 = nullptr,
+                        uint16_t *vtot = nullptr, uint16_t *vblankExt = nullptr) const {
         if (!fHiDpiOn) return false;
-        if (mode == fBootMode) { *w = fNativeW; *h = fNativeH; return true; }
+        const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
+        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? 2856u : 0u;
+        if (mode == fBootMode) {
+            *w = fNativeW; *h = fNativeH;
+            if (hz16) *hz16 = fHz16 ? fHz16 : (60u << 16);
+            if (vtot) *vtot = bv;
+            if (vblankExt) *vblankExt = bext;
+            return true;
+        }
         for (uint32_t i = 0; i < fExtraCount; i++) {
-            if (fExtraModes[i].id == mode) { *w = fExtraModes[i].w; *h = fExtraModes[i].h; return true; }
+            if (fExtraModes[i].id == mode) {
+                *w = fExtraModes[i].w; *h = fExtraModes[i].h;
+                if (hz16) *hz16 = fExtraModes[i].hz16;
+                if (vtot) *vtot = fExtraModes[i].vtot;
+                if (vblankExt) *vblankExt = fExtraModes[i].vblankExt;
+                return true;
+            }
         }
         if (mode >= fBootMode + 100 && mode < fBootMode + 100 + (IODisplayModeID)fDTCount) {
             const IODetailedTimingInformationV2 &d = fDT[mode - (fBootMode + 100)];
             *w = d.horizontalScaled ? d.horizontalScaled : d.horizontalActive;
             *h = d.verticalScaled ? d.verticalScaled : d.verticalActive;
+            if (hz16) *hz16 = fHz16 ? fHz16 : (60u << 16);
+            if (vtot) *vtot = bv;
+            if (vblankExt) *vblankExt = 0;
             return true;
         }
         return false;
@@ -538,8 +585,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         tr.version = kIOTimingRangeV1;
         tr.minPixelClock = 25000000ULL; tr.maxPixelClock = 1200000000ULL; tr.maxPixelError = 1000000;
         tr.supportedSyncFlags = 0xffffffffu; tr.supportedSignalLevels = 0xffffffffu; tr.supportedSignalConfigs = 0xffffffffu;
-        tr.minFrameRate = 24; tr.maxFrameRate = 240; tr.minLineRate = 15000; tr.maxLineRate = 400000;
-        tr.maxHorizontalTotal = 8192; tr.maxVerticalTotal = 4320;
+        tr.minFrameRate = 49; tr.maxFrameRate = 240; tr.minLineRate = 15000; tr.maxLineRate = 400000;
+        tr.maxHorizontalTotal = 8192; tr.maxVerticalTotal = 4608;
         tr.charSizeHorizontalActive = tr.charSizeHorizontalBlanking = tr.charSizeHorizontalSyncOffset = tr.charSizeHorizontalSyncPulse = 1;
         tr.charSizeVerticalActive = tr.charSizeVerticalBlanking = tr.charSizeVerticalSyncOffset = tr.charSizeVerticalSyncPulse = 1;
         tr.charSizeHorizontalBorderLeft = tr.charSizeHorizontalBorderRight = tr.charSizeVerticalBorderTop = tr.charSizeVerticalBorderBottom = 1;
@@ -549,8 +596,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         tr.minHorizontalSyncOffsetClocks = 1; tr.maxHorizontalSyncOffsetClocks = 1024;
         tr.minHorizontalPulseWidthClocks = 1; tr.maxHorizontalPulseWidthClocks = 1024;
         tr.minVerticalActiveClocks = 480; tr.maxVerticalActiveClocks = 2400;
-        tr.minVerticalBlankingClocks = 1; tr.maxVerticalBlankingClocks = 1024;
-        tr.minVerticalSyncOffsetClocks = 1; tr.maxVerticalSyncOffsetClocks = 512;
+        tr.minVerticalBlankingClocks = 1; tr.maxVerticalBlankingClocks = 4096;
+        tr.minVerticalSyncOffsetClocks = 1; tr.maxVerticalSyncOffsetClocks = 4096;
         tr.minVerticalPulseWidthClocks = 1; tr.maxVerticalPulseWidthClocks = 512;
         tr.maxNumLinks = 1;
         if (OSData *d = OSData::withBytes(&tr, sizeof(tr))) { setProperty(kIOFBTimingRangeKey, d); d->release(); }
@@ -558,16 +605,28 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     void xifbPopulateExtraModes() {
         fExtraCount = 0;
         if (fNativeW == 2560 && fNativeH == 1600) {
-            fExtraModes[0] = { fBootMode + 1, 2880, 1800 }; // 1440x900 HiDPI
-            fExtraModes[1] = { fBootMode + 2, 3200, 2000 }; // 1600x1000 HiDPI
-            fExtraModes[2] = { fBootMode + 3, 3360, 2100 }; // 1680x1050 HiDPI
-            fExtraModes[3] = { fBootMode + 4, 3840, 2400 }; // 1920x1200 HiDPI
-            fExtraModes[4] = { fBootMode + 5, 2304, 1440 }; // 1152x720 HiDPI
-            fExtraModes[5] = { fBootMode + 6, 2048, 1280 }; // 1024x640 HiDPI
-            fExtraCount = 6;
+            const bool multiRr = (fHz16 >> 16) >= 160;
+            const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
+            const uint32_t hiHz = fHz16 ? fHz16 : (165u << 16);
+            const uint16_t pmExt = (multiRr && gVrrModes) ? (uint16_t)(4488u - bv) : 0u;
+            static const uint32_t kSizes[][2] = {
+                {2880, 1800}, {3200, 2000}, {3360, 2100}, {3840, 2400}, {2304, 1440}, {2048, 1280}
+            };
+            IODisplayModeID nextId = fBootMode + 1;
+            if (multiRr) {
+                fExtraModes[fExtraCount++] = { nextId++, 2560, 1600, 120u << 16, 2244u, 0u };
+                fExtraModes[fExtraCount++] = { nextId++, 2560, 1600,  60u << 16, 4488u, 0u };
+            }
+            for (unsigned i = 0; i < 6 && fExtraCount + 3 <= 32; i++) {
+                fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1], hiHz, bv, pmExt };
+                if (multiRr) {
+                    fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1], 120u << 16, 2244u, 0u };
+                    fExtraModes[fExtraCount++] = { nextId++, kSizes[i][0], kSizes[i][1],  60u << 16, 4488u, 0u };
+                }
+            }
         }
     }
-    void xifbFillNativeTiming(IODetailedTimingInformationV2 *d) const {
+    void xifbFillTimingForVtot(IODetailedTimingInformationV2 *d, uint32_t vtot, uint16_t vblankExt) const {
         bzero(d, sizeof(*d));
         if (fHasEdidT) {
             d->pixelClock = (UInt64)fEdidT[1];
@@ -576,40 +635,76 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             d->horizontalSyncOffset = fEdidT[3] - fEdidT[2];
             d->horizontalSyncPulseWidth = fEdidT[4] - fEdidT[3];
             d->verticalActive = fEdidT[6];
-            d->verticalBlanking = fEdidT[9] - fEdidT[6];
-            d->verticalSyncOffset = fEdidT[7] - fEdidT[6];
             d->verticalSyncPulseWidth = fEdidT[8] - fEdidT[7];
         } else {
-            d->pixelClock = 743200000ULL;
+            d->pixelClock = 743210000ULL;
             d->horizontalActive = fNativeW ? fNativeW : 2560;
             d->horizontalBlanking = 200;
             d->horizontalSyncOffset = 8;
             d->horizontalSyncPulseWidth = 32;
             d->verticalActive = fNativeH ? fNativeH : 1600;
-            d->verticalBlanking = 32;
-            d->verticalSyncOffset = 8;
             d->verticalSyncPulseWidth = 8;
         }
+        const uint32_t vsw = d->verticalSyncPulseWidth ? d->verticalSyncPulseWidth : 8u;
+        const uint32_t vbp = (fHasEdidT && fEdidT[9] > fEdidT[8]) ? (fEdidT[9] - fEdidT[8]) : 16u;
+        if (vtot <= d->verticalActive + vsw + vbp) vtot = fBootVtot ? fBootVtot : (d->verticalActive + 32u);
+        d->verticalBlanking = vtot - d->verticalActive;
+        d->verticalSyncOffset = vtot - d->verticalActive - vsw - vbp;
+        d->verticalSyncPulseWidth = vsw;
+        d->verticalBlankingExtension = vblankExt;
         d->minPixelClock = d->pixelClock;
         d->maxPixelClock = d->pixelClock;
         d->numLinks = 1;
     }
+    void xifbFillNativeTiming(IODetailedTimingInformationV2 *d) const {
+        xifbFillTimingForVtot(d, fBootVtot ? fBootVtot : 1632u, 0u);
+    }
     IOMemoryMap *fMmio = nullptr; volatile uint32_t *fR = nullptr;
-    IOBufferMemoryDescriptor *fCurMem = nullptr; IOMemoryMap *fCurMap = nullptr; uint32_t *fCurKva = nullptr;
-    uint32_t *fCurSrc = nullptr; uint32_t fCurSrcW = 0, fCurSrcH = 0; IOLock *fCurImgLock = nullptr;
+    static constexpr unsigned kCurPages = XIFB_CUR_DIM * XIFB_CUR_DIM * 4 / 4096;
+    IOBufferMemoryDescriptor *fCurMem[3] = {}; IOMemoryMap *fCurMap[3] = {}; uint32_t *fCurKva[3] = {};
+    uint32_t *fCurSrc = nullptr, *fCurStage = nullptr, *fCurDecode = nullptr;
+    uint32_t fCurSrcW = 0, fCurSrcH = 0; IOLock *fCurImgLock = nullptr;
+    uint32_t fCurSlotRows[3] = { XIFB_CUR_DIM, XIFB_CUR_DIM, XIFB_CUR_DIM };
+    uint32_t fCurOkCnt = 0, fCurDecCnt = 0, fCurLastW = 0, fCurLastH = 0, fCurMaxW = 0, fCurMaxH = 0;
     bool fPanelBlank = false; uint32_t fSavedPlaneCtl = 0; int fSavedBlLevel = -1; IOLock *fBlankLock = nullptr;
-    uint64_t fCurPte[XIFB_CUR_DIM * XIFB_CUR_DIM * 4 / 4096] = {};
+    uint64_t fCurPte[3][kCurPages] = {};
+    uint32_t fCurActiveSlot = 0, fCurScanSlot = 0, fCurArmedFrame = 0;
+    uint8_t fCurSlotCount = 1;
+    bool fCurDirty = false;
+    uint32_t fCurCommitFrame = 0, fCurCommitCnt = 0, fCurStateCnt = 0, fVblDsl = 0;
     IOSimpleLock *fCurLock = nullptr; bool fCurReady = false, fCurDdb = false, fCurOn = false;
     bool fCurWanted = false, fCurOffSaid = false; uint64_t fCurOffAt = 0; uint32_t fCurWhy = 1;   // <lab> memori kursor siap; PLANE_SURF terakhir yang dicatat saat menunggu
     uint32_t rd(uint32_t o) { return fR[o / 4]; }
     void wr(uint32_t o, uint32_t v) { fR[o / 4] = v; }
+    static uint32_t curGgttFor(uint32_t slot) { return slot == 2 ? XIFB_CUR_GGTT_ALT2 : (slot == 1 ? XIFB_CUR_GGTT_ALT : XIFB_CUR_GGTT); }
+    uint32_t curBase() const { return curGgttFor(fCurActiveSlot); }
+    static inline void curFlushRange(const volatile void *p, size_t n) {
+        for (uintptr_t a = (uintptr_t)p & ~63ull, e = (uintptr_t)p + n; a < e; a += 64)
+            __asm__ __volatile__("clflushopt (%0)" :: "r"(a) : "memory");
+        __asm__ __volatile__("mfence" ::: "memory");
+    }
     void waitFrame() { uint32_t a = rd(0x70040); for (int i = 0; i < 50 && rd(0x70040) == a; i++) IODelay(500); }
     // our PTEs, rewritten when anything else changed them; PAT index 2 (uncached) like i915 gives scanout on MTL
-    void curPtes() {
-        volatile uint64_t *g = (volatile uint64_t *)((volatile uint8_t *)fR + XIFB_GSM) + (XIFB_CUR_GGTT >> 12);
+    void curPtes(uint32_t slot) {
+        const uint32_t ggtt = curGgttFor(slot);
+        volatile uint64_t *g = (volatile uint64_t *)((volatile uint8_t *)fR + XIFB_GSM) + (ggtt >> 12);
         bool chg = false;
-        for (unsigned i = 0; i < sizeof fCurPte / sizeof fCurPte[0]; i++) if (g[i] != fCurPte[i]) { g[i] = fCurPte[i]; chg = true; }
+        for (unsigned i = 0; i < kCurPages; i++) if (g[i] != fCurPte[slot][i]) { g[i] = fCurPte[slot][i]; chg = true; }
         if (chg) { wr(0x101008, 1); (void)rd(0x101008); }
+    }
+    bool allocCurSlot(unsigned slot, size_t bytes) {
+        fCurMem[slot] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x7ffffff000ull);
+        if (!fCurMem[slot] || fCurMem[slot]->prepare() != kIOReturnSuccess) return false;
+        fCurMap[slot] = fCurMem[slot]->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!fCurMap[slot]) return false;
+        fCurKva[slot] = (uint32_t *)fCurMap[slot]->getVirtualAddress();
+        for (unsigned i = 0; i < kCurPages; i++) {
+            IOByteCount len = 0; addr64_t pa = fCurMem[slot]->getPhysicalSegment((IOByteCount)i * 4096, &len, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfff)) { fCurKva[slot] = nullptr; return false; }
+            fCurPte[slot][i] = pa | 1 | (1ull << 53);
+        }
+        bzero(fCurKva[slot], bytes); curFlushRange(fCurKva[slot], bytes);
+        return true;
     }
     // <lab> Dipecah dua. curAlloc(): memori dan PTE kursor, sekali di start(). curArm(): hanya membaca register, boleh
     // diulang kapan saja. Zenbook UX3405MA: framebuffer GOP (0xfec00000 + 20,7 MB = 0xfffc7000) menimpa 64 halaman
@@ -621,20 +716,17 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         int off = 0;
         if (PE_parse_boot_argn("-xeintelfbnohwc", &off, sizeof off) || !fR) return false;
         const size_t bytes = XIFB_CUR_DIM * XIFB_CUR_DIM * 4;
-        fCurMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x7ffffff000ull);
-        if (!fCurMem || fCurMem->prepare() != kIOReturnSuccess) { XIFBLOG("hw cursor off: no memory"); return false; }
-        fCurMap = fCurMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-        if (!fCurMap) { XIFBLOG("hw cursor off: no mapping"); return false; }
-        fCurKva = (uint32_t *)fCurMap->getVirtualAddress();
-        for (unsigned i = 0; i < sizeof fCurPte / sizeof fCurPte[0]; i++) {
-            IOByteCount len = 0; addr64_t pa = fCurMem->getPhysicalSegment((IOByteCount)i * 4096, &len, kIOMemoryMapperNone);
-            if (!pa || (pa & 0xfff)) { XIFBLOG("hw cursor off: page %u at %llx", i, (unsigned long long)pa); return false; }
-            fCurPte[i] = pa | 1 | (1ull << 53);
-        }
-        bzero(fCurKva, bytes); __asm__ __volatile__("sfence" ::: "memory");
-        fCurSrc = (uint32_t *)IOMalloc(bytes);
-        if (!fCurSrc) { XIFBLOG("hw cursor off: no source buffer"); return false; }
-        bzero(fCurSrc, bytes);
+        const size_t srcBytes = XIFB_CUR_SRC_DIM * XIFB_CUR_SRC_DIM * 4;
+        if (!allocCurSlot(0, bytes)) { XIFBLOG("hw cursor off: no slot 0 memory/mapping"); return false; }
+        if (!allocCurSlot(1, bytes)) { XIFBLOG("hw cursor: alt slot 1 unavailable"); }
+        if (!allocCurSlot(2, bytes)) { XIFBLOG("hw cursor: alt slot 2 unavailable"); }
+        fCurSrc = (uint32_t *)IOMalloc(srcBytes);
+        fCurStage = (uint32_t *)IOMalloc(bytes);
+        fCurDecode = (uint32_t *)IOMalloc(srcBytes);
+        if (!fCurSrc || !fCurStage || !fCurDecode) { XIFBLOG("hw cursor off: no source/staging buffer"); return false; }
+        bzero(fCurSrc, srcBytes);
+        bzero(fCurStage, bytes);
+        bzero(fCurDecode, srcBytes);
         fCurImgLock = IOLockAlloc();
         fCurLock = IOSimpleLockAlloc();
         return fCurImgLock != nullptr && fCurLock != nullptr;
@@ -658,9 +750,14 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                         surf, (unsigned long long)fbEnd, rd(XIFB_P1_BUF), pctl); }
             return false;
         }
+        const uint64_t altStart = XIFB_CUR_GGTT_ALT, altEnd = altStart + (uint64_t)XIFB_CUR_DIM * XIFB_CUR_DIM * 4ull;
+        const uint64_t alt2Start = XIFB_CUR_GGTT_ALT2, alt2End = alt2Start + (uint64_t)XIFB_CUR_DIM * XIFB_CUR_DIM * 4ull;
+        const bool ok1 = (fCurKva[1] != nullptr) && ((uint64_t)surf >= altEnd || fbEnd <= altStart);
+        const bool ok2 = ok1 && (fCurKva[2] != nullptr) && ((uint64_t)surf >= alt2End || fbEnd <= alt2Start);
+        fCurSlotCount = ok2 ? 3 : (ok1 ? 2 : 1);
         fCurReady = true;
-        XIFBLOG("hw cursor ready: %ux%u ARGB at GGTT %08x, firmware framebuffer %08x-%llx", XIFB_CUR_DIM, XIFB_CUR_DIM,
-                XIFB_CUR_GGTT, surf, (unsigned long long)fbEnd);
+        XIFBLOG("hw cursor ready: %ux%u ARGB at GGTT %08x (%u slots), firmware framebuffer %08x-%llx", XIFB_CUR_DIM, XIFB_CUR_DIM,
+                XIFB_CUR_GGTT, (unsigned)fCurSlotCount, surf, (unsigned long long)fbEnd);
         return true;
     }
     // the GOP gave plane 1 all 2048 DBUF blocks; the cursor takes the last 32 (i915's single-pipe cursor share)
@@ -682,41 +779,86 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         }
         uint32_t pos = (x < 0 ? (1u << 15) | (uint32_t)(-x & 0xfff) : (uint32_t)(x & 0xfff)) |
                        (y < 0 ? (1u << 31) | ((uint32_t)(-y & 0xfff) << 16) : ((uint32_t)(y & 0xfff) << 16));
+        wr(XIFB_CUR_CTL, on ? 0x23u : 0);
         wr(XIFB_CUR_POS, pos);
-        wr(XIFB_CUR_CTL, on ? (1u << 14) | 0x23u : 0);  // trickle feed off, 256x256 ARGB (0x27 is 64x64)
-        wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);                // arms CTL, POS, WM and BUF_CFG
+        wr(XIFB_CUR_BASE, curBase());
     }
-    void curUploadLocked(uint32_t *outW = nullptr, uint32_t *outH = nullptr) {
-        if (!fCurKva || !fCurSrc || !fCurSrcW || !fCurSrcH) return;
+    void curEvadeUnsafeScanline() {
+        const uint32_t va = fNativeH ? fNativeH : 1600u;
+        const uint32_t vtot = fHwVtot ? fHwVtot : (fBootVtot ? fBootVtot : 1632u);
+        for (int i = 0; i < 60; i++) {
+            const uint32_t dsl = rd(0x70000) & 0x1fffu;
+            const bool nearVblank = (dsl + 40u >= va && dsl <= va + 8u);
+            const bool nearVmax = (vtot > 64u && dsl + 64u >= vtot);
+            if (!nearVblank && !nearVmax) break;
+            IODelay(10);
+        }
+    }
+    void curCommitLocked() {
+        if (!fCurDdb || !fCurReady) return;
+        curPtes(fCurActiveSlot);
+        curEvadeUnsafeScanline();
+        curRegs(fCurX, fCurY, fCurVis && fCurImg);
+        fCurDirty = false;
+        fCurCommitFrame = rd(0x70040);
+        fCurCommitCnt++;
+    }
+    uint32_t curPickNextSlot() {
+        const uint32_t liveBase = fR ? (rd(XIFB_CUR_SURFLIVE) & ~0xfffu) : 0u;
+        if (fCurSlotCount >= 3) {
+            for (uint32_t s = 0; s < 3; s++) {
+                if (s != fCurActiveSlot && curGgttFor(s) != liveBase) return s;
+            }
+        }
+        return (fCurSlotCount >= 2 && fCurKva[1]) ? (fCurActiveSlot ^ 1u) : 0u;
+    }
+    uint32_t curUploadLocked(uint32_t *outW = nullptr, uint32_t *outH = nullptr) {
+        const uint32_t nextSlot = curPickNextSlot();
+        uint32_t *kva = fCurKva[nextSlot];
+        if (!kva || !fCurSrc || !fCurSrcW || !fCurSrcH) return fCurActiveSlot;
+        const size_t bytes = XIFB_CUR_DIM * XIFB_CUR_DIM * 4;
+        uint32_t *dst = fCurStage ? fCurStage : kva;
         const uint32_t sw = fCurSrcW, sh = fCurSrcH;
         const uint32_t cw = fCurW, ch = fCurH, nw = fNativeW, nh = fNativeH;
-        const bool doScale = (gCurScale != 0) && fHiDpiOn && cw && ch && nw && nh && (cw != nw || ch != nh);
-        if (!doScale) {
-            for (unsigned y = 0; y < XIFB_CUR_DIM; y++)
-                for (unsigned x = 0; x < XIFB_CUR_DIM; x++)
-                    fCurKva[y * XIFB_CUR_DIM + x] = (y < sh && x < sw) ? fCurSrc[y * XIFB_CUR_DIM + x] : 0;
-            __asm__ __volatile__("sfence" ::: "memory");
+        const bool hiScale = (gCurScale != 0) && fHiDpiOn && cw && ch && nw && nh && (cw != nw || ch != nh);
+        uint32_t dstW = hiScale ? (uint32_t)(((uint64_t)sw * nw + (cw / 2)) / cw) : sw;
+        uint32_t dstH = hiScale ? (uint32_t)(((uint64_t)sh * nh + (ch / 2)) / ch) : sh;
+        if (dstW < 1) dstW = 1;
+        if (dstH < 1) dstH = 1;
+        if (dstW > XIFB_CUR_DIM || dstH > XIFB_CUR_DIM) {
+            if (dstW >= dstH) {
+                dstH = (uint32_t)(((uint64_t)dstH * XIFB_CUR_DIM + dstW / 2u) / dstW);
+                dstW = XIFB_CUR_DIM;
+            } else {
+                dstW = (uint32_t)(((uint64_t)dstW * XIFB_CUR_DIM + dstH / 2u) / dstH);
+                dstH = XIFB_CUR_DIM;
+            }
+            if (dstW < 1) dstW = 1;
+            if (dstH < 1) dstH = 1;
+        }
+        const uint32_t dirtyRows = dstH > fCurSlotRows[nextSlot] ? dstH : fCurSlotRows[nextSlot];
+        const size_t copyBytes = (size_t)(dirtyRows <= XIFB_CUR_DIM ? dirtyRows : XIFB_CUR_DIM) * XIFB_CUR_DIM * 4u;
+        bzero(dst, copyBytes);
+        if (dstW == sw && dstH == sh) {
+            for (unsigned y = 0; y < sh; y++)
+                bcopy(&fCurSrc[y * XIFB_CUR_SRC_DIM], &dst[y * XIFB_CUR_DIM], sw * sizeof(uint32_t));
+            if (dst != kva) bcopy(dst, kva, copyBytes);
+            fCurSlotRows[nextSlot] = dstH;
+            curFlushRange(kva, copyBytes);
             if (outW) *outW = sw;
             if (outH) *outH = sh;
-            return;
+            return nextSlot;
         }
-        uint32_t dstW = (uint32_t)(((uint64_t)sw * nw + (cw / 2)) / cw);
-        uint32_t dstH = (uint32_t)(((uint64_t)sh * nh + (ch / 2)) / ch);
-        if (dstW < 1) dstW = 1;
-        if (dstW > XIFB_CUR_DIM) dstW = XIFB_CUR_DIM;
-        if (dstH < 1) dstH = 1;
-        if (dstH > XIFB_CUR_DIM) dstH = XIFB_CUR_DIM;
-        const bool downscale = (cw >= nw || ch >= nh);
+        const bool downscale = (sw >= dstW || sh >= dstH);
         const uint64_t maxSx = (uint64_t)sw * 256u, maxSy = (uint64_t)sh * 256u;
-        for (uint32_t dy = 0; dy < XIFB_CUR_DIM; dy++) {
-            for (uint32_t dx = 0; dx < XIFB_CUR_DIM; dx++) {
-                if (dy >= dstH || dx >= dstW) { fCurKva[dy * XIFB_CUR_DIM + dx] = 0; continue; }
+        for (uint32_t dy = 0; dy < dstH; dy++) {
+            for (uint32_t dx = 0; dx < dstW; dx++) {
                 uint32_t a = 0, r = 0, g = 0, b = 0;
                 if (downscale) {
-                    uint64_t sx0 = ((uint64_t)dx * cw * 256u) / nw;
-                    uint64_t sx1 = ((uint64_t)(dx + 1u) * cw * 256u) / nw;
-                    uint64_t sy0 = ((uint64_t)dy * ch * 256u) / nh;
-                    uint64_t sy1 = ((uint64_t)(dy + 1u) * ch * 256u) / nh;
+                    uint64_t sx0 = ((uint64_t)dx * sw * 256u) / dstW;
+                    uint64_t sx1 = ((uint64_t)(dx + 1u) * sw * 256u) / dstW;
+                    uint64_t sy0 = ((uint64_t)dy * sh * 256u) / dstH;
+                    uint64_t sy1 = ((uint64_t)(dy + 1u) * sh * 256u) / dstH;
                     if (sx0 >= maxSx) sx0 = maxSx - 1u;
                     if (sx1 > maxSx) sx1 = maxSx;
                     if (sx1 <= sx0) sx1 = sx0 + 1u;
@@ -735,7 +877,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                             uint64_t xL = (uint64_t)ix * 256u, xR = xL + 256u;
                             uint64_t wx = (xR < sx1 ? xR : sx1) - (xL > sx0 ? xL : sx0);
                             uint64_t w = wx * wy;
-                            uint32_t p = fCurSrc[iy * XIFB_CUR_DIM + ix];
+                            uint32_t p = fCurSrc[iy * XIFB_CUR_SRC_DIM + ix];
                             sumA += ((p >> 24) & 0xffu) * w;
                             sumR += ((p >> 16) & 0xffu) * w;
                             sumG += ((p >> 8) & 0xffu) * w;
@@ -757,8 +899,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                     uint32_t iy1 = (iy0 + 1u < sh) ? iy0 + 1u : iy0;
                     uint32_t wx1 = (uint32_t)(fx & 0xffu), wx0 = 256u - wx1;
                     uint32_t wy1 = (uint32_t)(fy & 0xffu), wy0 = 256u - wy1;
-                    uint32_t p00 = fCurSrc[iy0 * XIFB_CUR_DIM + ix0], p10 = fCurSrc[iy0 * XIFB_CUR_DIM + ix1];
-                    uint32_t p01 = fCurSrc[iy1 * XIFB_CUR_DIM + ix0], p11 = fCurSrc[iy1 * XIFB_CUR_DIM + ix1];
+                    uint32_t p00 = fCurSrc[iy0 * XIFB_CUR_SRC_DIM + ix0], p10 = fCurSrc[iy0 * XIFB_CUR_SRC_DIM + ix1];
+                    uint32_t p01 = fCurSrc[iy1 * XIFB_CUR_SRC_DIM + ix0], p11 = fCurSrc[iy1 * XIFB_CUR_SRC_DIM + ix1];
                     uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
                     a = (((p00 >> 24) & 0xffu) * w00 + ((p10 >> 24) & 0xffu) * w10 + ((p01 >> 24) & 0xffu) * w01 + ((p11 >> 24) & 0xffu) * w11 + 32768u) >> 16;
                     r = (((p00 >> 16) & 0xffu) * w00 + ((p10 >> 16) & 0xffu) * w10 + ((p01 >> 16) & 0xffu) * w01 + ((p11 >> 16) & 0xffu) * w11 + 32768u) >> 16;
@@ -769,27 +911,41 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                 if (r > a) r = a;
                 if (g > a) g = a;
                 if (b > a) b = a;
-                fCurKva[dy * XIFB_CUR_DIM + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+                dst[dy * XIFB_CUR_DIM + dx] = (a << 24) | (r << 16) | (g << 8) | b;
             }
         }
-        __asm__ __volatile__("sfence" ::: "memory");
+        if (dst != kva) bcopy(dst, kva, copyBytes <= bytes ? copyBytes : bytes);
+        fCurSlotRows[nextSlot] = dstH;
+        curFlushRange(kva, copyBytes <= bytes ? copyBytes : bytes);
         if (outW) *outW = dstW;
         if (outH) *outH = dstH;
+        return nextSlot;
     }
     SInt32 fCurX = 0, fCurY = 0; bool fCurVis = false, fCurImg = false;
 public:
+    void curInfoInto(char *buf, size_t cap) {
+        const uint32_t live = fR ? (rd(XIFB_CUR_SURFLIVE) & ~0xfffu) : 0u;
+        const uint32_t base = fR ? (rd(XIFB_CUR_BASE) & ~0xfffu) : 0u;
+        const uint32_t dsl = fR ? (rd(0x70000) & 0x1fffu) : 0u;
+        snprintf(buf, cap, "slots=%u ok=%u dec=%u last=%ux%u max=%ux%u live=%08x base=%08x sync=%d dsl=%u vbl_dsl=%u commits=%u states=%u",
+                 (unsigned)fCurSlotCount, fCurOkCnt, fCurDecCnt, fCurLastW, fCurLastH, fCurMaxW, fCurMaxH,
+                 live, base, gCurSync, dsl, fVblDsl, fCurCommitCnt, fCurStateCnt);
+    }
     void curReupload() {
         if (!fCurReady || !fCurImg || !fCurImgLock) return;
         IOLockLock(fCurImgLock);
         uint32_t dw = 0, dh = 0;
-        curUploadLocked(&dw, &dh);
+        const uint32_t nextSlot = curUploadLocked(&dw, &dh);
         const uint32_t sw = fCurSrcW, sh = fCurSrcH;
-        IOLockUnlock(fCurImgLock);
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-        curPtes(); if (fCurDdb) curRegs(fCurX, fCurY, fCurVis && fCurImg);
+        fCurActiveSlot = nextSlot;
+        fCurDirty = true;
+        if (fCurDdb && (gCurSync == 0 || !fVblEnabled)) curCommitLocked();
+        fCurArmedFrame = rd(0x70040);
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+        IOLockUnlock(fCurImgLock);
         static unsigned nr;
-        if (++nr <= 16) XIFBLOG("hw cursor rescaled: %ux%u -> %ux%u (mode %ux%u, scale=%d)", sw, sh, dw, dh, fCurW, fCurH, gCurScale);
+        if (++nr <= 16) XIFBLOG("hw cursor rescaled: %ux%u -> %ux%u (mode %ux%u, scale=%d, slot=%u)", sw, sh, dw, dh, fCurW, fCurH, gCurScale, nextSlot);
     }
     void setPanelBlank(bool blank) {
         if (!fR) return;
@@ -802,7 +958,7 @@ public:
             fPanelBlank = true; gPanelBlank = 1;
             if (fCurLock) {
                 IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                wr(XIFB_CUR_CTL, 0); wr(XIFB_CUR_BASE, XIFB_CUR_GGTT);
+                wr(XIFB_CUR_CTL, 0); wr(XIFB_CUR_BASE, curBase());
                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
             }
             if (fSavedPlaneCtl & 0x80000000u) {
@@ -820,7 +976,7 @@ public:
             }
             if (fCurReady && fCurDdb && fCurLock) {
                 IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                curPtes(); curRegs(fCurX, fCurY, fCurVis && fCurImg);
+                curPtes(fCurActiveSlot); curRegs(fCurX, fCurY, fCurVis && fCurImg);
                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
             }
             if (fSavedBlLevel >= 0) { xifbBlSetRaw((uint32_t)fSavedBlLevel); fSavedBlLevel = -1; }
@@ -833,51 +989,69 @@ public:
         return IONDRVFramebuffer::getAttribute(attr, value);
     }
     IOReturn setCursorImage(void *img) override {
-        if (!fCurWanted) return IONDRVFramebuffer::setCursorImage(img);
-        const size_t bytes = XIFB_CUR_DIM * XIFB_CUR_DIM * 4;
-        uint32_t *st = (uint32_t *)IOMalloc(bytes); if (!st) return kIOReturnNoMemory;
-        bzero(st, bytes);
+        if (!fCurWanted || !fCurDecode || !fCurImgLock) return IONDRVFramebuffer::setCursorImage(img);
+        IOLockLock(fCurImgLock);
+        uint32_t *st = fCurDecode;
+        const size_t srcBytes = XIFB_CUR_SRC_DIM * XIFB_CUR_SRC_DIM * 4;
+        bzero(st, srcBytes);
         IOHardwareCursorDescriptor d; bzero(&d, sizeof d);
         d.majorVersion = kHardwareCursorDescriptorMajorVersion; d.minorVersion = kHardwareCursorDescriptorMinorVersion;
-        d.width = XIFB_CUR_DIM; d.height = XIFB_CUR_DIM; d.bitDepth = 32; d.supportedSpecialEncodings = kTransparentEncodedPixel;
+        d.width = XIFB_CUR_SRC_DIM; d.height = XIFB_CUR_SRC_DIM; d.bitDepth = 32; d.supportedSpecialEncodings = kTransparentEncodedPixel;
         IOHardwareCursorInfo ci; bzero(&ci, sizeof ci);
         ci.majorVersion = kHardwareCursorInfoMajorVersion; ci.minorVersion = kHardwareCursorInfoMinorVersion;
         ci.hardwareCursorData = (UInt8 *)st;
         bool ok = convertCursorImage(img, &d, &ci) && ci.cursorWidth && ci.cursorHeight &&
-                  ci.cursorWidth <= XIFB_CUR_DIM && ci.cursorHeight <= XIFB_CUR_DIM;
-        // <lab> uji format (testingCursor) sudah tercatat oleh convertCursorImage; gambar nyata ditolak sampai tempatnya bebas
+                  ci.cursorWidth <= XIFB_CUR_SRC_DIM && ci.cursorHeight <= XIFB_CUR_SRC_DIM;
         if (ok && !curArm()) {
             if (!fCurOffSaid && fCurOffAt && mach_absolute_time() > fCurOffAt) { fCurOffSaid = true; curArm(true); }
-            IOFree(st, bytes); return kIOReturnUnsupported;
+            IOLockUnlock(fCurImgLock); return kIOReturnUnsupported;
         }
-        uint32_t dw = 0, dh = 0;
-        if (ok) {
-            IOLockLock(fCurImgLock);
-            for (unsigned y = 0; y < XIFB_CUR_DIM; y++)
-                for (unsigned x = 0; x < XIFB_CUR_DIM; x++) {
-                    uint32_t p = (y < ci.cursorHeight && x < ci.cursorWidth) ? st[y * ci.cursorWidth + x] : 0, a = p >> 24;
-                    uint32_t r = (((p >> 16) & 255) * a + 127) / 255, g = (((p >> 8) & 255) * a + 127) / 255, b = ((p & 255) * a + 127) / 255;
-                    fCurSrc[y * XIFB_CUR_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-            fCurSrcW = (uint32_t)ci.cursorWidth; fCurSrcH = (uint32_t)ci.cursorHeight;
-            curUploadLocked(&dw, &dh);
+        if (!ok) {
+            fCurDecCnt++;
             IOLockUnlock(fCurImgLock);
+            static unsigned nd; if (++nd <= 8) XIFBLOG("hw cursor image %u: declined %ux%u", nd, (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight);
+            return kIOReturnUnsupported;
         }
-        IOFree(st, bytes);
-        static unsigned n, nd; if (ok ? ++n <= 8 : ++nd <= 2) XIFBLOG("hw cursor image %u: %s %ux%u -> %ux%u", ok ? n : nd, ok ? "ok" : "declined", (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, dw, dh);
-        if (!ok) return kIOReturnUnsupported;
-        curDdb();   // once: waits two frames, so here (thread context) and not in setCursorState
+        if (!fCurDdb) {
+            IOLockUnlock(fCurImgLock);
+            curDdb();   // once: waits two frames, so here (thread context) and before taking locks
+            IOLockLock(fCurImgLock);
+        }
+        // Re-convert only if another thread did not overwrite st? Safe since WindowServer serializes setCursorImage
+        fCurOkCnt++;
+        fCurLastW = (uint32_t)ci.cursorWidth; fCurLastH = (uint32_t)ci.cursorHeight;
+        if (fCurLastW > fCurMaxW) fCurMaxW = fCurLastW;
+        if (fCurLastH > fCurMaxH) fCurMaxH = fCurLastH;
+        for (unsigned y = 0; y < ci.cursorHeight; y++)
+            for (unsigned x = 0; x < ci.cursorWidth; x++) {
+                uint32_t p = st[y * ci.cursorWidth + x], a = p >> 24;
+                uint32_t r = (((p >> 16) & 255) * a + 127) / 255, g = (((p >> 8) & 255) * a + 127) / 255, b = ((p & 255) * a + 127) / 255;
+                fCurSrc[y * XIFB_CUR_SRC_DIM + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        fCurSrcW = (uint32_t)ci.cursorWidth; fCurSrcH = (uint32_t)ci.cursorHeight;
+        uint32_t dw = 0, dh = 0;
+        const uint32_t nextSlot = curUploadLocked(&dw, &dh);
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-        curPtes(); fCurImg = true; if (fCurDdb) curRegs(fCurX, fCurY, fCurVis);
+        fCurActiveSlot = nextSlot;
+        fCurImg = true;
+        fCurDirty = true;
+        if (fCurDdb && (gCurSync == 0 || !fVblEnabled)) curCommitLocked();
+        fCurArmedFrame = rd(0x70040);
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+        IOLockUnlock(fCurImgLock);
+        static unsigned n; if (++n <= 8) XIFBLOG("hw cursor image %u: ok %ux%u -> %ux%u (slot %u)", n, (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, dw, dh, nextSlot);
         return kIOReturnSuccess;
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
         if (!fCurReady) return IONDRVFramebuffer::setCursorState(x, y, visible);
+        uint32_t hwVtot = fHwVtot ? fHwVtot : fBootVtot;
+        bool wakeProMotion = (fCurVblankExt != 0 && hwVtot != fBootVtot && !fPanelBlank);
+        fLastActivityAbs = mach_absolute_time();
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-        fCurX = x; fCurY = y; fCurVis = visible;
-        if (fCurDdb) curRegs(x, y, visible && fCurImg);
+        fCurX = x; fCurY = y; fCurVis = visible; fCurDirty = true; fCurStateCnt++;
+        if (fCurDdb && (gCurSync == 0 || !fVblEnabled)) curCommitLocked();
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+        if (wakeProMotion && fVblCall) thread_call_enter(fVblCall);
         static unsigned n; if (++n <= 3) XIFBLOG("hw cursor state %u: %d,%d %s", n, (int)x, (int)y, visible ? "shown" : "hidden");
         return kIOReturnSuccess;
     }
@@ -931,13 +1105,17 @@ public:
         if (gCurTest) XIFBLOG("hw cursor test: %s set, curArm() fails for this whole boot", XIFB_CURTEST_VAR);
         fCurWanted = curAlloc(); fCurReady = false; clock_interval_to_deadline(60, kSecondScale, &fCurOffAt);
         fBlankLock = IOLockAlloc();
+        fRrLock = IOLockAlloc();
+        if (!gAuxLock) gAuxLock = IOLockAlloc();
+        if (fR && !gBlRegs) gBlRegs = fR;
         gXifbMain = this;
         {
-            int no10 = 0, val10 = 1;
+            int no10 = 0, val10 = 1, novrr = 0;
             if (PE_parse_boot_argn("-xeintelfbno10bit", &no10, sizeof no10)) g10Bit = 0;
             else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
+            if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr)) { gVrrModes = 0; gProMotion = 0; }
         }
-        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); } }
+        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
         if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
         if (fR && !xifbBlOff()) {   // <backlight>
             gBlRegs = fR;
@@ -988,6 +1166,21 @@ public:
                 fNativeW = bootPi.activeWidth; fNativeH = bootPi.activeHeight;
             }
             fCurMode = fBootMode; fCurDepth = fBootDepth; fCurW = fNativeW; fCurH = fNativeH;
+            fCurHz16 = fHz16 ? fHz16 : (60u << 16);
+            if (fR) {
+                fBootVTotalReg = rd(0x6000c); fBootVBlankReg = rd(0x60010); fBootVSyncReg = rd(0x60014);
+                fBootVrrCtl = rd(0x60420); fBootVrrMax = rd(0x60424); fBootVrrMin = rd(0x60428); fBootVrrFlip = rd(0x60438);
+                fBootVtot = fBootVTotalReg ? (uint16_t)(((fBootVTotalReg >> 16) & 0x1fffu) + 1u) : 1632u;
+                fLastSurf = rd(XIFB_P1_SURF);
+                XIFBLOG("LRR boot: VTot=%u VRR_CTL=%08x VMAX=%08x VMIN=%08x FLIP=%08x",
+                        fBootVtot, fBootVrrCtl, fBootVrrMax, fBootVrrMin, fBootVrrFlip);
+            } else {
+                fBootVtot = 1632u;
+            }
+            fCurVtot = fBootVtot; fHwVtot = fBootVtot;
+            fCurVblankExt = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? (uint16_t)(4488u - fBootVtot) : 0u;
+            nanoseconds_to_absolutetime(500000000ull, &fIdleThreshAbs);
+            fLastActivityAbs = mach_absolute_time();
             int nohidpi = 0;
             if (!PE_parse_boot_argn("-xeintelfbnohidpi", &nohidpi, sizeof nohidpi) && fNativeW && fNativeH) {
                 fHiDpiOn = true;
@@ -1016,13 +1209,124 @@ public:
     uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0;
     uint64_t fVblFired = 0, fVblSynthetic = 0; int fVblToken = 0;
     static void vblThunk(thread_call_param_t me, thread_call_param_t) { ((XeGfxIntelFramebuffer *)me)->vblTick(); }
+    void xifbSetVblPeriod(uint32_t hz16) {
+        if (!hz16) return;
+        const uint64_t periodNs = (65536ull * 1000000000ull) / hz16;
+        nanoseconds_to_absolutetime(periodNs, &fVblPeriodAbs);
+    }
+    void xifbEnableMsaaIgnoreOnce() {
+        if (fMsaaIgnoreReady) return;
+        fMsaaIgnoreReady = true;
+        uint8_t dp07 = 0, dp107 = 0;
+        if (xifbDpcd(false, 0x007, &dp07, 1) == 1 && (dp07 & 0x40u)) {
+            if (xifbDpcd(false, 0x107, &dp107, 1) == 1 && !(dp107 & 0x80u)) {
+                dp107 |= 0x80u;
+                const int wr = xifbDpcd(true, 0x107, &dp107, 1);
+                XIFBLOG("LRR: DPCD 0x107 MSA_TIMING_PAR_IGNORE_EN write -> %02x (rc=%d)", dp107, wr);
+            }
+        }
+    }
+    void xifbRevertBootTimings(const char *why) {
+        if (!fR || !fBootVTotalReg) return;
+        wr(0x60014, fBootVSyncReg); wr(0x60010, fBootVBlankReg); wr(0x6000c, fBootVTotalReg);
+        if (fBootVrrCtl & 0x80000000u) {
+            if (fBootVrrMax > ((rd(0x60424)) & 0xffffu)) wr(0x60424, fBootVrrMax);
+            wr(0x60428, fBootVrrMin);
+            wr(0x60438, fBootVrrFlip);
+            wr(0x60424, fBootVrrMax);
+            if (rd(0x60a70) & 0x80000000u) wr(0x60a70, 0xc0000000u);
+        }
+        (void)rd(0x6000c);
+        fHwVtot = fBootVtot;
+        XIFBLOG("LRR: reverted Pipe A timings to boot GOP VTot=%u (%s)", fBootVtot, why);
+    }
+    void xifbApplyHardwareVTotal(uint16_t vtot) {
+        if (!gRrHw || !fR || !fBootVtot || fPanelBlank || !vtot) return;
+        if (fRrLock) IOLockLock(fRrLock);
+        if (vtot == fHwVtot || !gRrHw || fPanelBlank) { if (fRrLock) IOLockUnlock(fRrLock); return; }
+        xifbEnableMsaaIgnoreOnce();
+        const uint32_t va = fNativeH ? fNativeH : 1600u;
+        const uint32_t vsw = (fHasEdidT && fEdidT[8] > fEdidT[7]) ? (fEdidT[8] - fEdidT[7]) : 8u;
+        const uint32_t vbp = (fHasEdidT && fEdidT[9] > fEdidT[8]) ? (fEdidT[9] - fEdidT[8]) : 16u;
+        const uint32_t rVtot = (vtot == fBootVtot && fBootVTotalReg) ? fBootVTotalReg : (((uint32_t)(vtot - 1u) << 16) | (va - 1u));
+        const uint32_t rVblk = (vtot == fBootVtot && fBootVBlankReg) ? fBootVBlankReg : rVtot;
+        const uint32_t rVsyn = (vtot == fBootVtot && fBootVSyncReg)  ? fBootVSyncReg  : (((uint32_t)(vtot - 1u - vbp) << 16) | (uint32_t)(vtot - 1u - vbp - vsw));
+        const uint32_t vrrVal = (uint32_t)(vtot - 1u);
+        const uint32_t curVmax = rd(0x60424) & 0xffffu;
+        for (int i = 0; i < 600; i++) {
+            const uint32_t dsl = rd(0x70000) & 0x1fffu;
+            if (dsl >= 32u && dsl + 80u < va) break;
+            IODelay(10);
+        }
+        wr(0x60014, rVsyn); wr(0x60010, rVblk); wr(0x6000c, rVtot);
+        if (rd(0x60420) & 0x80000000u) {
+            if (vrrVal >= curVmax) {
+                wr(0x60424, vrrVal); wr(0x60438, vrrVal); wr(0x60428, vrrVal);
+            } else {
+                wr(0x60428, vrrVal); wr(0x60438, vrrVal); wr(0x60424, vrrVal);
+            }
+            if (rd(0x60a70) & 0x80000000u) wr(0x60a70, 0xc0000000u);
+        }
+        (void)rd(0x6000c);
+        fHwVtot = vtot;
+        fHwSwitchAtSyn = fVblSynthetic;
+        if (fRrLock) IOLockUnlock(fRrLock);
+    }
+    int measureHwHz100() {
+        if (!fR) return 0;
+        const uint32_t fc = 0x70040;
+        uint32_t a = rd(fc), b = a;
+        for (int i = 0; i < 100 && (b = rd(fc)) == a; i++) IODelay(500);
+        if (b == a) return 0;
+        uint64_t t0 = mach_absolute_time(); IOSleep(150);
+        uint32_t c = rd(fc); for (int i = 0; i < 250 && rd(fc) == c; i++) IODelay(100);
+        uint64_t t1 = mach_absolute_time(), ns = 0; absolutetime_to_nanoseconds(t1 - t0, &ns);
+        uint32_t frames = rd(fc) - b;
+        return ns ? (int)((uint64_t)frames * 100000000000ull / ns) : 0;
+    }
     void vblTick() {
         if (fVblStop) return;
         const uint64_t now = mach_absolute_time();
         const uint32_t c = rd(0x70040);
+        const uint32_t prevVbl = fVblCount;
         bool fire = false;
-        if (c != fVblCount) { fVblCount = c; fVblLastAbs = now; fire = true; }
+        if (c != fVblCount) { fVblCount = c; fVblLastAbs = now; fVblDsl = rd(0x70000) & 0x1fffu; fire = true; }
         else if (now - fVblLastAbs > 2 * fVblPeriodAbs) { fVblLastAbs = now; fire = true; fVblSynthetic++; }
+        if (gRrHw && fHwVtot != fBootVtot && fVblSynthetic >= fHwSwitchAtSyn + 3) {
+            if (fRrLock) IOLockLock(fRrLock);
+            xifbRevertBootTimings("frame counter stalled, falling back to software VBL");
+            gRrHw = 0;
+            if (fRrLock) IOLockUnlock(fRrLock);
+        }
+        if (!fPanelBlank && fR) {
+            const uint32_t surf = rd(XIFB_P1_SURF);
+            if (surf != fLastSurf) { fLastSurf = surf; fLastActivityAbs = now; }
+            if (gRrHw && fCurVblankExt != 0 && fBootVtot) {
+                const bool wantIdle = gProMotion && (now > fLastActivityAbs) && ((now - fLastActivityAbs) >= fIdleThreshAbs);
+                const uint16_t wantVtot = wantIdle ? 4488u : fBootVtot;
+                if (wantVtot != fHwVtot) {
+                    xifbApplyHardwareVTotal(wantVtot);
+                    xifbSetVblPeriod(wantVtot == fBootVtot ? fCurHz16 : (60u << 16));
+                }
+            } else if (gRrHw && fCurVtot && fCurVtot != fHwVtot) {
+                xifbApplyHardwareVTotal(fCurVtot);
+            }
+        }
+        if (fCurReady && fCurDdb && fCurLock && !fPanelBlank && gCurSync != 0) {
+            bool doCommit = false;
+            if (gCurSync == 1) {
+                const bool preVbl = !fire && (now + fVblEarlyAbs >= fVblLastAbs + fVblPeriodAbs) && (fCurCommitFrame != fVblCount);
+                const bool missedPre = fire && (fCurCommitFrame != prevVbl);
+                doCommit = preVbl || missedPre;
+            } else {
+                doCommit = fire;
+            }
+            if (doCommit) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                if (fCurDirty) curCommitLocked();
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+        }
         if (fire && fVblEnabled && fVblProc) {
             fVblProc(fVblTarget, fVblRef);
             if (++fVblFired == 600) XIFBLOG("VBL: 600 refreshes delivered (%llu from the period, the frame counter stopped)", fVblSynthetic);
@@ -1041,7 +1345,8 @@ public:
         // does not link against them (2026-11-03 16:41, kmutil "could not find a kext which exports this symbol")
         if (!fVblCall) fVblCall = thread_call_allocate(vblThunk, this);
         if (!fVblCall) return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
-        const uint64_t periodNs = (65536ull * 1000000000ull) / fHz16;
+        const uint32_t initHz = fCurHz16 ? fCurHz16 : fHz16;
+        const uint64_t periodNs = (65536ull * 1000000000ull) / initHz;
         nanoseconds_to_absolutetime(periodNs, &fVblPeriodAbs);
         nanoseconds_to_absolutetime(250000, &fVblPollAbs);
         nanoseconds_to_absolutetime(1000000, &fVblEarlyAbs);
@@ -1169,8 +1474,8 @@ public:
     }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         if (!fHiDpiOn) return IONDRVFramebuffer::setDisplayMode(mode, depth);
-        uint32_t w = 0, h = 0;
-        if (!xifbLookupMode(mode, &w, &h)) return kIOReturnBadArgument;
+        uint32_t w = 0, h = 0, hz16 = 0; uint16_t vtot = 0, vblankExt = 0;
+        if (!xifbLookupMode(mode, &w, &h, &hz16, &vtot, &vblankExt)) return kIOReturnBadArgument;
         const IOIndex maxD = g10Bit ? 1 : 0;
         if (depth < 0 || depth > maxD) return kIOReturnUnsupportedMode;
         if (depth == 1 && !xifbIopArmed()) {
@@ -1182,9 +1487,14 @@ public:
             return kIOReturnUnsupportedMode;
         }
         fCurMode = mode; fCurDepth = depth; fCurW = w; fCurH = h;
+        fCurHz16 = hz16; fCurVtot = vtot; fCurVblankExt = vblankExt;
+        fLastActivityAbs = mach_absolute_time();
+        xifbSetVblPeriod(hz16);
         if (fPanelBlank) setPanelBlank(false);
+        xifbApplyHardwareVTotal(vtot);
         if (fCurReady && fCurImg) curReupload();
-        XIFBLOG("setDisplayMode %d depth %d -> %ux%u (native %ux%u)", (int)mode, (int)depth, w, h, fNativeW, fNativeH);
+        XIFBLOG("setDisplayMode %d depth %d -> %ux%u @ %u.%02u Hz (vtot=%u vext=%u)", (int)mode, (int)depth, w, h,
+                hz16 >> 16, ((hz16 & 0xffff) * 100) >> 16, vtot, vblankExt);
         return kIOReturnSuccess;
     }
     const char *getPixelFormats() override {
@@ -1217,12 +1527,12 @@ public:
             }
             return r;
         }
-        uint32_t w = 0, h = 0;
-        if (!xifbLookupMode(mode, &w, &h)) return kIOReturnBadArgument;
+        uint32_t w = 0, h = 0, hz16 = 0; uint16_t vtot = 0, vblankExt = 0;
+        if (!xifbLookupMode(mode, &w, &h, &hz16, &vtot, &vblankExt)) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
         info->nominalWidth = w;
         info->nominalHeight = h;
-        info->refreshRate = fHz16 ? fHz16 : (60u << 16);
+        info->refreshRate = hz16 ? hz16 : (fHz16 ? fHz16 : (60u << 16));
         info->maxDepthIndex = g10Bit ? 1 : 0;
         if (fEdidLen && fEdid[21] && fEdid[22]) { info->imageWidth = fEdid[21] * 10; info->imageHeight = fEdid[22] * 10; }
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag | kDisplayModeNotPresetFlag;
@@ -1230,26 +1540,28 @@ public:
     }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
         if (!info) return kIOReturnBadArgument;
+        const uint16_t bv = fBootVtot ? fBootVtot : 1632u;
+        const uint16_t bext = (gVrrModes && fNativeW == 2560 && fNativeH == 1600 && (fHz16 >> 16) >= 160) ? (uint16_t)(4488u - bv) : 0u;
         if (!fHiDpiOn || mode == fBootMode) {
             IOReturn r = IONDRVFramebuffer::getTimingInfoForDisplayMode(mode, info);
-            if (r != kIOReturnSuccess && fHiDpiOn) {
+            if (fHiDpiOn && (r != kIOReturnSuccess || bext)) {
                 bzero(info, sizeof(*info));
                 info->appleTimingID = kIOTimingIDInvalid;
                 info->flags = kIODetailedTimingValid;
-                xifbFillNativeTiming(&info->detailedInfo.v2);
+                xifbFillTimingForVtot(&info->detailedInfo.v2, bv, bext);
                 return kIOReturnSuccess;
             }
             return r;
         }
-        uint32_t w = 0, h = 0;
-        if (!xifbLookupMode(mode, &w, &h)) return kIOReturnBadArgument;
+        uint32_t w = 0, h = 0, hz16 = 0; uint16_t vtot = 0, vblankExt = 0;
+        if (!xifbLookupMode(mode, &w, &h, &hz16, &vtot, &vblankExt)) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         info->flags = kIODetailedTimingValid;
-        xifbFillNativeTiming(&info->detailedInfo.v2);
+        xifbFillTimingForVtot(&info->detailedInfo.v2, vtot, vblankExt);
         info->detailedInfo.v2.horizontalScaled = w;
         info->detailedInfo.v2.verticalScaled = h;
-        info->detailedInfo.v2.scalerFlags = kIOScaleStretchToFit;
+        info->detailedInfo.v2.scalerFlags = (w != fNativeW || h != fNativeH) ? kIOScaleStretchToFit : 0;
         return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID displayMode, IOOptionBits *flags) override {
@@ -1363,6 +1675,17 @@ static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
     if (e || !req->newptr) return e;
     if (gXifbMain) gXifbMain->setPanelBlank(v != 0);
     return 0;
+}
+static int xifb_hw_hz_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gXifbMain ? gXifbMain->measureHwHz100() : 0;
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+static int xifb_cur_info_sysctl SYSCTL_HANDLER_ARGS
+{
+    char buf[192] = "uninitialized";
+    if (gXifbMain) gXifbMain->curInfoInto(buf, sizeof(buf));
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
 
 // <backlight> The brightness parameter of the built-in panel's IODisplay. Matches the PNLF device (APP0002), so IODisplay

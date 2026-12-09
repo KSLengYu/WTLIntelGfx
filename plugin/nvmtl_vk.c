@@ -714,38 +714,40 @@ static int nvmtl_vk_initialize(void)
             }
         }
     }
-    g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
-    if (g_lib) {
-        pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
-        if (!pvkGetInstanceProcAddr)
-            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
-        if (pvkGetInstanceProcAddr) {
-            char vid[1200];
-            nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
-            { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
-              if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
-            if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
-              if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
-            pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
-            pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
-            pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
-            pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
-            pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
-        }
-        else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
-    } else {
-        nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
-    }
     if (!pvkGetInstanceProcAddr) {
-        if (!getenv("VK_ICD_FILENAMES")) setenv("VK_ICD_FILENAMES", NVMTL_ICD, 1);
-        g_lib = dlopen(NVMTL_LOADER, RTLD_NOW | RTLD_LOCAL);
-        if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
-        pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
-        if (!pvkGetInstanceProcAddr) { nvlog("vk: no vkGetInstanceProcAddr"); return -1; }
-        nvlog("vk: fell back to the loader at %s", NVMTL_LOADER);
+        g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
+        if (g_lib) {
+            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
+            if (!pvkGetInstanceProcAddr)
+                pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
+            if (pvkGetInstanceProcAddr) {
+                char vid[1200];
+                nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
+                { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
+                  if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
+                if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
+                  if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
+                pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
+                pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
+                pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
+                pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
+                pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
+            }
+            else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
+        } else {
+            nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
+        }
+        if (!pvkGetInstanceProcAddr) {
+            if (!getenv("VK_ICD_FILENAMES")) setenv("VK_ICD_FILENAMES", NVMTL_ICD, 1);
+            g_lib = dlopen(NVMTL_LOADER, RTLD_NOW | RTLD_LOCAL);
+            if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
+            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
+            if (!pvkGetInstanceProcAddr) { nvlog("vk: no vkGetInstanceProcAddr"); return -1; }
+            nvlog("vk: fell back to the loader at %s", NVMTL_LOADER);
+        }
+        pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
+        if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
     }
-    pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
-    if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
 
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "NVMTLDriver", 1, "NVMTL", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
@@ -757,8 +759,19 @@ static int nvmtl_vk_initialize(void)
     if (er != VK_SUCCESS || !n) {
         nvlog("vk: zero physical devices through this ICD — vkEnumeratePhysicalDevices -> VkResult %d, count %u, in %s (uid %u euid %u): %s",
               (int)er, n, getprogname(), (unsigned)getuid(), (unsigned)geteuid(),
-              er != VK_SUCCESS ? "the ENUMERATION failed, so NVK could not reach the device (not an absent GPU)"
+              er != VK_SUCCESS ? "the ENUMERATION FAILED, so NVK could not reach the device (not an absent GPU)"
                                : "the enumeration SUCCEEDED and found no device through this ICD");
+        if (g_vkmsg != VK_NULL_HANDLE) {
+            PFN_vkDestroyDebugUtilsMessengerEXT dmsg = (PFN_vkDestroyDebugUtilsMessengerEXT)pvkGetInstanceProcAddr(g_inst, "vkDestroyDebugUtilsMessengerEXT");
+            if (dmsg) dmsg(g_inst, g_vkmsg, NULL);
+            g_vkmsg = VK_NULL_HANDLE;
+        }
+        if (g_inst != VK_NULL_HANDLE) {
+            PFN_vkDestroyInstance dinst = (PFN_vkDestroyInstance)pvkGetInstanceProcAddr(g_inst, "vkDestroyInstance");
+            if (dinst) dinst(g_inst, NULL);
+            g_inst = VK_NULL_HANDLE;
+        }
+        g_state = 0;
         return -1; }
     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
@@ -1100,11 +1113,14 @@ static int nvmtl_vk_initialize(void)
           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
     return 0;
 }
-static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
-static void nvmtl_vk_initialize_once(void) { (void)nvmtl_vk_initialize(); }
+static pthread_mutex_t g_vk_init_lock = PTHREAD_MUTEX_INITIALIZER;
 int nvmtl_vk_init(void) {
-    pthread_once(&g_vk_once, nvmtl_vk_initialize_once);
-    return g_state == 1 ? 0 : -1;
+    if (g_state == 1) return 0;
+    pthread_mutex_lock(&g_vk_init_lock);
+    if (g_state == 0) (void)nvmtl_vk_initialize();
+    int up = (g_state == 1);
+    pthread_mutex_unlock(&g_vk_init_lock);
+    return up ? 0 : -1;
 }
 const char *nvmtl_vk_device_name(void) { return g_state == 1 ? g_name : "(vulkan down)"; }
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm) {
@@ -2290,8 +2306,8 @@ static int nvmtl_dirty_only_on(void)
         nvlog("vk: dirty-only bindings %s (NVMTL_NO_DIRTYONLY=%s)", on ? "ON - unchanged descriptors are copied, unchanged argument-buffer tables skipped" : "OFF", e ? e : "unset"); }
     return on;
 }
-#define NVMTL_SCACHE_CAP   32u
-#define NVMTL_SCACHE_SLOTS 16u
+#define NVMTL_SCACHE_CAP   64u
+#define NVMTL_SCACHE_SLOTS 32u
 typedef struct {
     uint64_t mask[4];
     uint64_t tb[4];

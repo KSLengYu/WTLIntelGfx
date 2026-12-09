@@ -12,15 +12,17 @@
 #include "xeflip_core.h"
 
 static const int kXfScaleBufs = 3;
-static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
+static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipPipeline = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
 static volatile int gXfShuttingDown = 0;
 static int gXfShutdownCount = 0;
 struct NVXeFlipAsync {
     bool started;
+    bool active;
     NVAccel *a;
     IOService *fb;
     unsigned head;
     NVDisplayPipe *pipe;
+    NVDisplayPipe *waitPipe;
     IOSurface *pending;
     const void *volatile busyPipe;
     volatile SInt32 busy;
@@ -58,17 +60,25 @@ static void nvXeFlipAsyncDrain(void)
     IOLockLock(l);
     IOSurface *dropS = gXfAs.pending; gXfAs.pending = nullptr;
     NVDisplayPipe *dropP = gXfAs.pipe; gXfAs.pipe = nullptr;
+    NVDisplayPipe *dropW = gXfAs.waitPipe; gXfAs.waitPipe = nullptr;
+    if (__atomic_exchange_n(&gXfAs.busy, 0, __ATOMIC_ACQ_REL))
+        IOLockWakeup(l, (event_t)&gXfAs.busy, false);
     IOLockUnlock(l);
     if (dropS) ((OSObject *)dropS)->release();
     if (dropP) ((OSObject *)dropP)->release();
+    if (dropW) {
+        _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(dropW, nullptr);
+        ((OSObject *)dropW)->release();
+    }
 
     IOLockLock(l);
     uint64_t dl = 0; clock_interval_to_deadline(300, kMillisecondScale, &dl);
-    while (__atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE) && mach_absolute_time() < dl) {
+    while ((gXfAs.active || gXfAs.pending != nullptr || __atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE)) &&
+           mach_absolute_time() < dl) {
         uint64_t next = 0; clock_interval_to_deadline(1, kMillisecondScale, &next);
         if (next > dl) next = dl;
-        if (__atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE))
-            IOLockSleepDeadline(l, (event_t)&gXfAs.busy, next, THREAD_UNINT);
+        if (gXfAs.active || gXfAs.pending != nullptr || __atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE))
+            IOLockSleepDeadline(l, (event_t)&gXfAs.active, next, THREAD_UNINT);
     }
     IOLockUnlock(l);
 }
@@ -96,6 +106,19 @@ static void xfPlaceNow(void)
     ALOG("xeflip: GGTT scan: %s", gXfGgtt);
     gXfLogs = 0;
 }
+static bool xfHasUsableSlots(void)
+{
+    IOLock *l = gXfLock;
+    if (!l) return false;
+    IOLockLock(l);
+    int ok = 0;
+    if (gXf.placed) {
+        for (int i = 0; i < XF_SLOTS; i++)
+            if (gXf.base[i] && gXf.s[i].state != 2) ok++;
+    }
+    IOLockUnlock(l);
+    return ok >= 2;
+}
 static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gXeFlip;
@@ -117,7 +140,7 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
         return 0;
     }
     if (v && __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE)) return EBUSY;
-    if (v && !gXeFlip) { gXeFlip = 0; nvXeFlipAsyncDrain(); xfPlaceNow(); }
+    if (v && !gXeFlip) { gXeFlip = 0; nvXeFlipAsyncDrain(); if (!xfHasUsableSlots()) xfPlaceNow(); }
     gXeFlip = v ? 1 : 0;
     return 0;
 }
@@ -141,6 +164,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scale_flush, CTLFLAG_RW | CTLFLAG_LO
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_threads, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipThreads, 0, "parallel kernel threads for AA downscaling (1..16, default 16)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_async_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipAsyncFlip, 0, "1 = non-blocking PLANE_SURF write on steady-mode flips (default); 0 = wait SURFLIVE");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_async_worker, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipAsyncWorker, 0, "1 = run xeflip wait+scale+flip on async kernel worker; 0 = synchronous on WindowServer thread");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_pipeline, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipPipeline, 0, "1 = allow 1 xeflip frame in flight ahead of WindowServer completion (default); 0 = wait each frame before signaling");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_async_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfAsync, "xeflip frames completed on async kernel worker");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_async_drop, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfAsyncDrop, "xeflip frames replaced in async queue before scaling");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfFlips, "frames shown straight from the surface (zero copy)");
@@ -159,7 +183,7 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_maps);     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_homes);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_homes); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_kept);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_copied);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_ggtt);
-    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_worker); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_flips);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_worker); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_pipeline); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_drop);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_shutdowns);
 }
 
@@ -464,35 +488,65 @@ static void nvXeFlipAsyncWorkerMain(void *, wait_result_t)
     for (;;) {
         IOLockLock(gXfAsLock);
         while (!gXfAs.pending) {
-            if (__atomic_load_n(&gXfAs.busy, __ATOMIC_RELAXED)) {
+            gXfAs.active = false;
+            if (__atomic_load_n(&gXfAs.busy, __ATOMIC_RELAXED) || gXfAs.waitPipe) {
+                NVDisplayPipe *sigPipe = gXfAs.waitPipe;
+                gXfAs.waitPipe = nullptr;
                 __atomic_store_n(&gXfAs.busy, 0, __ATOMIC_RELEASE);
                 IOLockWakeup(gXfAsLock, (event_t)&gXfAs.busy, false);
+                if (sigPipe) {
+                    IOLockUnlock(gXfAsLock);
+                    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(sigPipe, nullptr);
+                    ((OSObject *)sigPipe)->release();
+                    IOLockLock(gXfAsLock);
+                    continue;
+                }
             }
+            IOLockWakeup(gXfAsLock, (event_t)&gXfAs.active, false);
             IOLockSleep(gXfAsLock, (event_t)&gXfAs.pending, THREAD_UNINT);
         }
+        gXfAs.active = true;
         IOSurface *s = gXfAs.pending; gXfAs.pending = nullptr;
         NVAccel *a = gXfAs.a;
         IOService *fb = gXfAs.fb;
         unsigned head = gXfAs.head;
         NVDisplayPipe *pipe = gXfAs.pipe; gXfAs.pipe = nullptr;
+        NVDisplayPipe *sigPipe = nullptr;
+        if (gXeFlipPipeline && (__atomic_load_n(&gXfAs.busy, __ATOMIC_RELAXED) || gXfAs.waitPipe)) {
+            sigPipe = gXfAs.waitPipe;
+            gXfAs.waitPipe = nullptr;
+            __atomic_store_n(&gXfAs.busy, 0, __ATOMIC_RELEASE);
+            IOLockWakeup(gXfAsLock, (event_t)&gXfAs.busy, false);
+        }
         IOLockUnlock(gXfAsLock);
+
+        if (sigPipe) {
+            _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(sigPipe, nullptr);
+            ((OSObject *)sigPipe)->release();
+        }
 
         if (gXeFlip && s && a && fb && pipe) {
             if (nvXeFlipRunSync(a, fb, head, s, pipe))
                 OSAddAtomic64(1, &gCntXfAsync);
         }
         if (s) ((OSObject *)s)->release();
+        if (pipe) ((OSObject *)pipe)->release();
 
         IOLockLock(gXfAsLock);
+        gXfAs.active = false;
+        NVDisplayPipe *donePipe = nullptr;
         if (!gXfAs.pending) {
+            donePipe = gXfAs.waitPipe;
+            gXfAs.waitPipe = nullptr;
             __atomic_store_n(&gXfAs.busy, 0, __ATOMIC_RELEASE);
             IOLockWakeup(gXfAsLock, (event_t)&gXfAs.busy, false);
+            IOLockWakeup(gXfAsLock, (event_t)&gXfAs.active, false);
         }
         IOLockUnlock(gXfAsLock);
 
-        if (pipe) {
-            _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
-            ((OSObject *)pipe)->release();
+        if (donePipe) {
+            _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(donePipe, nullptr);
+            ((OSObject *)donePipe)->release();
         }
     }
 }
@@ -527,18 +581,27 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
     ((OSObject *)s)->retain();
     ((OSObject *)pipe)->retain();
     IOLockLock(gXfAsLock);
+    const bool inFlight = gXfAs.active || gXfAs.pending != nullptr;
+    const bool needWait = (!gXeFlipPipeline || inFlight);
     IOSurface *oldS = gXfAs.pending;
     NVDisplayPipe *oldP = oldS ? gXfAs.pipe : nullptr;
+    NVDisplayPipe *oldW = nullptr;
     gXfAs.a = a; gXfAs.fb = fb; gXfAs.head = head;
     gXfAs.pipe = pipe;
     gXfAs.pending = s;
-    gXfAs.busyPipe = pipe;
-    __atomic_store_n(&gXfAs.busy, 1, __ATOMIC_RELEASE);
+    if (needWait) {
+        oldW = gXfAs.waitPipe;
+        ((OSObject *)pipe)->retain();
+        gXfAs.waitPipe = pipe;
+        gXfAs.busyPipe = pipe;
+        __atomic_store_n(&gXfAs.busy, 1, __ATOMIC_RELEASE);
+    }
     IOLockWakeup(gXfAsLock, (event_t)&gXfAs.pending, true);
     IOLockUnlock(gXfAsLock);
 
     if (oldS) { OSAddAtomic64(1, &gCntXfAsyncDrop); ((OSObject *)oldS)->release(); }
     if (oldP) ((OSObject *)oldP)->release();
+    if (oldW) ((OSObject *)oldW)->release();
     return true;
 }
 static void nvXeFlipShutdown(bool permanent)

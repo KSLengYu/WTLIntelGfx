@@ -460,7 +460,7 @@ static int xf_home(struct xf *x)
  * shown. map[64] gets one character per 64 MiB of the 4 GiB GGTT from 64 samples: '.' all scratch, '~' no real entry
  * (stale data), '#' real entries, 's' a slot.
  */
-#define XF_PLACE_LO		0x40000000u
+#define XF_PLACE_LO		0x08000000u
 #define XF_PLACE_HI		0xf0000000u
 #define XF_PLACE_MID		0xb8000000u
 #define XF_PLACE_MAX		((XF_PLACE_HI - XF_PLACE_LO) / XF_SLOT_STRIDE)
