@@ -2,3 +2,5 @@
 #include_next <sys/cdefs.h>
 #undef __GLOBL
 #define __GLOBL(sym)
+#undef __section
+#define __section(x)

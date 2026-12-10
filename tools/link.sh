@@ -18,7 +18,7 @@ for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
 done
 # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)
 FW=${XEGFX_FW:-$HOME/src/xe-src/linux-firmware}
-FWS="mtl_guc_70.bin"
+FWS="mtl_guc_70.bin mtl_huc_gsc.bin"
 { printf '.section __DATA,__const\n.p2align 3\n.globl _xg_fw_embedded\n_xg_fw_embedded:\n'
   i=0; for f in $FWS; do [ -f "$FW/$f" ] || continue
     printf '.quad n%d, d%d, e%d - d%d\n' $i $i $i $i; i=$((i+1)); done
@@ -33,11 +33,13 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xli
   -Xlinker -filelist -Xlinker "$O/objs.txt" "$O/xg_stubs.o" "$O/xg_fwblob.o" "$O"/*.cpp.o -o "$B/MacOS/XeGfx" 2> "$O/ld.txt" || {
   grep -E 'Undefined|duplicate|error' "$O/ld.txt" | head -40; exit 1; }
 cp "$ROOT/kext/Info.plist" "$B/Info.plist"
-# GuC only for now: HuC and GSC need MEI (none on macOS), DMC only matters once i915 owns the display.
+# GuC + DMA-loaded clear-media HuC (authenticated by GuC, no MEI needed); GSC proxy/DMC remain off.
 # Blobs come from linux-firmware (LICENSE.i915, redistributable) and are not in this repo.
 if [ -f "$FW/mtl_guc_70.bin" ]; then
   mkdir -p "$B/Resources"
-  cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"
+  for f in $FWS LICENSE.i915; do
+    [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"
+  done
 fi
 codesign -s - -f "$ROOT/out/XeGfx.kext" >/dev/null 2>&1 || true
 echo "XeGfx.kext $(stat -f %z "$B/MacOS/XeGfx") B"
@@ -62,6 +64,6 @@ fi
 # the userspace probe the guard runs after the stages; needs libdrm's uapi headers (XEGFX_DRM_INC)
 INC=${XEGFX_DRM_INC:-$HOME/src/xe-userland/drm/include/drm}
 if [ -f "$INC/i915_drm.h" ]; then
-  xcrun clang -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 -I "$INC" -o "$ROOT/out/xgprobe" "$ROOT/tools/xgprobe.c" || exit 1
+  xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 -I "$INC" -o "$ROOT/out/xgprobe" "$ROOT/tools/xgprobe.c" || exit 1
   echo "xgprobe $(stat -f %z "$ROOT/out/xgprobe") B"
 fi

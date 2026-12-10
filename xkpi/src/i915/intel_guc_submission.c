@@ -792,6 +792,26 @@ static inline void guc_set_lrc_tail(struct i915_request *rq)
 {
 	rq->context->lrc_reg_state[CTX_RING_TAIL] =
 		intel_ring_set_tail(rq->ring, rq->tail);
+
+	/* XNU keeps ordinary RAM WB under I915_MAP_WC; flush non-coherent GT_MEDIA ring/LRC. */
+	if (intel_gt_needs_wa_22016122933(rq->engine->gt) && rq->ring->vaddr) {
+		u32 head = rq->head;
+		u32 tail = rq->tail;
+		u32 size = rq->ring->size;
+		u8 *vaddr = rq->ring->vaddr;
+
+		if (head < size && tail <= size) {
+			if (tail > head) {
+				drm_clflush_virt_range(vaddr + head, tail - head);
+			} else if (tail < head) {
+				drm_clflush_virt_range(vaddr + head, size - head);
+				if (tail)
+					drm_clflush_virt_range(vaddr, tail);
+			}
+		}
+		drm_clflush_virt_range(&rq->context->lrc_reg_state[CTX_RING_TAIL],
+				       sizeof(u32));
+	}
 }
 
 static inline int rq_prio(const struct i915_request *rq)
@@ -3014,7 +3034,11 @@ static int __guc_context_pin(struct intel_context *ce,
 	 * explaination of why.
 	 */
 
-	return lrc_pin(ce, engine, vaddr);
+	int ret = lrc_pin(ce, engine, vaddr);
+
+	if (!ret && intel_gt_needs_wa_22016122933(engine->gt) && ce->state)
+		i915_gem_object_flush_map(ce->state->obj);
+	return ret;
 }
 
 static int guc_context_pre_pin(struct intel_context *ce,

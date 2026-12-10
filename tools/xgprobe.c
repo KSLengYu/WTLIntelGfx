@@ -169,7 +169,7 @@ main(int argc, char **argv)
 	struct drm_i915_query_engine_info *info;
 	struct drm_i915_gem_context_create cc = { 0 };
 	struct drm_i915_gem_context_destroy cd;
-	int chip = 0, rev = 0, softpin = 0, has[5] = { 0 }, failed = 0;
+	int chip = 0, rev = 0, softpin = 0, huc = -99, has[5] = { 0 }, failed = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fd = open(path, O_RDWR | O_CLOEXEC);
@@ -182,7 +182,9 @@ main(int argc, char **argv)
 		return 2;
 	getparam(I915_PARAM_REVISION, &rev);
 	getparam(I915_PARAM_HAS_EXEC_SOFTPIN, &softpin);
-	printf("xgprobe: %-28s 0x%04x rev %d softpin %d\n", "device", chip, rev, softpin);
+	if (getparam(I915_PARAM_HUC_STATUS, &huc) != 0)
+		huc = -errno;
+	printf("xgprobe: %-28s 0x%04x rev %d softpin %d huc %d\n", "device", chip, rev, softpin, huc);
 
 	/* two calls: the size, then the data */
 	if (step("query engines (size)", io(DRM_IOCTL_I915_QUERY, &q) || qi.length <= 0 ? -1 : 0) != 0)

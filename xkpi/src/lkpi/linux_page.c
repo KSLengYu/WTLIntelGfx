@@ -465,6 +465,7 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 {
 	unsigned long long *pa;
 	unsigned int i;
+	int ma;
 	void *off;
 
 	if (count == 0)
@@ -472,11 +473,19 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 	pa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);
 	for (i = 0; i < count; i++)
 		pa[i] = VM_PAGE_TO_PHYS(pages[i]);
-	/* as pmap_qenter did: the pages' own memory attribute, not prot */
-	off = xg_vm_vmap_pa(pa, count, pages[0]->md.pat_mode);
+	/* Honor explicit pgprot cache mode (e.g. I915_MAP_WC for MTL/ARL Wa_22016122933). */
+	ma = (prot & LINUXKPI_PROT_VALID) ? pgprot2cachemode(prot) : pages[0]->md.pat_mode;
+	off = xg_vm_vmap_pa(pa, count, ma);
 	free(pa, M_TEMP);
-	if (off != NULL)
+	if (off != NULL) {
+		if (ma != VM_MEMATTR_WRITE_BACK && ma != VM_MEMATTR_DEFAULT) {
+			size_t nbytes = ptoa(count);
+			for (size_t k = 0; k < nbytes; k += 64)
+				__asm__ volatile("clflush (%0)" :: "r"((const char *)off + k) : "memory");
+			__asm__ volatile("mfence" ::: "memory");
+		}
 		vmmap_add(off, ptoa(count));
+	}
 	return (off);
 }
 
