@@ -280,6 +280,10 @@ static bool nvmtl_is_decode_service(const char *me)
 {
     return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
 }
+static bool nvmtl_is_encode_service(const char *me)
+{
+    return me && strncmp(me, "VTEncoderXPCService", 19) == 0;
+}
 // Apple's sandboxed apps (Safari's WebKit GPU process, QuickTime Player, Preview) hand decoding to VTDecoderXPCService,
 // where the decoder is registered; inside them the in-process registration fails on the sandbox (#349). Chromium and
 // Electron decode in their own GPU process and ask VideoToolbox for a hardware decoder there, so skipping it left
@@ -446,12 +450,92 @@ static void nvmtl_nvdec_hevc_register(void)
 // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
 // instead of the Vulkan device name.
 static void nvmtl_nvdec_hevc_register(void);
+static bool nvmtl_xedec_register(void)
+{
+    static dispatch_once_t once;
+    static bool registered = false;
+    if (getenv("NVMTL_NO_XEDEC")) return false;
+    const char *me = getprogname();
+    if (me && strcmp(me, "WindowServer") == 0) return false;
+    dispatch_once(&once, ^{
+        io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (!nmx) return;
+        IOObjectRelease(nmx);
+        Dl_info di;
+        char path[1024];
+        void *h = NULL;
+        if (dladdr((const void *)nvmtl_xedec_register, &di) && di.dli_fname) {
+            char dir[1024];
+            strlcpy(dir, di.dli_fname, sizeof dir);
+            snprintf(path, sizeof path, "%s/libxedecvt.dylib", dirname(dir));
+            if (nvmtl_loadable_root_only(path))
+                h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) {
+            const char *fb = "/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/libxedecvt.dylib";
+            if (nvmtl_loadable_root_only(fb))
+                h = dlopen(fb, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) { nvlog("xedecvt: not loaded (%s)", dlerror()); return; }
+        int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeDecVT_Register");
+        if (!reg) { nvlog("xedecvt: missing XeDecVT_Register"); return; }
+        int32_t r = reg(1100);
+        if (r == 0) registered = true;
+        nvlog("xedecvt: XeDecVT_Register(1100) -> %d", (int)r);
+    });
+    return registered;
+}
+
+static bool nvmtl_xeenc_register(void)
+{
+    static dispatch_once_t once;
+    static bool registered = false;
+    if (getenv("NVMTL_NO_XEENC") || g_xemtl_sidecar_loaded) return false;
+    const char *me = getprogname();
+    if (!me || strcmp(me, "WindowServer") == 0) return false;
+    /* Keep Sidecar's own shim/encoder path untouched */
+    if (!getenv("XEENC_ALLOW_SIDECAR") &&
+        (strcmp(me, "avconferenced") == 0 || strcmp(me, "SidecarDisplayAgent") == 0 || strncmp(me, "vcp", 3) == 0))
+        return false;
+    dispatch_once(&once, ^{
+        io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (!nmx) return;
+        IOObjectRelease(nmx);
+        Dl_info di;
+        char path[1024];
+        void *h = NULL;
+        if (dladdr((const void *)nvmtl_xeenc_register, &di) && di.dli_fname) {
+            char dir[1024];
+            strlcpy(dir, di.dli_fname, sizeof dir);
+            snprintf(path, sizeof path, "%s/libxeencvt.dylib", dirname(dir));
+            if (nvmtl_loadable_root_only(path))
+                h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) {
+            const char *fb = "/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/libxeencvt.dylib";
+            if (nvmtl_loadable_root_only(fb))
+                h = dlopen(fb, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!h) { nvlog("xeencvt: not loaded (%s)", dlerror()); return; }
+        int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeEncVT_Register");
+        if (!reg) { nvlog("xeencvt: missing XeEncVT_Register"); return; }
+        int32_t r = reg(1050);
+        if (r == 0) registered = true;
+        nvlog("xeencvt: XeEncVT_Register(1050) -> %d", (int)r);
+    });
+    return registered;
+}
+
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
-    if (!nvmtl_is_decode_service(me) || getenv("NVMTL_NO_NVDEC")) return;
-    // off the loader's thread: the registration dlopens the decoder library
+    bool is_dec = nvmtl_is_decode_service(me);
+    bool is_enc = nvmtl_is_encode_service(me);
+    if ((!is_dec && !is_enc) || getenv("NVMTL_NO_NVDEC")) return;
+    // off the loader's thread: the registration dlopens the codec library
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        bool xedec_ok = is_dec ? nvmtl_xedec_register() : false;
+        bool xeenc_ok = is_enc ? nvmtl_xeenc_register() : false;
         uint32_t dev = 0;
         io_iterator_t it = IO_OBJECT_NULL;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
@@ -474,9 +558,17 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
         nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
-        nvmtl_nvdec_register();
-        nvmtl_nvdec_hevc_register();
-        nvmtl_nvencvt_register();
+        if (is_dec && (!xedec_ok || getenv("NVMTL_PREFER_NVDEC"))) {
+            nvmtl_nvdec_register();
+            nvmtl_nvdec_hevc_register();
+        } else if (is_dec) {
+            nvlog("xedecvt: decode service skipping NVDEC (Xe Vulkan Video active)");
+        }
+        if (!xeenc_ok || getenv("NVMTL_PREFER_NVENC")) {
+            nvmtl_nvencvt_register();
+        } else {
+            nvlog("xeencvt: encode service skipping NVENC (Xe VDEnc active)");
+        }
     });
 }
 static void nvmtl_nvenc_hevc_register(void)
@@ -830,15 +922,19 @@ static void nvmtl_install_hw_resource_pools(id dev)
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
     } else if (nvmtl_vk_vendor() == 0x8086 && !nvmtl_gpu_env_allows(0x10de)) {
-        /* Hybrid / Dual-GPU: libnvencvt / libnvdec / libnvenc talk directly to NVRM via IOKit,
-           so Intel-only apps (e.g. Safari/browsers, system players) still use RTX NVDEC+NVENC hardware
-           without duplicate registration when NVMTLDriver (0x10de) is also active in the same process. */
+        bool xedec_ok = nvmtl_xedec_register();
+        bool xeenc_ok = nvmtl_xeenc_register();
+        /* Hybrid / Dual-GPU: keep NVENC/NVDEC fallback only if Xe Vulkan Video did not register or override is set. */
         if (nvmtl_has_nvaccel()) {
-            nvmtl_nvdec_register();
-            nvmtl_nvenc_register();
-            nvmtl_nvdec_hevc_register();
-            nvmtl_nvenc_hevc_register();
-            nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
+            if (!xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
+                nvmtl_nvdec_register();
+                nvmtl_nvdec_hevc_register();
+            }
+            if (!xeenc_ok || getenv("NVMTL_PREFER_NVENC")) {
+                nvmtl_nvenc_register();
+                nvmtl_nvenc_hevc_register();
+                nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
+            }
         }
     }
     SEL il = sel_registerName("initLimits");

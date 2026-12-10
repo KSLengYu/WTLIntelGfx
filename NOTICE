@@ -27,7 +27,8 @@ BSD-2. Each folder keeps the licence of the code it came from:
   xkpi/                                      per file, see xkpi/NOTICE.md
                                              (MIT, BSD-2, PolyForm Noncommercial
                                              for the NullMoth dma-buf files)
-  plugin/                                    PolyForm Noncommercial 1.0.0
+  plugin/ (except xedecvt/, xeencvt/)       PolyForm Noncommercial 1.0.0
+  plugin/xedecvt/, plugin/xeencvt/           MIT OR BSD-2-Clause, written by KSLengYu
   kexts/XeGfxAccel/, kexts/XeGfxAGDC/,       PolyForm Noncommercial 1.0.0
   kexts/NMIntelFB/
   userland/ scripts, tools, docs             BSD 2-Clause, written for XeGfx
@@ -48,3 +49,5 @@ keep the notices. translator/ is a fork of steelbrain's metal2vulkan.
 XeGfxAccel compiles against headers from NVIDIA's open-gpu-kernel-modules
 (MIT, licenses/NVIDIA-open-gpu-kernel-modules-COPYING.txt), fetched
 separately like drm-kmod. Mesa's licence is in licenses/Mesa-license.rst.
+The MIT licence text for plugin/xedecvt/ and plugin/xeencvt/ (dual-licensed
+MIT OR BSD-2-Clause) is in licenses/MIT.txt.
