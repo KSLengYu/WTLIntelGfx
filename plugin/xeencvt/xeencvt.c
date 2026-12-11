@@ -8,6 +8,7 @@
 #include "xeenc_vk.h"
 
 #include <dlfcn.h>
+#include <IOKit/IOKitLib.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +211,7 @@ static CFDictionaryRef supported_props_dict(void) {
         CFDictionarySetValue(d, kVTCompressionPropertyKey_YCbCrMatrix, enm);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_NumberOfPendingFrames, num_ro);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, bol_ro);
+        CFDictionarySetValue(d, CFSTR("UsingMetalRegistryID"), num_ro);
 
         CFRelease(num); CFRelease(bol); CFRelease(enm); CFRelease(num_ro); CFRelease(bol_ro);
         dict = d;
@@ -461,6 +463,8 @@ static CFStringRef xe_base_debug_desc(CMBaseObjectRef obj) {
     return CFRetain(CFSTR("XeEncVT Intel Xe VDEnc Hardware Video Encoder"));
 }
 
+static uint64_t xe_enc_nmx_registry_id(void);
+
 static OSStatus xe_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAllocatorRef alloc, void *out_val) {
     XeEncInstance **slot = (XeEncInstance **)g_spi.CMBaseObjectGetDerivedStorage(obj);
     if (!slot || !*slot || !key || !out_val) return -12780;
@@ -470,6 +474,9 @@ static OSStatus xe_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAlloca
     CFTypeRef v = NULL;
     if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) {
         v = CFRetain(kCFBooleanTrue);
+    } else if (CFEqual(key, CFSTR("UsingMetalRegistryID"))) {
+        uint64_t rid = xe_enc_nmx_registry_id();
+        if (rid) v = CFNumberCreate(alloc, kCFNumberSInt64Type, &rid);
     } else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
         int n = inst->bitrate; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
     } else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) {
@@ -732,25 +739,42 @@ OSStatus XeEncVT_CreateInstance(FourCharCode codec, CFAllocatorRef alloc, void *
     return noErr;
 }
 
+static uint64_t xe_enc_nmx_registry_id(void) {
+    static uint64_t cached = 0;
+    if (!cached) {
+        io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (nmx) {
+            IORegistryEntryGetRegistryEntryID(nmx, &cached);
+            IOObjectRelease(nmx);
+        }
+    }
+    return cached;
+}
+
 static OSStatus reg_one(FourCharCode codec, CFStringRef impl_id, CFStringRef impl_name, int rating) {
     CFNumberRef rat = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &rating);
+    uint64_t rid = xe_enc_nmx_registry_id();
+    CFNumberRef rid_num = rid ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &rid) : NULL;
     const void *sk[1] = { kVTCompressionPropertyKey_ProfileLevel };
     const void *sv[1] = { supported_profiles(codec == kCMVideoCodecType_HEVC) };
     CFDictionaryRef sel = CFDictionaryCreate(kCFAllocatorDefault, sk, sv, 1,
                                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    const void *keys[5] = {
+    const void *keys[6] = {
         CFSTR("CMClassImplementationID"),
         CFSTR("CMClassImplementationName"),
         CFSTR("VTRating"),
         CFSTR("VTIsHardwareAccelerated"),
         kVTVideoEncoderList_SupportedSelectionProperties,
+        CFSTR("VTEncoderMetalRegistryID"),
     };
-    const void *vals[5] = { impl_id, impl_name, rat, kCFBooleanTrue, sel };
-    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 5,
+    const void *vals[6] = { impl_id, impl_name, rat, kCFBooleanTrue, sel, rid_num };
+    CFIndex n = rid_num ? 6 : 5;
+    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, n,
                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     OSStatus st = g_spi.VTRegisterVideoEncoderWithInfo(codec, info, (void *)XeEncVT_CreateInstance);
     CFRelease(info);
     CFRelease(sel);
+    if (rid_num) CFRelease(rid_num);
     CFRelease(rat);
     return st;
 }

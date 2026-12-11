@@ -17,7 +17,7 @@ xcrun clang -arch x86_64 -shared -O2 -Wall -Wextra -Wno-deprecated-declarations 
   -o "$OUT/libxeencvt.dylib" \
   -install_name "@loader_path/libxeencvt.dylib" \
   -Wl,-exported_symbol,"_XeEncVT_*" \
-  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework VideoToolbox
 
 codesign -s - -f "$OUT/libxeencvt.dylib" >/dev/null 2>&1 || true
 echo "Built: $OUT/libxeencvt.dylib ($(wc -c < "$OUT/libxeencvt.dylib") bytes)"

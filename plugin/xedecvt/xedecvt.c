@@ -9,6 +9,7 @@
 #include "xedec_vk.h"
 
 #include <dlfcn.h>
+#include <IOKit/IOKitLib.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -280,8 +281,23 @@ static CFStringRef xe_base_debug_desc(CMBaseObjectRef obj) {
     (void)obj;
     return CFRetain(CFSTR("XeDecVT Intel Xe Vulkan Video Decoder"));
 }
+static uint64_t xe_nmx_registry_id(void) {
+    static uint64_t cached = 0;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    void (^lookup)(void) = ^{
+        io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (nmx) {
+            IORegistryEntryGetRegistryEntryID(nmx, &cached);
+            IOObjectRelease(nmx);
+        }
+    };
+    (void)once;
+    if (!cached) lookup();
+    return cached;
+}
+
 static OSStatus xe_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAllocatorRef alloc, void *out_val) {
-    (void)obj; (void)alloc;
+    (void)obj;
     if (!key || !out_val) return -12780; /* kCMBaseObjectError_ParamErr */
     if (CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) {
         *(CFTypeRef *)out_val = kCFBooleanTrue;
@@ -294,6 +310,13 @@ static OSStatus xe_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAlloca
     if (CFEqual(key, CFSTR("SupportsUsingHardwareAcceleratedVideoDecoder"))) {
         *(CFTypeRef *)out_val = kCFBooleanTrue;
         return noErr;
+    }
+    if (CFEqual(key, CFSTR("UsingMetalRegistryID"))) {
+        uint64_t rid = xe_nmx_registry_id();
+        if (rid) {
+            *(CFTypeRef *)out_val = CFNumberCreate(alloc, kCFNumberSInt64Type, &rid);
+            return *(CFTypeRef *)out_val ? noErr : kVTAllocationFailedErr;
+        }
     }
     return -12784; /* kCMBaseObjectError_PropertyNotSupported */
 }
@@ -472,17 +495,22 @@ OSStatus XeDecVT_CreateInstance(FourCharCode codec, CFAllocatorRef alloc, void *
 
 static OSStatus reg_one(uint32_t fourcc, CFStringRef impl_id, CFStringRef impl_name, int rating) {
     CFNumberRef rat = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &rating);
-    const void *keys[4] = {
+    uint64_t rid = xe_nmx_registry_id();
+    CFNumberRef rid_num = rid ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &rid) : NULL;
+    const void *keys[5] = {
         CFSTR("CMClassImplementationID"),
         CFSTR("CMClassImplementationName"),
         CFSTR("VTRating"),
         CFSTR("VTIsHardwareAccelerated"),
+        CFSTR("VTDecoderMetalRegistryID"),
     };
-    const void *vals[4] = { impl_id, impl_name, rat, kCFBooleanTrue };
-    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4,
+    const void *vals[5] = { impl_id, impl_name, rat, kCFBooleanTrue, rid_num };
+    CFIndex n = rid_num ? 5 : 4;
+    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, n,
                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     OSStatus st = g_spi.VTRegisterVideoDecoderWithInfo(fourcc, info, (void *)XeDecVT_CreateInstance);
     CFRelease(info);
+    if (rid_num) CFRelease(rid_num);
     CFRelease(rat);
     return st;
 }

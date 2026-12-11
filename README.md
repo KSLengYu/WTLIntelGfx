@@ -44,6 +44,9 @@ Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560
 - `XeGfxIntelFB` only drives the internal eDP panel.
 - No S3/S0ix system sleep/wake (`pmset sleep 0`).
 - No Intel QuickSync VideoToolbox encoder exists in `XeGfx`; Sidecar uses [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) software x264 encoding via `XeMTLDriver` autoload.
+- `Safari` (`com.apple.WebKit.GPU`) HEVC playback still falls back to `VCPHEVC`: `WebKit.GPU` enforces `flags=0x2000(library-validation)` so it cannot load `XeMTLDriver.bundle`, and VideoToolbox resolves `FigRegistry` in the client process (scanning `/System/Library/Video/Plug-Ins` only) and forwards `DecoderID=com.apple.videotoolbox.videodecoder.hevc.vcp` to `VTDecoderXPCService` even though `XeDecVT` is registered inside `VTDecoderXPCService`.
+- `QuickTime Player` loads `XeMTLDriver`, but App Sandbox blocks in-process `libvulkan_intel` physical-device enumeration (`vkEnumeratePhysicalDevices` count `0`), causing `XeMTLDriver` init to refuse the device before registering `XeDecVT` (non-sandboxed players such as `IINA` and `OBS` run `XeDecVT` / `XeEncVT` directly).
+- Cold-start CLI processes calling `VTDecompressionSessionCreate` before loading Metal fall back to software decoding on the first call (~887-900 ms) because `FigRegistryCopyFilteredItemList` runs before Metal device initialization registers `XeDecVT`; the second and later calls in the same process (~0.4 ms) use `XeDecVT`.
 
 ## License
 

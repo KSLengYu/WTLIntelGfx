@@ -43,6 +43,9 @@
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板；不处理双显机器的外接显卡输出与系统 S3/S0ix 睡眠唤醒（`pmset sleep 0`）。
 - `XeGfx.kext` 尚未支持 VDBOX 硬件视频编码，苹果随航请搭配 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe)。
+- Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
+- QuickTime Player 可以加载 `XeMTLDriver`，但 App Sandbox 拦截了进程内 `libvulkan_intel` 物理设备枚举（返回 `count 0`），`XeMTLDriver` 初始化拒绝设备后跳过 `XeDecVT` 注册；IINA、OBS 等不受此沙盒限制的应用可直接走 `XeDecVT` / `XeEncVT`。
+- 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 
 ## 许可证
 

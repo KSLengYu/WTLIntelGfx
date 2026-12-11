@@ -526,16 +526,25 @@ static bool nvmtl_xeenc_register(void)
     return registered;
 }
 
+static bool nvmtl_gpu_env_allows(uint16_t vendor);
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
     bool is_dec = nvmtl_is_decode_service(me);
     bool is_enc = nvmtl_is_encode_service(me);
     if ((!is_dec && !is_enc) || getenv("NVMTL_NO_NVDEC")) return;
-    // off the loader's thread: the registration dlopens the codec library
+    /* Register Intel Xe codecs synchronously before the first VTDecompression/CompressionSessionCreate */
+    bool sync_xedec = false, sync_xeenc = false;
+    if (nvmtl_gpu_env_allows(0x8086) && !nvmtl_gpu_env_allows(0x10de)) {
+        if (is_dec && dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
+            sync_xedec = nvmtl_xedec_register();
+        if (is_enc && dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo"))
+            sync_xeenc = nvmtl_xeenc_register();
+    }
+    // off the loader's thread: NVIDIA probe and fallback dlopen
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        bool xedec_ok = is_dec ? nvmtl_xedec_register() : false;
-        bool xeenc_ok = is_enc ? nvmtl_xeenc_register() : false;
+        bool xedec_ok = sync_xedec ? true : (is_dec && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xedec_register() : false);
+        bool xeenc_ok = sync_xeenc ? true : (is_enc && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xeenc_register() : false);
         uint32_t dev = 0;
         io_iterator_t it = IO_OBJECT_NULL;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
@@ -564,7 +573,7 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         } else if (is_dec) {
             nvlog("xedecvt: decode service skipping NVDEC (Xe Vulkan Video active)");
         }
-        if (!xeenc_ok || getenv("NVMTL_PREFER_NVENC")) {
+        if (is_enc && (!xeenc_ok || getenv("NVMTL_PREFER_NVENC"))) {
             nvmtl_nvencvt_register();
         } else {
             nvlog("xeencvt: encode service skipping NVENC (Xe VDEnc active)");

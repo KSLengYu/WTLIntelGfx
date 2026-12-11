@@ -204,7 +204,9 @@ static BOOL nvmtl_sel1_idle(int *r) { return __atomic_load_n(r, __ATOMIC_ACQUIRE
 #include <mach/mach.h>
 static const char kGLRendererSuffix[] = "/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer";
 static const char kGLNvidiaCaps[] = "__ZZN12GLDDeviceRec19initWithDisplayMaskEjE6nvidia";
+static const char kGLIntelCaps[]  = "__ZZN12GLDDeviceRec19initWithDisplayMaskEjE5intel";
 static const uint8_t kGLNvidiaCaps1581[20] = { 0x40, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x42, 0, 0, 0x80, 0x41, 0, 0, 0, 0 };
+static const uint8_t kGLIntelCaps1581[20]  = { 0x44, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x42, 0, 0, 0x80, 0x41, 0, 0, 0, 0 };
 enum { NVMTL_GL_CAP_PROVOKING_VERTEX = 0x08 };
 
 static uint8_t *nvmtl_gl_local_symbol(const struct mach_header_64 *mh, const char *name) {
@@ -227,21 +229,26 @@ static uint8_t *nvmtl_gl_local_symbol(const struct mach_header_64 *mh, const cha
             return (uint8_t *)(sym[i].n_value + slide);
     return NULL;
 }
+static void nvmtl_gl_caps_patch_one(const struct mach_header_64 *mh, const char *sym, const uint8_t *expected, const char *label) {
+    uint8_t *caps = nvmtl_gl_local_symbol(mh, sym);
+    if (!caps) { nvlog("GL: renderer has no %s - %s provoking vertex left to index rewrite", sym, label); return; }
+    if (caps[0] & NVMTL_GL_CAP_PROVOKING_VERTEX) return;
+    if (memcmp(caps, expected, 20)) {
+        nvlog("GL: the renderer's %s profile does not match expected bytes - provoking vertex left to index rewrite", label); return;
+    }
+    const vm_address_t page = (vm_address_t)caps & ~(vm_address_t)(vm_page_size - 1);
+    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) { nvlog("GL: %s profile page not writable (%d) - provoking vertex left to index rewrite", label, kr); return; }
+    caps[0] |= NVMTL_GL_CAP_PROVOKING_VERTEX;
+    vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);   // data only on this page (__TEXT,__const)
+}
 static void nvmtl_gl_caps_patch(const struct mach_header *mh) {
     Dl_info info; const char *path = dladdr(mh, &info) ? info.dli_fname : NULL;
     size_t n = path ? strlen(path) : 0, k = sizeof kGLRendererSuffix - 1;
     if (n < k || strcmp(path + n - k, kGLRendererSuffix) || mh->magic != MH_MAGIC_64) return;
-    uint8_t *caps = nvmtl_gl_local_symbol((const struct mach_header_64 *)mh, kGLNvidiaCaps);
-    if (!caps) { nvlog("GL: renderer has no %s - provoking vertex left to its index rewrite", kGLNvidiaCaps); return; }
-    if (caps[0] & NVMTL_GL_CAP_PROVOKING_VERTEX) return;
-    if (memcmp(caps, kGLNvidiaCaps1581, sizeof kGLNvidiaCaps1581)) {
-        nvlog("GL: the renderer's NVIDIA profile is not the macOS 15.8.1 one - provoking vertex left to its index rewrite"); return;
-    }
-    const vm_address_t page = (vm_address_t)caps & ~(vm_address_t)(vm_page_size - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) { nvlog("GL: profile page not writable (%d) - provoking vertex left to its index rewrite", kr); return; }
-    caps[0] |= NVMTL_GL_CAP_PROVOKING_VERTEX;
-    vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);   // data only on this page (__TEXT,__const)
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    nvmtl_gl_caps_patch_one(mh64, kGLNvidiaCaps, kGLNvidiaCaps1581, "NVIDIA");
+    nvmtl_gl_caps_patch_one(mh64, kGLIntelCaps, kGLIntelCaps1581, "Intel");
 }
 static void nvmtl_gl_image_added(const struct mach_header *mh, intptr_t slide) { (void)slide; nvmtl_gl_caps_patch(mh); }
 void nvmtl_gl_caps_enable(void) {

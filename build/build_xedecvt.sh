@@ -19,7 +19,7 @@ xcrun clang -arch x86_64 -shared -O2 -Wall -Wextra -Wno-deprecated-declarations 
   -o "$OUT/libxedecvt.dylib" \
   -install_name "@loader_path/libxedecvt.dylib" \
   -Wl,-exported_symbol,"_XeDecVT_*" \
-  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework VideoToolbox
 
 codesign -s - -f "$OUT/libxedecvt.dylib" >/dev/null 2>&1 || true
 echo "Built: $OUT/libxedecvt.dylib ($(wc -c < "$OUT/libxedecvt.dylib") bytes)"
