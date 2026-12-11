@@ -15,7 +15,7 @@ static void xedec_clflush_range(const void *ptr, size_t len) {
     const uint8_t *end = (const uint8_t *)ptr + len;
     __asm__ volatile("mfence" ::: "memory");
     while (p < end) {
-        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+        __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory");
         p += 64;
     }
     __asm__ volatile("mfence" ::: "memory");
@@ -276,6 +276,20 @@ bool xedec_vk_global_init(void) {
     return true;
 }
 
+/* Keep single host-mapped buffers <= 12 MB so drmNmxMmap stays well below XNU's ~20 MB per-mapping cliff */
+#define XEDEC_RB_CHUNK_MAX (12U * 1024U * 1024U)
+#define XEDEC_RB_MAX_CHUNKS 16U
+
+typedef struct {
+    VkBuffer       buf[XEDEC_RB_MAX_CHUNKS];
+    VkDeviceMemory mem[XEDEC_RB_MAX_CHUNKS];
+    void          *map[XEDEC_RB_MAX_CHUNKS];
+    size_t         cap[XEDEC_RB_MAX_CHUNKS];
+    uint32_t       row0[XEDEC_RB_MAX_CHUNKS];
+    uint32_t       rows[XEDEC_RB_MAX_CHUNKS];
+    uint32_t       count;
+} XeRbPlane;
+
 struct XeVkSession {
     XeDecCodec          codec;
     uint32_t            std_profile;
@@ -303,10 +317,8 @@ struct XeVkSession {
     void               *bs_map;
     size_t              bs_cap;
 
-    VkBuffer            rb_buf;
-    VkDeviceMemory      rb_mem;
-    void               *rb_map;
-    size_t              rb_cap;
+    XeRbPlane           rb_y;
+    XeRbPlane           rb_uv;
 
     VkCommandPool       vid_cp;
     VkCommandBuffer     vid_cb;
@@ -384,6 +396,43 @@ static bool alloc_host_buf(size_t size, VkBufferUsageFlags usage, const void *pn
     if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, out_mem) != VK_SUCCESS) return false;
     if (g_vk.vkBindBufferMemory(g_vk.dev, *out_buf, *out_mem, 0) != VK_SUCCESS) return false;
     if (g_vk.vkMapMemory(g_vk.dev, *out_mem, 0, size, 0, out_map) != VK_SUCCESS) return false;
+    return true;
+}
+
+static void free_rb_plane(XeRbPlane *rp) {
+    for (uint32_t i = 0; i < XEDEC_RB_MAX_CHUNKS; i++) {
+        if (rp->map[i] && rp->mem[i]) g_vk.vkUnmapMemory(g_vk.dev, rp->mem[i]);
+        if (rp->buf[i]) g_vk.vkDestroyBuffer(g_vk.dev, rp->buf[i], NULL);
+        if (rp->mem[i]) g_vk.vkFreeMemory(g_vk.dev, rp->mem[i], NULL);
+        rp->map[i] = NULL; rp->buf[i] = VK_NULL_HANDLE; rp->mem[i] = VK_NULL_HANDLE;
+        rp->cap[i] = 0; rp->row0[i] = 0; rp->rows[i] = 0;
+    }
+    rp->count = 0;
+}
+
+static bool alloc_rb_plane(XeRbPlane *rp, uint32_t total_rows, size_t row_bytes) {
+    memset(rp, 0, sizeof(*rp));
+    if (total_rows == 0 || row_bytes == 0) return false;
+    uint32_t max_rows = (uint32_t)(XEDEC_RB_CHUNK_MAX / row_bytes);
+    if (max_rows == 0) max_rows = 1;
+    uint32_t y = 0;
+    while (y < total_rows) {
+        if (rp->count >= XEDEC_RB_MAX_CHUNKS) { free_rb_plane(rp); return false; }
+        uint32_t rows = total_rows - y;
+        if (rows > max_rows) rows = max_rows;
+        size_t sz = (size_t)rows * row_bytes + 4096;
+        uint32_t idx = rp->count;
+        if (!alloc_host_buf(sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL,
+                            &rp->buf[idx], &rp->mem[idx], &rp->map[idx])) {
+            free_rb_plane(rp);
+            return false;
+        }
+        rp->cap[idx] = (size_t)rows * row_bytes;
+        rp->row0[idx] = y;
+        rp->rows[idx] = rows;
+        rp->count++;
+        y += rows;
+    }
     return true;
 }
 
@@ -516,8 +565,9 @@ XeVkSession *xedec_vk_session_create(XeDecCodec codec, uint32_t std_profile, int
     if (!alloc_host_buf(s->bs_cap, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &s->prof_list, &s->bs_buf, &s->bs_mem, &s->bs_map)) goto fail;
 
     size_t px_bytes = (bit_depth > 8) ? 2 : 1;
-    s->rb_cap = (size_t)s->coded_w * (size_t)s->coded_h * 3 / 2 * px_bytes + 4096;
-    if (!alloc_host_buf(s->rb_cap, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL, &s->rb_buf, &s->rb_mem, &s->rb_map)) goto fail;
+    size_t row_bytes = (size_t)s->coded_w * px_bytes;
+    if (!alloc_rb_plane(&s->rb_y, (uint32_t)s->coded_h, row_bytes)) goto fail;
+    if (!alloc_rb_plane(&s->rb_uv, (uint32_t)(s->coded_h / 2), row_bytes)) goto fail;
 
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qf_vid };
     if (g_vk.vkCreateCommandPool(g_vk.dev, &cpci, NULL, &s->vid_cp) != VK_SUCCESS) goto fail;
@@ -549,9 +599,8 @@ void xedec_vk_session_destroy(XeVkSession *s) {
     if (s->bs_map && s->bs_mem) g_vk.vkUnmapMemory(g_vk.dev, s->bs_mem);
     if (s->bs_buf) g_vk.vkDestroyBuffer(g_vk.dev, s->bs_buf, NULL);
     if (s->bs_mem) g_vk.vkFreeMemory(g_vk.dev, s->bs_mem, NULL);
-    if (s->rb_map && s->rb_mem) g_vk.vkUnmapMemory(g_vk.dev, s->rb_mem);
-    if (s->rb_buf) g_vk.vkDestroyBuffer(g_vk.dev, s->rb_buf, NULL);
-    if (s->rb_mem) g_vk.vkFreeMemory(g_vk.dev, s->rb_mem, NULL);
+    free_rb_plane(&s->rb_y);
+    free_rb_plane(&s->rb_uv);
     if (s->dpb_view) g_vk.vkDestroyImageView(g_vk.dev, s->dpb_view, NULL);
     if (s->dpb_img) g_vk.vkDestroyImage(g_vk.dev, s->dpb_img, NULL);
     if (s->dpb_mem) g_vk.vkFreeMemory(g_vk.dev, s->dpb_mem, NULL);
@@ -764,8 +813,7 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
 
     size_t px_bytes = (bit_depth > 8) ? 2 : 1;
     uint32_t cw = (uint32_t)s->coded_w, ch = (uint32_t)s->coded_h;
-    size_t y_size = (size_t)cw * (size_t)ch * px_bytes;
-    size_t uv_size = (size_t)cw * (size_t)(ch / 2) * px_bytes;
+    size_t src_stride = (size_t)cw * px_bytes;
 
     pthread_mutex_lock(&g_vk.gfx_q_lock);
     g_vk.vkResetCommandPool(g_vk.dev, s->gfx_cp, 0);
@@ -788,25 +836,28 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
     g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 0, NULL, 0, NULL, 1, &to_src);
 
-    VkBufferImageCopy copies[2] = {
-        {
+    for (uint32_t c = 0; c < s->rb_y.count; c++) {
+        VkBufferImageCopy copy = {
             .bufferOffset = 0,
             .bufferRowLength = 0,
             .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, (uint32_t)slot, 1 },
-            .imageOffset = { 0, 0, 0 },
-            .imageExtent = { cw, ch, 1 },
-        },
-        {
-            .bufferOffset = y_size,
+            .imageOffset = { 0, (int32_t)s->rb_y.row0[c], 0 },
+            .imageExtent = { cw, s->rb_y.rows[c], 1 },
+        };
+        g_vk.vkCmdCopyImageToBuffer(s->gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->rb_y.buf[c], 1, &copy);
+    }
+    for (uint32_t c = 0; c < s->rb_uv.count; c++) {
+        VkBufferImageCopy copy = {
+            .bufferOffset = 0,
             .bufferRowLength = 0,
             .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, (uint32_t)slot, 1 },
-            .imageOffset = { 0, 0, 0 },
-            .imageExtent = { cw / 2, ch / 2, 1 },
-        },
-    };
-    g_vk.vkCmdCopyImageToBuffer(s->gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->rb_buf, 2, copies);
+            .imageOffset = { 0, (int32_t)s->rb_uv.row0[c], 0 },
+            .imageExtent = { cw / 2, s->rb_uv.rows[c], 1 },
+        };
+        g_vk.vkCmdCopyImageToBuffer(s->gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->rb_uv.buf[c], 1, &copy);
+    }
 
     VkImageMemoryBarrier to_dpb = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -833,7 +884,6 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
         if (getenv("XEDEC_DEBUG")) fprintf(stderr, "xedec_vk_readback FAILED sr=%d\n", sr);
         return false;
     }
-    xedec_clflush_range(s->rb_map, y_size + uv_size);
 
     if (CVPixelBufferLockBaseAddress(dst_pb, 0) != kCVReturnSuccess) return false;
     uint8_t *dst_y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst_pb, 0);
@@ -850,24 +900,40 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
     if ((size_t)crop_x + copy_w > cw) copy_w = cw - (size_t)crop_x;
     if ((size_t)crop_y + copy_h > ch) copy_h = ch - (size_t)crop_y;
 
-    const uint8_t *src_y = (const uint8_t *)s->rb_map;
-    size_t src_y_stride = (size_t)cw * px_bytes;
-    for (size_t r = 0; r < copy_h; r++) {
-        memcpy(dst_y + r * dst_y_stride,
-               src_y + ((size_t)crop_y + r) * src_y_stride + (size_t)crop_x * px_bytes,
-               copy_w * px_bytes);
+    for (uint32_t c = 0; c < s->rb_y.count; c++) {
+        uint32_t c0 = s->rb_y.row0[c], c1 = c0 + s->rb_y.rows[c];
+        uint32_t y0 = (uint32_t)crop_y, y1 = (uint32_t)(crop_y + copy_h);
+        if (c1 <= y0 || c0 >= y1) continue;
+        uint32_t s0 = c0 > y0 ? c0 : y0;
+        uint32_t s1 = c1 < y1 ? c1 : y1;
+        xedec_clflush_range((const uint8_t *)s->rb_y.map[c] + (size_t)(s0 - c0) * src_stride,
+                            (size_t)(s1 - s0) * src_stride);
+        const uint8_t *src = (const uint8_t *)s->rb_y.map[c];
+        for (uint32_t y = s0; y < s1; y++) {
+            memcpy(dst_y + (size_t)(y - y0) * dst_y_stride,
+                   src + (size_t)(y - c0) * src_stride + (size_t)crop_x * px_bytes,
+                   copy_w * px_bytes);
+        }
     }
 
-    const uint8_t *src_uv = (const uint8_t *)s->rb_map + y_size;
-    size_t src_uv_stride = (size_t)cw * px_bytes; /* (cw/2) UV pairs * 2 channels * px_bytes = cw * px_bytes */
     size_t uv_h = copy_h / 2;
     size_t uv_row_bytes = ((copy_w + 1) / 2) * 2 * px_bytes;
     size_t uv_off_x = ((size_t)crop_x / 2) * 2 * px_bytes;
     size_t uv_off_y = (size_t)crop_y / 2;
-    for (size_t r = 0; r < uv_h; r++) {
-        memcpy(dst_uv + r * dst_uv_stride,
-               src_uv + (uv_off_y + r) * src_uv_stride + uv_off_x,
-               uv_row_bytes);
+    for (uint32_t c = 0; c < s->rb_uv.count; c++) {
+        uint32_t c0 = s->rb_uv.row0[c], c1 = c0 + s->rb_uv.rows[c];
+        uint32_t y0 = (uint32_t)uv_off_y, y1 = (uint32_t)(uv_off_y + uv_h);
+        if (c1 <= y0 || c0 >= y1) continue;
+        uint32_t s0 = c0 > y0 ? c0 : y0;
+        uint32_t s1 = c1 < y1 ? c1 : y1;
+        xedec_clflush_range((const uint8_t *)s->rb_uv.map[c] + (size_t)(s0 - c0) * src_stride,
+                            (size_t)(s1 - s0) * src_stride);
+        const uint8_t *src = (const uint8_t *)s->rb_uv.map[c];
+        for (uint32_t y = s0; y < s1; y++) {
+            memcpy(dst_uv + (size_t)(y - y0) * dst_uv_stride,
+                   src + (size_t)(y - c0) * src_stride + uv_off_x,
+                   uv_row_bytes);
+        }
     }
 
     CVPixelBufferUnlockBaseAddress(dst_pb, 0);

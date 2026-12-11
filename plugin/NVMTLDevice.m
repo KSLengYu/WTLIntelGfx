@@ -1326,17 +1326,34 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // <wtl>
     // Intel/AMD: the image is laid over the surface's own pages (explicit linear layout, the surface's bytesPerRow), so
     // what the GPU draws is in the surface when the command buffer completes, and CPU writes need no upload (I-108).
-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_host_on()) {
-        size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
-        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
-            && !nvmtl_vk_surface_host_import(IOSurfaceGetBaseAddress(surf), IOSurfaceGetAllocSize(surf), &t->_hostBuf)) {
-            if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, 0, row, &t->_i)) {
-                t->_hostState = 1; t->_hostImg = YES; t->_hostRow = row; t->_hostOff = 0; t->_surfSeed = IOSurfaceGetSeed(surf); t->_surfSynced = YES;
-                static unsigned n; if (n++ < 8 || n % 2000 == 0)
-                    nvlog("surface %u %ux%u pitch %zu -> an image in the surface's own pages (no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
-                return 0;
+    if (surf && nvmtl_vk_surface_host_on()) {
+        const size_t nplanes = IOSurfaceGetPlaneCount(surf);
+        const BOOL lockMulti = (nplanes > 1);
+        if (!lockMulti || IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+            size_t row = nplanes > 0 ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
+            size_t sh = nplanes > 0 ? IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) : IOSurfaceGetHeight(surf);
+            void *b0 = IOSurfaceGetBaseAddress(surf);
+            void *bp = nplanes > 0 ? IOSurfaceGetBaseAddressOfPlane(surf, (uint32_t)plane) : b0;
+            const size_t alloc = IOSurfaceGetAllocSize(surf);
+            const size_t off = (b0 && bp >= b0) ? (size_t)((uintptr_t)bp - (uintptr_t)b0) : 0;
+            int imported = 0;
+            if (b0 && bp >= b0 && off <= alloc && (size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0
+                && !nvmtl_vk_surface_host_import(b0, alloc, &t->_hostBuf)) {
+                imported = 1;
             }
-            nvmtl_vk_buffer_destroy(&t->_hostBuf); t->_hostState = 0;
+            if (lockMulti) IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+            if (imported) {
+                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, off, row, &t->_i)) {
+                    t->_hostState = 1; t->_hostImg = YES; t->_hostRow = row; t->_hostOff = off;
+                    t->_surfSeed = IOSurfaceGetSeed(surf);
+                    t->_surfSynced = lockMulti ? NO : YES;
+                    static unsigned n; if (n++ < 8 || n % 2000 == 0)
+                        nvlog("surface %u plane %lu %ux%u off %zu pitch %zu -> an image in the surface's own pages (no copies)",
+                              (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, off, row);
+                    return 0;
+                }
+                nvmtl_vk_buffer_destroy(&t->_hostBuf); t->_hostState = 0;
+            }
         }
     }
     // </wtl>

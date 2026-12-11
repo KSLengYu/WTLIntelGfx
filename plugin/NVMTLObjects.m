@@ -1438,7 +1438,7 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
 // Intel/AMD: the GPU copies straight between the image and the surface's own pages (imported once per texture);
 // -1 falls back to the staged copy. Called with the surface locked.
 static int nvmtl_surface_host_xfer(NVMTLTexture *r, size_t row, int to_image) {
-    if (r->_hostState < 0 || !nvmtl_vk_surface_host_on() || IOSurfaceGetPlaneCount(r->_surf) > 1) return -1;
+    if (r->_hostState < 0 || !nvmtl_vk_surface_host_on()) return -1;
     void *b0 = IOSurfaceGetBaseAddress(r->_surf);
     if (!r->_hostState) {
         if (nvmtl_vk_surface_host_import(b0, IOSurfaceGetAllocSize(r->_surf), &r->_hostBuf)) {
@@ -1462,7 +1462,32 @@ static bool nvmtl_surfin_import(void) {
 - (void)nvmtlSurfaceIn {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
-    if (r->_hostImg) { r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES; return; }   // CPU writes are already in the image
+    if (r->_hostImg) {
+        if (IOSurfaceGetPlaneCount(r->_surf) > 1) {
+            uint32_t seed = 0;
+            if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
+                if (!r->_surfSynced || seed != r->_surfSeed) {
+                    void *bp = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+                    size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+                    size_t hp = IOSurfaceGetHeightOfPlane(r->_surf, (uint32_t)r->_plane);
+                    if (bp && row && hp) {
+                        const uint8_t *p = (const uint8_t *)((uintptr_t)bp & ~(uintptr_t)63);
+                        const uint8_t *end = (const uint8_t *)bp + row * hp;
+                        __asm__ volatile("mfence" ::: "memory");
+                        while (p < end) { __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory"); p += 64; }
+                        __asm__ volatile("mfence" ::: "memory");
+                    }
+                    r->_surfSeed = seed;
+                    r->_surfSynced = YES;
+                }
+                IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+            }
+        } else {
+            r->_surfSeed = IOSurfaceGetSeed(r->_surf);
+            r->_surfSynced = YES;
+        }
+        return;
+    }   // CPU writes are already in the image
     @synchronized (nvmtl_surface_sync(r)) {
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
@@ -5863,7 +5888,7 @@ static void nvmtl_ws_dump_record(NVMTLTexture *r, uint8_t sw, uint32_t kinds, BO
         }
     }
     { const unsigned m = nvmtl_xe_live_mask();
-      if ((m && ((m & 8) || (_xeKinds & m))) || (nvmtl_xe_app_wait() && !(nvmtl_xe_live_raw() & 64) && (surf || (_xeKinds & 4))) || xeWsOffscreen)
+      if ((m && ((m & 8) || (_xeKinds & m))) || (nvmtl_xe_app_wait() && !(nvmtl_xe_live_raw() & 64) && surf) || xeWsOffscreen)
           [self waitUntilCompleted]; }
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.

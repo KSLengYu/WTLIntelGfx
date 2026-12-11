@@ -393,8 +393,9 @@ static OSStatus xe_dec_decode_frame(VTVideoDecoderRef dec, VTVideoDecoderFrame f
         .status = noErr,
     };
     int r = xedec_parser_parse_sample(inst->parser, data_ptr, total_len, on_parsed_frame, &ec);
-    if (r == 0 && !ec.emitted) {
-        g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, frame, noErr,
+    if (!ec.emitted) {
+        OSStatus emit_st = (ec.status != noErr) ? ec.status : ((r != 0) ? kVTVideoDecoderBadDataErr : noErr);
+        g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, frame, emit_st,
                                               kVTDecodeInfo_FrameDropped, NULL);
     }
     OSStatus st = ec.status;
