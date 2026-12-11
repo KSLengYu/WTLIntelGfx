@@ -4,7 +4,7 @@
 
 面向 Arrow Lake-HX Intel Xe 核显（`8086:7D67`）的纯核显 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（`137618a`）分支，在 Lenovo Legion 5 Pro 2025（内置三星 OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`、运行 `1920x1200` HiDPI、macOS `26.7.3` `25G342`）上实测。
 
-`v0.5` 起已移除双屏/混合双显相关脚本与 `LegionHybrid` 代码（另建独立仓库维护），本仓库只保留纯 Intel Xe 核显部分，仅含源码与构建脚本。
+本仓库处于持续优化中，目前为实验版本，部分使用体验尚不完善，实机仅在单台设备验证。`v0.5` 起已移除双屏/混合双显相关脚本与 `LegionHybrid` 代码（另建独立仓库维护），本仓库只保留纯 Intel Xe 核显部分，仅含源码与构建脚本。
 
 ## 致谢与来源
 

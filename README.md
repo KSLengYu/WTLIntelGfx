@@ -4,7 +4,7 @@
 
 Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX Intel Xe-LPG iGPU (`8086:7D67`) on Lenovo Legion 5 Pro 2025 (internal Samsung OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`, `1920x1200` HiDPI, macOS `26.7.3` `25G342`).
 
-Experimental fork tested on one machine; source and scripts only. Hybrid dGPU / dual-display work is out of scope for this repository.
+Experimental build under ongoing optimization, tested on one machine; source and scripts only. Some desktop and media paths are still rough around the edges. Hybrid dGPU / dual-display work is out of scope for this repository.
 
 ## Credits
 
