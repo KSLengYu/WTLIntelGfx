@@ -1,20 +1,23 @@
 --- a/src/intel/common/intel_gem.h
 +++ b/src/intel/common/intel_gem.h
-@@ -75,6 +75,13 @@
+@@ -75,6 +75,16 @@
  extern int intel_virtio_ioctl(int fd, unsigned long request, void *arg);
  #endif
  
 +#ifdef __APPLE__
++#include <sys/stat.h>
 +/* libdrm makes the dma-buf and sync_file descriptors an XeGfx kext cannot (xf86drm_xegfx.c) */
 +extern int drmIoctl(int fd, unsigned long request, void *arg);
-+/* open(2) with a read-only fallback for sandboxes without device writes (WindowServer); ioctls then go via IOKit */
++/* open(2)/close/stat with read-only (WindowServer) or 'XGDR' IOKit fallback (App Sandbox) */
 +extern int drmXeGfxOpen(const char *path, int flags);
++extern int drmXeGfxClose(int fd);
++extern int drmXeGfxStat(const char *path, struct stat *st);
 +#endif
 +
  /**
   * Call ioctl, restarting if it is interrupted
   */
-@@ -86,6 +93,8 @@
+@@ -86,6 +96,8 @@
      do {
  #ifdef HAVE_INTEL_VIRTIO
        ret = intel_virtio_ioctl(fd, request, arg);
@@ -25,29 +28,31 @@
  #endif
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
-@@ -1872,6 +1872,10 @@
+@@ -1871,6 +1871,10 @@
+ 
     return VK_SUCCESS;
  }
- 
++
 +#ifdef __APPLE__
 +extern int drmNmxMunmap(void *addr, size_t length);
 +#endif
-+
+ 
  VkResult
  anv_device_unmap_bo(struct anv_device *device,
-                     struct anv_bo *bo,
-@@ -1893,6 +1897,10 @@
+@@ -1893,6 +1897,12 @@
        assert(((uintptr_t)map & (page_size - 1)) == 0);
     }
  
 +#ifdef __APPLE__
++   /* Flush CPU cache lines before unmapping so GT1/Media GT reads see writes (Wa_22016122933 / non-coherent BOs). */
++   if (map && map_size) util_flush_range(map, map_size);
 +   /* the kernel made this mapping through the node's ioctl; let it take it down before anything goes over it */
 +   drmNmxMunmap(map, map_size);
 +#endif
     if (replace) {
        map = mmap(map, map_size, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-@@ -1902,7 +1910,9 @@
+@@ -1902,7 +1912,9 @@
        }
     } else {
        VG(VALGRIND_FREELIKE_BLOCK(map, 0));
@@ -71,7 +76,31 @@
     if (device->fd == -1) {
        result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
        goto fail_device;
-@@ -2572,6 +2576,14 @@
+@@ -1469,7 +1473,11 @@
+    anv_device_destroy_context_or_vm(device);
+  fail_fd:
+    intel_virtio_unref_fd(device->fd);
++#ifdef __APPLE__
++   drmXeGfxClose(device->fd);
++#else
+    close(device->fd);
++#endif
+  fail_device:
+    vk_device_finish(&device->vk);
+  fail_alloc:
+@@ -1620,7 +1628,11 @@
+       }
+    }
+ 
++#ifdef __APPLE__
++   drmXeGfxClose(device->fd);
++#else
+    close(device->fd);
++#endif
+ 
+    vk_device_finish(&device->vk);
+    vk_free(&device->vk.alloc, device);
+@@ -2572,6 +2584,14 @@
     if (alloc_flags & ANV_BO_ALLOC_IMPORTED)
        return &device->info->pat.cached_coherent;
  
@@ -86,6 +115,18 @@
     if (alloc_flags & (ANV_BO_ALLOC_EXTERNAL | ANV_BO_ALLOC_SCANOUT))
        return &device->info->pat.scanout;
  
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -28,6 +28,9 @@
+ process_anv_debug_variable_once(void)
+ {
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
++#ifdef __APPLE__
++   anv_debug |= ANV_DEBUG_VIDEO_DECODE | ANV_DEBUG_VIDEO_ENCODE;
++#endif
+ }
+ 
+ VkResult anv_EnumerateInstanceVersion(
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
 @@ -3014,7 +3014,11 @@
@@ -100,6 +141,82 @@
     if (fd < 0) {
        if (errno == ENOMEM) {
           return vk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+@@ -3274,11 +3278,19 @@
+    anv_physical_device_init_disk_cache(device);
+ 
+    if (instance->vk.enabled_extensions.KHR_display) {
++#ifdef __APPLE__
++      master_fd = drmXeGfxOpen(primary_path, O_RDWR | O_CLOEXEC);
++#else
+       master_fd = open(primary_path, O_RDWR | O_CLOEXEC);
++#endif
+       if (master_fd >= 0) {
+          /* fail if we don't have permission to even render on this device */
+          if (!intel_gem_can_render_on_fd(master_fd, device->info.kmd_type)) {
++#ifdef __APPLE__
++            drmXeGfxClose(master_fd);
++#else
+             close(master_fd);
++#endif
+             master_fd = -1;
+          }
+       }
+@@ -3295,7 +3307,11 @@
+    /* Gather major/minor before WSI. */
+    struct stat st;
+ 
++#ifdef __APPLE__
++   if (drmXeGfxStat(primary_path, &st) == 0) {
++#else
+    if (stat(primary_path, &st) == 0) {
++#endif
+       device->has_master = true;
+       device->master_major = major(st.st_rdev);
+       device->master_minor = minor(st.st_rdev);
+@@ -3305,7 +3321,11 @@
+       device->master_minor = 0;
+    }
+ 
++#ifdef __APPLE__
++   if (drmXeGfxStat(path, &st) == 0) {
++#else
+    if (stat(path, &st) == 0) {
++#endif
+       device->has_local = true;
+       device->local_major = major(st.st_rdev);
+       device->local_minor = minor(st.st_rdev);
+@@ -3353,9 +3373,15 @@
+    vk_free(&instance->vk.alloc, device);
+ fail_fd:
+    intel_virtio_unref_fd(fd);
++#ifdef __APPLE__
++   drmXeGfxClose(fd);
++   if (master_fd != -1)
++      drmXeGfxClose(master_fd);
++#else
+    close(fd);
+    if (master_fd != -1)
+       close(master_fd);
++#endif
+    return result;
+ }
+ 
+@@ -3374,9 +3400,15 @@
+    intel_perf_free(device->perf);
+    anv_physical_device_finish_drirc(device);
+    intel_virtio_unref_fd(device->local_fd);
++#ifdef __APPLE__
++   drmXeGfxClose(device->local_fd);
++   if (device->master_fd >= 0)
++      drmXeGfxClose(device->master_fd);
++#else
+    close(device->local_fd);
+    if (device->master_fd >= 0)
+       close(device->master_fd);
++#endif
+    vk_physical_device_finish(&device->vk);
+    vk_free(&device->instance->vk.alloc, device);
+ }
 --- a/src/intel/vulkan/i915/anv_kmd_backend.c
 +++ b/src/intel/vulkan/i915/anv_kmd_backend.c
 @@ -158,6 +158,10 @@

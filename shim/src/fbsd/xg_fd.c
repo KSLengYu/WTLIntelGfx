@@ -1153,6 +1153,87 @@ xg_fd_inst_owner(int inst)
 	return (pid);
 }
 
+static bool
+xg_fd_parse_drm_name(const char *name, int *typep, int *minorp)
+{
+	const char *p;
+	int type, val = 0;
+
+	if (strncmp(name, "dri/card", 8) == 0) {
+		type = 0;
+		p = name + 8;
+	} else if (strncmp(name, "dri/renderD", 11) == 0) {
+		type = 2;
+		p = name + 11;
+	} else {
+		return (false);
+	}
+	if (*p < '0' || *p > '9')
+		return (false);
+	for (; *p >= '0' && *p <= '9'; p++)
+		val = val * 10 + (*p - '0');
+	if (*p != '\0')
+		return (false);
+	*typep = type;
+	*minorp = val;
+	return (true);
+}
+
+int
+xg_fd_node_enum(int index, int *slotp, int *drm_minorp, int *typep)
+{
+	struct xg_fd_cdev *xc;
+	int n = 0;
+
+	if (index < 0 || slotp == NULL || drm_minorp == NULL || typep == NULL)
+		return (EINVAL);
+	xg_fd_lock();
+	LIST_FOREACH(xc, &xg_fd_names, xc_all) {
+		int type, drm_minor;
+
+		if (xc->xc_gone || xc->xc_slot < 0)
+			continue;
+		if (!xg_fd_parse_drm_name(xc->xc_cdev.si_name, &type, &drm_minor))
+			continue;
+		if (n++ == index) {
+			*slotp = xc->xc_slot;
+			*drm_minorp = drm_minor;
+			*typep = type;
+			xg_fd_unlock();
+			return (0);
+		}
+	}
+	xg_fd_unlock();
+	return (ENOENT);
+}
+
+int
+xg_fd_node_check(int slot, int node_type, int is_suser, unsigned int uid)
+{
+	struct xg_fd_cdev *xc;
+
+	if (slot < 0 || slot >= XG_FD_NCDEV)
+		return (ENODEV);
+	xg_fd_lock();
+	LIST_FOREACH(xc, &xg_fd_names, xc_all) {
+		int type, drm_minor;
+
+		if (xc->xc_gone || xc->xc_slot != slot)
+			continue;
+		if (!xg_fd_parse_drm_name(xc->xc_cdev.si_name, &type, &drm_minor) || type != node_type)
+			continue;
+		if (type == 2 || is_suser || (xc->xc_cdev.si_mode & 0006) == 0006 ||
+		    xc->xc_cdev.si_uid == uid) {
+			xg_fd_unlock();
+			return (0);
+		}
+		xg_fd_unlock();
+		return (EACCES);
+	}
+	xg_fd_unlock();
+	return (ENODEV);
+}
+
 /* XNU passes its own idea of O_NONBLOCK with every call; keep the FreeBSD file in step */
 static void
 xg_fd_sync_nonblock(struct file *fp, int nonblock)

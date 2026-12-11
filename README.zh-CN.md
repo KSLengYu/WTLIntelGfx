@@ -28,6 +28,7 @@
   - 独立打包 `XeMTLDriver`（`XeMTL*`，`0x8086`），通过 `-Wl,-exported_symbol,"_OBJC_*"` 导出隔离，将每命令缓冲描述符缓存扩至 `NVMTL_SCACHE_CAP=64`、`NVMTL_SCACHE_SLOTS=32`，支持 `{VkCommandPool, VkCommandBuffer}` 复位复用。
   - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
   - 修复 macOS 26 `RenderBox` 双颜色附件分层图标透明破洞（`VK_EXT_attachment_feedback_loop_layout` 与克隆管线 AIR 反射保留）、`NVMTLEventSync.m` 跨队列 `submitAhead` 互斥条件变量同步、只读 `_hostRO` 零拷贝、`RGBA16F` / `A8Unorm` 计算重排替身与可重试 `nvmtl_vk_init()`。
+- **XeGfx.kext**（`shim/`、`kexts/XeGfxAccel/accel/`、`userland/patches/`）：新增 `'XGDR'` IOKit 节点枚举、打开与关闭通道（含 `clientClose` 句柄回收），并在 `libdrm-xegfx.patch` 与 `mesa-xegfx.patch` 接入 `drmXeGfxEnumNode()` / `drmXeGfxOpen()` / `drmXeGfxClose()` / `drmXeGfxStat()`；App Sandbox 拦截 `/dev/dri` 时仍可枚举并跑通 `XeMTLDriver` 与 `XeDecVT`，QuickTime Player 播放 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0%（原软解为 205.9% + 86.1%），退出后 `xegfx_fd` 句柄数归零。
 
 ## 实测数据
 
@@ -44,7 +45,6 @@
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板；不处理双显机器的外接显卡输出与系统 S3/S0ix 睡眠唤醒（`pmset sleep 0`）。
 - `XeGfx.kext` 尚未支持 VDBOX 硬件视频编码，苹果随航请搭配 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe)。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
-- QuickTime Player 可以加载 `XeMTLDriver`，但 App Sandbox 拦截了进程内 `libvulkan_intel` 物理设备枚举（返回 `count 0`），`XeMTLDriver` 初始化拒绝设备后跳过 `XeDecVT` 注册；IINA、OBS 等不受此沙盒限制的应用可直接走 `XeDecVT` / `XeEncVT`。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 
 ## 许可证

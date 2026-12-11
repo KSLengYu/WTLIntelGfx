@@ -303,6 +303,53 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 	return (error);
 }
 
+extern "C" int
+xg_fd_remote_enum(int index, int *slotp, int *drm_minorp, int *typep, int *majp)
+{
+	int error = xg_fd_node_enum(index, slotp, drm_minorp, typep);
+
+	if (error == 0 && majp != NULL)
+		*majp = xg_fd_major >= 0 ? xg_fd_major : 0;
+	return (xg_fd_errno(error));
+}
+
+extern "C" int
+xg_fd_remote_open(int slot, int node_type, int oflags, int *minorp)
+{
+	int error, inst, acc, fflags;
+
+	if (minorp == NULL)
+		return (EINVAL);
+	error = xg_fd_node_check(slot, node_type, xg_fd_xnu_issuser(), (unsigned int)kauth_getuid());
+	if (error != 0)
+		return (xg_fd_errno(error));
+	inst = xg_fd_inst_alloc(slot);
+	if (inst < 0)
+		return (ENXIO);
+	acc = oflags & O_ACCMODE;
+	fflags = (acc == O_RDONLY) ? FREAD : (acc == O_WRONLY ? FWRITE : (FREAD | FWRITE));
+	if ((oflags & O_NONBLOCK) != 0)
+		fflags |= FNONBLOCK;
+	error = xg_fd_dev_open(inst, fflags);
+	if (error != 0) {
+		xg_fd_inst_free(inst);
+		return (xg_fd_errno(error));
+	}
+	*minorp = XG_FD_INST_MINOR(inst, slot);
+	return (0);
+}
+
+extern "C" int
+xg_fd_remote_close(int minor, int owner_pid)
+{
+	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
+	int pid = owner_pid > 0 ? owner_pid : proc_selfpid();
+
+	if (inst < 0 || xg_fd_inst_owner(inst) != pid)
+		return (EBADF);
+	return (xg_fd_errno(xg_fd_dev_close(inst)));
+}
+
 static int
 xg_fd_d_select(dev_t dev, int which, void *wql, struct proc *p)
 {

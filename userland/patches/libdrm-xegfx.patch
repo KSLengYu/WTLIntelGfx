@@ -1,20 +1,8 @@
-Binary files a/.cache/clangd/index/drm_fourcc.h.0FA58D712699A3D6.idx and b/.cache/clangd/index/drm_fourcc.h.0FA58D712699A3D6.idx differ
-Binary files a/.cache/clangd/index/drm_mode.h.9DBDE13BAA631A31.idx and b/.cache/clangd/index/drm_mode.h.9DBDE13BAA631A31.idx differ
-Binary files a/.cache/clangd/index/drm.h.3762F800DCA780F3.idx and b/.cache/clangd/index/drm.h.3762F800DCA780F3.idx differ
-Binary files a/.cache/clangd/index/libdrm_macros.h.40BEC22FB8B62D9D.idx and b/.cache/clangd/index/libdrm_macros.h.40BEC22FB8B62D9D.idx differ
-Binary files a/.cache/clangd/index/util_math.h.25BE75C4E144FC88.idx and b/.cache/clangd/index/util_math.h.25BE75C4E144FC88.idx differ
-Binary files a/.cache/clangd/index/xf86drm.c.A773A71575114901.idx and b/.cache/clangd/index/xf86drm.c.A773A71575114901.idx differ
-Binary files a/.cache/clangd/index/xf86drm.h.65C8A709972A256B.idx and b/.cache/clangd/index/xf86drm.h.65C8A709972A256B.idx differ
-Binary files a/.cache/clangd/index/xf86drmHash.c.4BAA2C53231D4536.idx and b/.cache/clangd/index/xf86drmHash.c.4BAA2C53231D4536.idx differ
-Binary files a/.cache/clangd/index/xf86drmHash.h.2819954D7F225718.idx and b/.cache/clangd/index/xf86drmHash.h.2819954D7F225718.idx differ
-Binary files a/.cache/clangd/index/xf86drmMode.c.F8E563ABDDB9C472.idx and b/.cache/clangd/index/xf86drmMode.c.F8E563ABDDB9C472.idx differ
-Binary files a/.cache/clangd/index/xf86drmMode.h.F92203F97D179002.idx and b/.cache/clangd/index/xf86drmMode.h.F92203F97D179002.idx differ
-Binary files a/.cache/clangd/index/xf86drmRandom.c.7E40309B56B97248.idx and b/.cache/clangd/index/xf86drmRandom.c.7E40309B56B97248.idx differ
-Binary files a/.cache/clangd/index/xf86drmRandom.h.E128EE5F6F5A37D8.idx and b/.cache/clangd/index/xf86drmRandom.h.E128EE5F6F5A37D8.idx differ
-Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx differ
+diff --git a/meson.build b/meson.build
+index 5bc9388..700cf4f 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -244,7 +244,7 @@
+@@ -244,7 +244,7 @@ inc_root = include_directories('.')
  inc_drm = include_directories('include/drm')
  
  libdrm_files = [files(
@@ -23,7 +11,7 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
     'xf86drmMode.c'
    ),
    config_file, format_mod_static_table
-@@ -257,11 +257,14 @@
+@@ -257,11 +257,14 @@ else
    libdrm_kw = { 'version' : '2.@0@.0'.format(patch_ver) }
  endif
  
@@ -39,9 +27,426 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
    include_directories : inc_drm,
    install : true,
    kwargs : libdrm_kw,
---- a/xf86drm_xegfx.c
+diff --git a/xf86drm.c b/xf86drm.c
+index 73e4861..dc9b4d7 100644
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -57,6 +57,18 @@
+ #endif
+ 
+ #include "xf86drm.h"
++#include "xf86drm_xegfx.h"
++#ifdef __APPLE__
++#define xg_open drmXeGfxOpen
++#define xg_close drmXeGfxClose
++#define xg_stat drmXeGfxStat
++#define xg_fstat drmXeGfxFstat
++#else
++#define xg_open open
++#define xg_close close
++#define xg_stat stat
++#define xg_fstat fstat
++#endif
+ #include "libdrm_macros.h"
+ #include "drm_fourcc.h"
+ 
+@@ -107,29 +119,108 @@ static drmServerInfoPtr drm_server_info;
+ 
+ static bool drmNodeIsDRM(int maj, int min);
+ #ifdef __APPLE__
+-/* Darwin assigns character majors at run time and its devname_r searches only the top level of /dev, so a DRM
+- * node is recognised by finding its device number among the entries of /dev/dri. */
+-static bool drm_darwin_node_exists(int maj, int min)
++/* Darwin assigns character majors at run time and its devname_r searches only the top level of /dev. XeGfx's devfs
++ * minor is its node slot, and an open descriptor's minor adds instance bits above a 10-bit slot, so neither is the
++ * DRM minor: the number in card%d/renderD%d comes from the /dev/dri entry with the same major and slot. */
++#define DRM_DARWIN_RAW_MINOR(d)	((int)((uint32_t)(d) & 0xffffff))
++#define DRM_DARWIN_INST_FLAG	0x800000
++#define DRM_DARWIN_SLOT_MASK	0x3ff
++/* stat on a /dev/dri entry already goes through the clone, so both sides carry instance bits (N-232) */
++#define DRM_DARWIN_SLOT(m)	(((m) & DRM_DARWIN_INST_FLAG) ? ((m) & DRM_DARWIN_SLOT_MASK) : (m))
++
++static int drm_darwin_name_minor(const char *name)
++{
++    int id;
++
++    if (sscanf(name, "card%d", &id) == 1 || sscanf(name, "renderD%d", &id) == 1)
++        return id;
++    return -1;
++}
++
++/* one scan of /dev/dri per process: every stat of a clone node holds a kernel instance until devfs reclaims it,
++ * and libdrm asks for minors many times per enumeration (N-236 hung with dozens of processes enumerating) */
++static struct { int maj, slot, id; char name[16]; } drm_darwin_nodes[16];
++static int drm_darwin_nnodes = -1;
++
++static void drm_darwin_scan(void)
+ {
+     DIR *dir = opendir(DRM_DIR_NAME);
+     struct dirent *ent;
+-    bool found = false;
++    int n = 0;
++
++    if (dir) {
++        while (n < 16 && (ent = readdir(dir)) != NULL) {
++            char path[PATH_MAX];
++            struct stat sbuf;
++            int id = drm_darwin_name_minor(ent->d_name);
++
++            if (ent->d_name[0] == '.' || id < 0)
++                continue;
++            snprintf(path, sizeof(path), "%s/%s", DRM_DIR_NAME, ent->d_name);
++            if (xg_stat(path, &sbuf) != 0 || !S_ISCHR(sbuf.st_mode))
++                continue;
++            drm_darwin_nodes[n].maj = major(sbuf.st_rdev);
++            drm_darwin_nodes[n].slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(sbuf.st_rdev));
++            drm_darwin_nodes[n].id = id;
++            snprintf(drm_darwin_nodes[n].name, sizeof(drm_darwin_nodes[n].name), "%s", ent->d_name);
++            n++;
++        }
++        closedir(dir);
++    } else {
++        for (int idx = 0; n < 16; idx++) {
++            int slot = 0, id = 0, type = 0, maj = 0;
++            if (drmXeGfxEnumNode(idx, &slot, &id, &type, &maj) != 0)
++                break;
++            drm_darwin_nodes[n].maj = maj;
++            drm_darwin_nodes[n].slot = slot;
++            drm_darwin_nodes[n].id = id;
++            snprintf(drm_darwin_nodes[n].name, sizeof(drm_darwin_nodes[n].name),
++                     type == 2 ? "renderD%d" : "card%d", id);
++            n++;
++        }
++    }
++    drm_darwin_nnodes = n;
++}
+ 
+-    if (!dir)
+-        return false;
+-    while (!found && (ent = readdir(dir)) != NULL) {
+-        char path[PATH_MAX];
+-        struct stat sbuf;
++/* the DRM minor of a device number from stat or fstat, or -1 when no /dev/dri entry carries it */
++static int drm_darwin_minor(dev_t rdev)
++{
++    int slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(rdev));
+ 
+-        if (ent->d_name[0] == '.')
+-            continue;
+-        snprintf(path, sizeof(path), "%s/%s", DRM_DIR_NAME, ent->d_name);
+-        found = stat(path, &sbuf) == 0 && S_ISCHR(sbuf.st_mode) &&
+-                (int)major(sbuf.st_rdev) == maj && (int)minor(sbuf.st_rdev) == min;
++    for (int pass = 0; pass < 2; pass++) {
++        if (pass == 1 || drm_darwin_nnodes < 0)
++            drm_darwin_scan();
++        for (int i = 0; i < drm_darwin_nnodes; i++)
++            if (drm_darwin_nodes[i].maj == (int)major(rdev) && drm_darwin_nodes[i].slot == slot)
++                return drm_darwin_nodes[i].id;
+     }
+-    closedir(dir);
+-    return found;
++    return -1;
+ }
++
++/* every minor(st_rdev) below then yields the DRM minor, which is what the node names and drmOpenMinor use */
++#undef minor
++#define minor(d) drm_darwin_minor(d)
++
++/* every open of a node has its own clone minor, so two device numbers name the same node when the slots match */
++#define DRM_SAME_RDEV(a, b) (major(a) == major(b) && \
++    DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(a)) == DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(b)))
++
++static bool drm_darwin_node_exists(int maj, int min)
++{
++    if (min < 0)
++        return false;
++    for (int pass = 0; pass < 2; pass++) {
++        if (pass == 1 || drm_darwin_nnodes < 0)
++            drm_darwin_scan();
++        for (int i = 0; i < drm_darwin_nnodes; i++)
++            if (drm_darwin_nodes[i].maj == maj && drm_darwin_nodes[i].id == min)
++                return true;
++    }
++    return false;
++}
++#endif
++#ifndef DRM_SAME_RDEV
++#define DRM_SAME_RDEV(a, b) ((a) == (b))
+ #endif
+ static char *drmGetMinorNameForFD(int fd, int type);
+ 
+@@ -699,10 +790,17 @@ drmIoctl(int fd, unsigned long request, void *arg)
+ {
+     int ret;
+ 
++#ifdef __APPLE__
++    /* descriptors a kext cannot create (dma-buf, sync_file) are made here */
++    if (drmXeGfxIoctl(fd, request, arg, &ret))
++        return ret;
++    return drmXeGfxRawIoctl(fd, request, arg);
++#else
+     do {
+         ret = ioctl(fd, request, arg);
+     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+     return ret;
++#endif
+ }
+ 
+ static unsigned long drmGetKeyFromFd(int fd)
+@@ -920,7 +1018,7 @@ wait_for_udev:
+     }
+ #endif
+ 
+-    fd = open(buf, O_RDWR | O_CLOEXEC);
++    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
+     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
+            fd, fd < 0 ? strerror(errno) : "OK");
+     if (fd >= 0)
+@@ -940,7 +1038,7 @@ wait_for_udev:
+             chmod(buf, devmode);
+         }
+     }
+-    fd = open(buf, O_RDWR | O_CLOEXEC);
++    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
+     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
+            fd, fd < 0 ? strerror(errno) : "OK");
+     if (fd >= 0)
+@@ -978,7 +1076,7 @@ static int drmOpenMinor(int minor, int create, int type)
+         return -EINVAL;
+ 
+     sprintf(buf, dev_name, DRM_DIR_NAME, minor);
+-    if ((fd = open(buf, O_RDWR | O_CLOEXEC)) >= 0)
++    if ((fd = xg_open(buf, O_RDWR | O_CLOEXEC)) >= 0)
+         return fd;
+     return -errno;
+ }
+@@ -1769,7 +1867,7 @@ drm_public int drmClose(int fd)
+     drmHashDelete(drmHashTable, key);
+     drmFree(entry);
+ 
+-    return close(fd);
++    return xg_close(fd);
+ }
+ 
+ 
+@@ -3295,7 +3393,7 @@ drm_public char *drmGetDeviceNameFromFd(int fd)
+     int maj, min;
+     int nodetype;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -3318,7 +3416,7 @@ drm_public char *drmGetDeviceNameFromFd(int fd)
+ 
+     for (i = 0; i < DRM_MAX_MINOR; i++) {
+         snprintf(name, sizeof name, DRM_DEV_NAME, DRM_DIR_NAME, i);
+-        if (stat(name, &sbuf) == 0 && sbuf.st_rdev == d)
++        if (stat(name, &sbuf) == 0 && DRM_SAME_RDEV(sbuf.st_rdev, d))
+             break;
+     }
+     if (i == DRM_MAX_MINOR)
+@@ -3359,7 +3457,7 @@ drm_public int drmGetNodeTypeFromFd(int fd)
+     struct stat sbuf;
+     int maj, min, type;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return -1;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -3434,7 +3532,7 @@ static char *drmGetMinorNameForFD(int fd, int type)
+ 
+     len = strlen(name);
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -3469,7 +3567,7 @@ static char *drmGetMinorNameForFD(int fd, int type)
+     char name[SPECNAMELEN];
+     int id, maj, min, nodetype, i;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -3512,7 +3610,7 @@ static char *drmGetMinorNameForFD(int fd, int type)
+     unsigned int maj, min;
+     int n;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -3769,10 +3867,10 @@ static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
+         return -errno;
+ 
+     if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo)) {
+-        close(fd);
++        xg_close(fd);
+         return -errno;
+     }
+-    close(fd);
++    xg_close(fd);
+ 
+     info->domain = pinfo.domain;
+     info->bus = pinfo.bus;
+@@ -3940,10 +4038,10 @@ static int drmParsePciDeviceInfo(int maj, int min,
+         return -errno;
+ 
+     if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo)) {
+-        close(fd);
++        xg_close(fd);
+         return -errno;
+     }
+-    close(fd);
++    xg_close(fd);
+ 
+     device->vendor_id = pinfo.vendor_id;
+     device->device_id = pinfo.device_id;
+@@ -4555,7 +4653,7 @@ process_device(drmDevicePtr *device, const char *d_name,
+     if (written + 1 > max_node_length)
+         return -1;
+ 
+-    if (stat(node, &sbuf))
++    if (xg_stat(node, &sbuf))
+         return -1;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -4626,8 +4724,8 @@ drm_device_has_rdev(drmDevicePtr device, dev_t find_rdev)
+ 
+     for (int i = 0; i < DRM_NODE_MAX; i++) {
+         if (device->available_nodes & 1 << i) {
+-            if (stat(device->nodes[i], &sbuf) == 0 &&
+-                sbuf.st_rdev == find_rdev)
++            if (xg_stat(device->nodes[i], &sbuf) == 0 &&
++                DRM_SAME_RDEV(sbuf.st_rdev, find_rdev))
+                 return true;
+         }
+     }
+@@ -4732,9 +4830,24 @@ drm_public int drmGetDeviceFromDevId(dev_t find_rdev, uint32_t flags, drmDeviceP
+         return subsystem_type;
+ 
+     sysdir = opendir(DRM_DIR_NAME);
++#ifdef __APPLE__
++    if (!sysdir) {
++        if (drm_darwin_nnodes < 0)
++            drm_darwin_scan();
++        if (drm_darwin_nnodes <= 0)
++            return -ENODEV;
++        i = 0;
++        for (int k = 0; k < drm_darwin_nnodes && i < MAX_DRM_NODES; k++) {
++            ret = process_device(&d, drm_darwin_nodes[k].name, subsystem_type, true, flags);
++            if (ret == 0)
++                local_devices[i++] = d;
++        }
++    } else
++#else
+     if (!sysdir)
+         return -errno;
+-
++#endif
++    {
+     i = 0;
+     while ((dent = readdir(sysdir))) {
+         ret = process_device(&d, dent->d_name, subsystem_type, true, flags);
+@@ -4750,6 +4863,8 @@ drm_public int drmGetDeviceFromDevId(dev_t find_rdev, uint32_t flags, drmDeviceP
+         local_devices[i] = d;
+         i++;
+     }
++    closedir(sysdir);
++    }
+     node_count = i;
+ 
+     drmFoldDuplicatedDevices(local_devices, node_count);
+@@ -4766,7 +4881,6 @@ drm_public int drmGetDeviceFromDevId(dev_t find_rdev, uint32_t flags, drmDeviceP
+             drmFreeDevice(&local_devices[i]);
+     }
+ 
+-    closedir(sysdir);
+     if (*device == NULL)
+         return -ENODEV;
+     return 0;
+@@ -4810,7 +4924,7 @@ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+     if (fd == -1)
+         return -EINVAL;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return -errno;
+ 
+     if (!S_ISCHR(sbuf.st_mode))
+@@ -4862,9 +4976,22 @@ drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[],
+         return -EINVAL;
+ 
+     sysdir = opendir(DRM_DIR_NAME);
++#ifdef __APPLE__
++    if (!sysdir) {
++        if (drm_darwin_nnodes < 0)
++            drm_darwin_scan();
++        i = 0;
++        for (int k = 0; k < drm_darwin_nnodes && i < MAX_DRM_NODES; k++) {
++            ret = process_device(&device, drm_darwin_nodes[k].name, -1, devices != NULL, flags);
++            if (ret == 0)
++                local_devices[i++] = device;
++        }
++    } else
++#else
+     if (!sysdir)
+         return -errno;
+-
++#endif
++    {
+     i = 0;
+     while ((dent = readdir(sysdir))) {
+         ret = process_device(&device, dent->d_name, -1, devices != NULL, flags);
+@@ -4880,6 +5007,8 @@ drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[],
+         local_devices[i] = device;
+         i++;
+     }
++    closedir(sysdir);
++    }
+     node_count = i;
+ 
+     drmFoldDuplicatedDevices(local_devices, node_count);
+@@ -4897,8 +5026,6 @@ drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[],
+         device_count++;
+     }
+ 
+-    closedir(sysdir);
+-
+     if (devices != NULL)
+         return MIN2(device_count, max_devices);
+ 
+@@ -4929,7 +5056,7 @@ drm_public char *drmGetDeviceNameFromFd2(int fd)
+     char path[PATH_MAX + 1], *value;
+     unsigned int maj, min;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+@@ -4957,7 +5084,7 @@ drm_public char *drmGetDeviceNameFromFd2(int fd)
+     int              node_type;
+     int              maj, min, n;
+ 
+-    if (fstat(fd, &sbuf))
++    if (xg_fstat(fd, &sbuf))
+         return NULL;
+ 
+     maj = major(sbuf.st_rdev);
+diff --git a/xf86drm_xegfx.c b/xf86drm_xegfx.c
+new file mode 100644
+index 0000000..d7aff4e
+--- /dev/null
 +++ b/xf86drm_xegfx.c
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,665 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + *
@@ -65,6 +470,8 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +#include <sys/stat.h>
 +#include <unistd.h>
 +#include <IOKit/IOKitLib.h>
++#include <stdio.h>
++#include <string.h>
 +
 +#include "libdrm_macros.h"
 +#include "xf86drm.h"
@@ -113,6 +520,19 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +static io_connect_t xg_conn;
 +static pthread_once_t xg_conn_once = PTHREAD_ONCE_INIT;
 +
++struct xg_vfd {
++    int fd;
++    dev_t dev;
++    ino_t ino;
++    dev_t rdev;
++    int minor;
++    int slot;
++    int node_type;
++};
++static struct xg_vfd *xg_vfds;
++static int xg_vn, xg_vcap;
++static pthread_mutex_t xg_vfd_lock = PTHREAD_MUTEX_INITIALIZER;
++
 +static void conn_open(void)
 +{
 +    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
@@ -124,11 +544,174 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +    }
 +}
 +
-+static int remote_minor(int fd)
++static int vfd_still_ours(const struct xg_vfd *v)
 +{
 +    struct stat st;
-+    int fl = fcntl(fd, F_GETFL);
 +
++    return fstat(v->fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_dev == v->dev && st.st_ino == v->ino;
++}
++
++static int vfd_lookup(int fd, struct xg_vfd *out)
++{
++    int i, found = 0;
++
++    if (fd < 0)
++        return 0;
++    pthread_mutex_lock(&xg_vfd_lock);
++    for (i = xg_vn - 1; i >= 0; i--) {
++        if (!vfd_still_ours(&xg_vfds[i])) {
++            xg_vfds[i] = xg_vfds[--xg_vn];
++            continue;
++        }
++        if (xg_vfds[i].fd == fd) {
++            if (out)
++                *out = xg_vfds[i];
++            found = 1;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_vfd_lock);
++    return found;
++}
++
++static int vfd_take(int fd, struct xg_vfd *out)
++{
++    int i, found = 0;
++
++    if (fd < 0)
++        return 0;
++    pthread_mutex_lock(&xg_vfd_lock);
++    for (i = xg_vn - 1; i >= 0; i--) {
++        if (!vfd_still_ours(&xg_vfds[i])) {
++            xg_vfds[i] = xg_vfds[--xg_vn];
++            continue;
++        }
++        if (xg_vfds[i].fd == fd) {
++            if (out)
++                *out = xg_vfds[i];
++            xg_vfds[i] = xg_vfds[--xg_vn];
++            found = 1;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_vfd_lock);
++    return found;
++}
++
++static int vfd_add(int fd, dev_t rdev, int minor, int slot, int node_type)
++{
++    struct stat st;
++    struct xg_vfd v;
++
++    if (fstat(fd, &st) != 0)
++        return -1;
++    v.fd = fd;
++    v.dev = st.st_dev;
++    v.ino = st.st_ino;
++    v.rdev = rdev;
++    v.minor = minor;
++    v.slot = slot;
++    v.node_type = node_type;
++    pthread_mutex_lock(&xg_vfd_lock);
++    for (int i = xg_vn - 1; i >= 0; i--)
++        if (!vfd_still_ours(&xg_vfds[i]))
++            xg_vfds[i] = xg_vfds[--xg_vn];
++    if (xg_vn == xg_vcap) {
++        int ncap = xg_vcap ? xg_vcap * 2 : 16;
++        struct xg_vfd *nv = realloc(xg_vfds, ncap * sizeof(*nv));
++
++        if (!nv) {
++            pthread_mutex_unlock(&xg_vfd_lock);
++            return -1;
++        }
++        xg_vfds = nv;
++        xg_vcap = ncap;
++    }
++    xg_vfds[xg_vn++] = v;
++    pthread_mutex_unlock(&xg_vfd_lock);
++    return 0;
++}
++
++drm_public int drmXeGfxEnumNode(int index, int *slotp, int *drm_minorp, int *typep, int *majp)
++{
++    uint64_t in = (uint64_t)index, out[5] = { 0 };
++    uint32_t n = 5;
++
++    pthread_once(&xg_conn_once, conn_open);
++    if (!xg_conn)
++        return -ENODEV;
++    if (IOConnectCallScalarMethod(xg_conn, 2, &in, 1, out, &n) != KERN_SUCCESS)
++        return -EIO;
++    if (out[0] != 0)
++        return -(int)out[0];
++    if (slotp)
++        *slotp = (int)(uint32_t)out[1];
++    if (drm_minorp)
++        *drm_minorp = (int)(uint32_t)out[2];
++    if (typep)
++        *typep = (int)(uint32_t)out[3];
++    if (majp)
++        *majp = (int)(uint32_t)out[4];
++    return 0;
++}
++
++static int parse_dri_path(const char *path, int *typep, int *minorp)
++{
++    const char *base, *p;
++    int type, val = 0;
++
++    if (!path)
++        return -1;
++    if (strncmp(path, "/dev/dri/", 9) == 0)
++        base = path + 9;
++    else
++        base = path;
++    if (strncmp(base, "card", 4) == 0) {
++        type = 0;
++        p = base + 4;
++    } else if (strncmp(base, "renderD", 7) == 0) {
++        type = 2;
++        p = base + 7;
++    } else {
++        return -1;
++    }
++    if (*p < '0' || *p > '9')
++        return -1;
++    for (; *p >= '0' && *p <= '9'; p++)
++        val = val * 10 + (*p - '0');
++    if (*p != '\0')
++        return -1;
++    *typep = type;
++    *minorp = val;
++    return 0;
++}
++
++static int find_node_by_type_minor(int node_type, int drm_minor, int *slotp, int *majp)
++{
++    for (int i = 0; i < 64; i++) {
++        int slot = 0, dmin = 0, type = 0, maj = 0;
++        int r = drmXeGfxEnumNode(i, &slot, &dmin, &type, &maj);
++
++        if (r != 0)
++            break;
++        if (type == node_type && dmin == drm_minor) {
++            *slotp = slot;
++            *majp = maj;
++            return 0;
++        }
++    }
++    return -ENOENT;
++}
++
++static int remote_minor(int fd)
++{
++    struct xg_vfd v;
++    struct stat st;
++    int fl;
++
++    if (vfd_lookup(fd, &v))
++        return v.minor;
++    fl = fcntl(fd, F_GETFL);
 +    if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode))
 +        return -1;
 +    if ((st.st_rdev & XG_FD_INST_FLAG) == 0)
@@ -171,14 +754,113 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +    return ret;
 +}
 +
-+/* open(2), falling back to read-only where a sandbox refuses write access (WindowServer) */
++/* open(2), falling back to read-only (WindowServer) or 'XGDR' IOKit open (App Sandbox) */
 +drm_public int drmXeGfxOpen(const char *path, int flags)
 +{
 +    int fd = open(path, flags);
 +
-+    if (fd < 0 && (errno == EPERM || errno == EACCES) && (flags & O_ACCMODE) == O_RDWR)
++    if (fd >= 0)
++        return fd;
++    if ((errno == EPERM || errno == EACCES) && (flags & O_ACCMODE) == O_RDWR) {
 +        fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);
++        if (fd >= 0)
++            return fd;
++    }
++    if (errno == EPERM || errno == EACCES) {
++        int node_type = 0, drm_minor = 0, slot = 0, maj = 0;
++        uint64_t in[3], out[2] = { 0, 0 };
++        uint32_t n = 2;
++        int p[2], inst_minor;
++
++        if (parse_dri_path(path, &node_type, &drm_minor) != 0 ||
++            find_node_by_type_minor(node_type, drm_minor, &slot, &maj) != 0) {
++            errno = EACCES;
++            return -1;
++        }
++        pthread_once(&xg_conn_once, conn_open);
++        if (!xg_conn) {
++            errno = EACCES;
++            return -1;
++        }
++        in[0] = (uint64_t)slot;
++        in[1] = (uint64_t)node_type;
++        in[2] = (uint64_t)(unsigned int)flags;
++        if (IOConnectCallScalarMethod(xg_conn, 3, in, 3, out, &n) != KERN_SUCCESS) {
++            errno = EIO;
++            return -1;
++        }
++        if (out[0] != 0) {
++            errno = (int)out[0];
++            return -1;
++        }
++        inst_minor = (int)(uint32_t)out[1];
++        if (pipe(p) != 0) {
++            int err = errno;
++            uint64_t cin = (uint64_t)(uint32_t)inst_minor, cout = 0;
++            uint32_t cn = 1;
++            IOConnectCallScalarMethod(xg_conn, 4, &cin, 1, &cout, &cn);
++            errno = err;
++            return -1;
++        }
++        close(p[1]);
++        if ((flags & O_CLOEXEC) != 0)
++            fcntl(p[0], F_SETFD, FD_CLOEXEC);
++        if (vfd_add(p[0], makedev(maj, inst_minor), inst_minor, slot, node_type) != 0) {
++            uint64_t cin = (uint64_t)(uint32_t)inst_minor, cout = 0;
++            uint32_t cn = 1;
++            IOConnectCallScalarMethod(xg_conn, 4, &cin, 1, &cout, &cn);
++            close(p[0]);
++            errno = ENOMEM;
++            return -1;
++        }
++        return p[0];
++    }
 +    return fd;
++}
++
++drm_public int drmXeGfxClose(int fd)
++{
++    struct xg_vfd v;
++
++    if (vfd_take(fd, &v)) {
++        uint64_t in = (uint64_t)(uint32_t)v.minor, out = 0;
++        uint32_t n = 1;
++        if (xg_conn)
++            IOConnectCallScalarMethod(xg_conn, 4, &in, 1, &out, &n);
++    }
++    return close(fd);
++}
++
++drm_public int drmXeGfxFstat(int fd, struct stat *st)
++{
++    struct xg_vfd v;
++
++    if (vfd_lookup(fd, &v)) {
++        memset(st, 0, sizeof(*st));
++        st->st_mode = S_IFCHR | (v.node_type == 2 ? 0666 : 0660);
++        st->st_rdev = v.rdev;
++        return 0;
++    }
++    return fstat(fd, st);
++}
++
++drm_public int drmXeGfxStat(const char *path, struct stat *st)
++{
++    int node_type = 0, drm_minor = 0, slot = 0, maj = 0;
++
++    if (stat(path, st) == 0)
++        return 0;
++    if (errno != EPERM && errno != EACCES)
++        return -1;
++    if (parse_dri_path(path, &node_type, &drm_minor) != 0 ||
++        find_node_by_type_minor(node_type, drm_minor, &slot, &maj) != 0) {
++        errno = ENOENT;
++        return -1;
++    }
++    memset(st, 0, sizeof(*st));
++    st->st_mode = S_IFCHR | (node_type == 2 ? 0666 : 0660);
++    st->st_rdev = makedev(maj, slot);
++    return 0;
 +}
 +
 +#define raw_ioctl drmXeGfxRawIoctl
@@ -269,7 +951,7 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +{
 +    struct stat sa, sb;
 +
-+    return a == b || (fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);
++    return a == b || (drmXeGfxFstat(a, &sa) == 0 && drmXeGfxFstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);
 +}
 +
 +static int syncobj_new(int drm_fd, uint32_t *h)
@@ -430,9 +1112,12 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +    return 0;
 +}
 +#endif
---- a/xf86drm_xegfx.h
+diff --git a/xf86drm_xegfx.h b/xf86drm_xegfx.h
+new file mode 100644
+index 0000000..203924c
+--- /dev/null
 +++ b/xf86drm_xegfx.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,20 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * XeGfx (Darwin): drmIoctl() hands every request here first; nonzero means it was answered and *ret holds the
@@ -442,202 +1127,14 @@ Binary files a/.cache/clangd/index/xf86drmSL.c.01FFD38FA21452E2.idx and b/.cache
 +#ifndef XF86DRM_XEGFX_H
 +#define XF86DRM_XEGFX_H
 +#ifdef __APPLE__
++#include <sys/stat.h>
 +int drmXeGfxIoctl(int fd, unsigned long request, void *arg, int *ret);
-+/* ioctl(2), or the XeGfxAccel user client for a read-only node; open(2) with that read-only fallback */
++/* ioctl(2), or the XeGfxAccel user client for a read-only / IOKit-opened node */
 +int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg);
 +int drmXeGfxOpen(const char *path, int flags);
++int drmXeGfxClose(int fd);
++int drmXeGfxStat(const char *path, struct stat *st);
++int drmXeGfxFstat(int fd, struct stat *st);
++int drmXeGfxEnumNode(int index, int *slotp, int *drm_minorp, int *typep, int *majp);
 +#endif
 +#endif
---- a/xf86drm.c
-+++ b/xf86drm.c
-@@ -57,6 +57,12 @@
- #endif
- 
- #include "xf86drm.h"
-+#include "xf86drm_xegfx.h"
-+#ifdef __APPLE__
-+#define xg_open drmXeGfxOpen
-+#else
-+#define xg_open open
-+#endif
- #include "libdrm_macros.h"
- #include "drm_fourcc.h"
- 
-@@ -107,30 +113,97 @@
- 
- static bool drmNodeIsDRM(int maj, int min);
- #ifdef __APPLE__
--/* Darwin assigns character majors at run time and its devname_r searches only the top level of /dev, so a DRM
-- * node is recognised by finding its device number among the entries of /dev/dri. */
--static bool drm_darwin_node_exists(int maj, int min)
-+/* Darwin assigns character majors at run time and its devname_r searches only the top level of /dev. XeGfx's devfs
-+ * minor is its node slot, and an open descriptor's minor adds instance bits above a 10-bit slot, so neither is the
-+ * DRM minor: the number in card%d/renderD%d comes from the /dev/dri entry with the same major and slot. */
-+#define DRM_DARWIN_RAW_MINOR(d)	((int)((uint32_t)(d) & 0xffffff))
-+#define DRM_DARWIN_INST_FLAG	0x800000
-+#define DRM_DARWIN_SLOT_MASK	0x3ff
-+/* stat on a /dev/dri entry already goes through the clone, so both sides carry instance bits (N-232) */
-+#define DRM_DARWIN_SLOT(m)	(((m) & DRM_DARWIN_INST_FLAG) ? ((m) & DRM_DARWIN_SLOT_MASK) : (m))
-+
-+static int drm_darwin_name_minor(const char *name)
- {
-+    int id;
-+
-+    if (sscanf(name, "card%d", &id) == 1 || sscanf(name, "renderD%d", &id) == 1)
-+        return id;
-+    return -1;
-+}
-+
-+/* one scan of /dev/dri per process: every stat of a clone node holds a kernel instance until devfs reclaims it,
-+ * and libdrm asks for minors many times per enumeration (N-236 hung with dozens of processes enumerating) */
-+static struct { int maj, slot, id; char name[16]; } drm_darwin_nodes[16];
-+static int drm_darwin_nnodes = -1;
-+
-+static void drm_darwin_scan(void)
-+{
-     DIR *dir = opendir(DRM_DIR_NAME);
-     struct dirent *ent;
--    bool found = false;
-+    int n = 0;
- 
--    if (!dir)
--        return false;
--    while (!found && (ent = readdir(dir)) != NULL) {
--        char path[PATH_MAX];
--        struct stat sbuf;
-+    if (dir) {
-+        while (n < 16 && (ent = readdir(dir)) != NULL) {
-+            char path[PATH_MAX];
-+            struct stat sbuf;
-+            int id = drm_darwin_name_minor(ent->d_name);
- 
--        if (ent->d_name[0] == '.')
--            continue;
--        snprintf(path, sizeof(path), "%s/%s", DRM_DIR_NAME, ent->d_name);
--        found = stat(path, &sbuf) == 0 && S_ISCHR(sbuf.st_mode) &&
--                (int)major(sbuf.st_rdev) == maj && (int)minor(sbuf.st_rdev) == min;
--    }
--    closedir(dir);
--    return found;
-+            if (ent->d_name[0] == '.' || id < 0)
-+                continue;
-+            snprintf(path, sizeof(path), "%s/%s", DRM_DIR_NAME, ent->d_name);
-+            if (stat(path, &sbuf) != 0 || !S_ISCHR(sbuf.st_mode))
-+                continue;
-+            drm_darwin_nodes[n].maj = major(sbuf.st_rdev);
-+            drm_darwin_nodes[n].slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(sbuf.st_rdev));
-+            drm_darwin_nodes[n].id = id;
-+            snprintf(drm_darwin_nodes[n].name, sizeof(drm_darwin_nodes[n].name), "%s", ent->d_name);
-+            n++;
-+        }
-+        closedir(dir);
-+    }
-+    drm_darwin_nnodes = n;
- }
-+
-+/* the DRM minor of a device number from stat or fstat, or -1 when no /dev/dri entry carries it */
-+static int drm_darwin_minor(dev_t rdev)
-+{
-+    int slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(rdev));
-+
-+    for (int pass = 0; pass < 2; pass++) {
-+        if (pass == 1 || drm_darwin_nnodes < 0)
-+            drm_darwin_scan();
-+        for (int i = 0; i < drm_darwin_nnodes; i++)
-+            if (drm_darwin_nodes[i].maj == (int)major(rdev) && drm_darwin_nodes[i].slot == slot)
-+                return drm_darwin_nodes[i].id;
-+    }
-+    return -1;
-+}
-+
-+/* every minor(st_rdev) below then yields the DRM minor, which is what the node names and drmOpenMinor use */
-+#undef minor
-+#define minor(d) drm_darwin_minor(d)
-+
-+/* every open of a node has its own clone minor, so two device numbers name the same node when the slots match */
-+#define DRM_SAME_RDEV(a, b) (major(a) == major(b) && \
-+    DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(a)) == DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(b)))
-+
-+static bool drm_darwin_node_exists(int maj, int min)
-+{
-+    if (min < 0)
-+        return false;
-+    for (int pass = 0; pass < 2; pass++) {
-+        if (pass == 1 || drm_darwin_nnodes < 0)
-+            drm_darwin_scan();
-+        for (int i = 0; i < drm_darwin_nnodes; i++)
-+            if (drm_darwin_nodes[i].maj == maj && drm_darwin_nodes[i].id == min)
-+                return true;
-+    }
-+    return false;
-+}
- #endif
-+#ifndef DRM_SAME_RDEV
-+#define DRM_SAME_RDEV(a, b) ((a) == (b))
-+#endif
- static char *drmGetMinorNameForFD(int fd, int type);
- 
- #define DRM_MODIFIER(v, f, f_name) \
-@@ -699,10 +772,17 @@
- {
-     int ret;
- 
-+#ifdef __APPLE__
-+    /* descriptors a kext cannot create (dma-buf, sync_file) are made here */
-+    if (drmXeGfxIoctl(fd, request, arg, &ret))
-+        return ret;
-+    return drmXeGfxRawIoctl(fd, request, arg);
-+#else
-     do {
-         ret = ioctl(fd, request, arg);
-     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-     return ret;
-+#endif
- }
- 
- static unsigned long drmGetKeyFromFd(int fd)
-@@ -920,7 +1000,7 @@
-     }
- #endif
- 
--    fd = open(buf, O_RDWR | O_CLOEXEC);
-+    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
-     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
-            fd, fd < 0 ? strerror(errno) : "OK");
-     if (fd >= 0)
-@@ -940,7 +1020,7 @@
-             chmod(buf, devmode);
-         }
-     }
--    fd = open(buf, O_RDWR | O_CLOEXEC);
-+    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
-     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
-            fd, fd < 0 ? strerror(errno) : "OK");
-     if (fd >= 0)
-@@ -978,7 +1058,7 @@
-         return -EINVAL;
- 
-     sprintf(buf, dev_name, DRM_DIR_NAME, minor);
--    if ((fd = open(buf, O_RDWR | O_CLOEXEC)) >= 0)
-+    if ((fd = xg_open(buf, O_RDWR | O_CLOEXEC)) >= 0)
-         return fd;
-     return -errno;
- }
-@@ -3318,7 +3398,7 @@
- 
-     for (i = 0; i < DRM_MAX_MINOR; i++) {
-         snprintf(name, sizeof name, DRM_DEV_NAME, DRM_DIR_NAME, i);
--        if (stat(name, &sbuf) == 0 && sbuf.st_rdev == d)
-+        if (stat(name, &sbuf) == 0 && DRM_SAME_RDEV(sbuf.st_rdev, d))
-             break;
-     }
-     if (i == DRM_MAX_MINOR)
-@@ -4627,7 +4707,7 @@
-     for (int i = 0; i < DRM_NODE_MAX; i++) {
-         if (device->available_nodes & 1 << i) {
-             if (stat(device->nodes[i], &sbuf) == 0 &&
--                sbuf.st_rdev == find_rdev)
-+                DRM_SAME_RDEV(sbuf.st_rdev, find_rdev))
-                 return true;
-         }
-     }
