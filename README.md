@@ -41,10 +41,11 @@ Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560
 ## Known issues
 
 - `debug.nvaccel_xeflip_scaler=1` causes black screens when dragging windows and distorted fonts on `3840x2400 -> 2560x1600 @ 165 Hz`; `drag_bench` flips match `scaler=0` (`93.3`/`89.5` vs `94.9`/`88.9 FPS`), so default stays `0`.
+- Occasional horizontal noise bands may randomly appear on the desktop and disappear after a redraw (e.g. moving a window). This is a transient cache-coherency artifact in the display path; it does not affect data or stability. Under investigation.
 - Only tested on Lenovo Legion 5 Pro 2025 (`8086:7D67`, Samsung OLED `ATNA60HS01-0`) with `XeGfx 0.0.48` and `XeGfxAGDC 0.1.2`.
 - `XeGfxIntelFB` only drives the internal eDP panel.
 - No S3/S0ix system sleep/wake (`pmset sleep 0`).
-- No Intel QuickSync VideoToolbox encoder exists in `XeGfx`; Sidecar uses [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) software x264 encoding via `XeMTLDriver` autoload.
+- Sidecar still uses [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) software x264 encoding via `XeMTLDriver` autoload; the Xe hardware encoder (`XeEncVT`) is not yet wired into the Sidecar path.
 - `Safari` (`com.apple.WebKit.GPU`) HEVC playback still falls back to `VCPHEVC`: `WebKit.GPU` enforces `flags=0x2000(library-validation)` so it cannot load `XeMTLDriver.bundle`, and VideoToolbox resolves `FigRegistry` in the client process (scanning `/System/Library/Video/Plug-Ins` only) and forwards `DecoderID=com.apple.videotoolbox.videodecoder.hevc.vcp` to `VTDecoderXPCService` even though `XeDecVT` is registered inside `VTDecoderXPCService`.
 - Cold-start CLI processes calling `VTDecompressionSessionCreate` before loading Metal fall back to software decoding on the first call (~887-900 ms) because `FigRegistryCopyFilteredItemList` runs before Metal device initialization registers `XeDecVT`; the second and later calls in the same process (~0.4 ms) use `XeDecVT`.
 
