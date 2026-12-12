@@ -41,9 +41,10 @@
 ## 已知限制
 
 - 在 `3840x2400 -> 2560x1600 @ 165 Hz` 下启用 `debug.nvaccel_xeflip_scaler=1` 时，移动窗口会黑屏且字体失真，默认保持 `0`。
+- 桌面上可能随机出现一两条横向噪点带，移动窗口或触发重绘后消失。这是显示通路的瞬态缓存一致性问题，不影响数据与稳定性，正在跟踪修复。
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板；不处理双显机器的外接显卡输出与系统 S3/S0ix 睡眠唤醒（`pmset sleep 0`）。
-- `XeGfx.kext` 尚未支持 VDBOX 硬件视频编码，苹果随航请搭配 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe)。
+- 苹果随航仍搭配 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 走软件 x264 编码；Xe 硬件编码器（XeEncVT）尚未接入随航通路。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 
