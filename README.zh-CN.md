@@ -20,15 +20,16 @@
   - 将 `bootvram` 移植到 `0.10`（追加 stolen-memory 显存范围、补齐 `IOFBDependentID`/`IOFBDependentIndex`/EDID `NVRMTiming`），绕开 OLED 不兼容的 PWM 背光类（搭配 `XeGfxAGDC 0.1.2`）。
   - 集成 OLED DPCD AUX 调光（`0x340`-`0x357`，`4-500 nits`，`APP0002`）、0 nits 熄屏控制（`debug.xeintelfb_blank`）、16:10 HiDPI 分辨率、HiDPI 光标缩放（`debug.xeintelfb_cursor_scale`）与 `debug.xeintelfb_10bit`。
   - 接通 Pipe A 硬件 LRR 刷新率切换（`TRANS_VTOTAL_A`、`TRANS_VRR_VMAX_A` / `TRANS_VRR_FLIPLINE_A` / `TRANS_PUSH_A`、`DPCD[0x107]=0x80`）：在系统设置暴露原生 `ProMotion`（`165 <-> 60 Hz` 自适应，`verticalBlankingExtension=2856`）及固定 `120 Hz` / `60 Hz` 档位（`debug.xeintelfb_promotion`、`debug.xeintelfb_rr_hw`、`debug.xeintelfb_hw_hz`）。
-  - 光标平面扩至 3 槽 GGTT 缓冲（`0xfffa0000`、`0xfef80000`、`0xfef40000`）并做 `CUR_SURFLIVE` 避让、放宽 `512x512` `convertCursorImage` 解码、写入 `CUR_BASE` 前按 64 字节行执行 `clflushopt + mfence` 落盘，修正 `CUR_CTL -> CUR_POS -> CUR_BASE` 写入顺序与帧同步提交（`debug.xeintelfb_cur_sync=2`），解决摇一摇缩小时箭头上下错断与残影。
-- **XeGfxAccel 0.9.20**（`kexts/XeGfxAccel/accel/`）：
+  - 光标平面扩至 3 槽 GGTT 缓冲（`0xfffa0000`、`0xfef80000`、`0xfef40000`）并做 `CUR_SURFLIVE` 避让、放宽 `512x512` `convertCursorImage` 解码、写入 `CUR_BASE` 前按 64 字节行执行 `clflushopt + mfence` 落盘，修正 `CUR_CTL -> CUR_POS -> CUR_BASE` 写入顺序与帧同步提交（`debug.xeintelfb_cur_sync=2`），解决摇一摇缩小时箭头上下错断与残影；`xifbIopArmed()` 改为检查 `xegfx-iop-live`。
+- **XeGfxAccel 0.9.20**（`kexts/XeGfxAccel/accel/`）与 **XeGfxAGDC 0.1.2**（`kexts/XeGfxAGDC/`）：
   - 常驻单核显翻页线程（`nvXeFlipAsyncWorkerMain`，`debug.nvaccel_xeflip_async_worker=1`）+ 1 帧异步流水重叠（`debug.nvaccel_xeflip_pipeline=1`）、`XF_PLACE_LO=0x08000000u`，并在 16 线程 SWAR 3:2 缩放核启用 32 行原子动态分块调度（`xfScaleRunChunks`、`movntiq`）。
   - `XF_SLOT_STRIDE` 扩至 40 MiB（`0x02800000u`），加入 10-bit `L10R` 解包路径、扫描输出表面跟踪（`debug.xegfx_scanout_sids`）及睡眠/关机 `nvXeFlipShutdown`。
+  - `xegfx=1` 下 `XeGfxAGDC` 自动武装 AGDC+K5，`XeGfxAccel` 通过 `autoArmWork` / `tryAutoArmNow` 自动启用显示管线与 IOP；仅在 `WindowServer` 已打开 framebuffer（`fbOpened`）时才触发 `deliverModeChange()` 以消除开机 `WindowServer` 崩溃，并在首次 `performTransaction` 成功后标记 `xegfx-iop-live`。
 - **XeMTLDriver**（`plugin/`、`build/build_plugin.sh`）：
   - 独立打包 `XeMTLDriver`（`XeMTL*`，`0x8086`），通过 `-Wl,-exported_symbol,"_OBJC_*"` 导出隔离，将每命令缓冲描述符缓存扩至 `NVMTL_SCACHE_CAP=64`、`NVMTL_SCACHE_SLOTS=32`，支持 `{VkCommandPool, VkCommandBuffer}` 复位复用。
   - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
   - 修复 macOS 26 `RenderBox` 双颜色附件分层图标透明破洞（`VK_EXT_attachment_feedback_loop_layout` 与克隆管线 AIR 反射保留）、`NVMTLEventSync.m` 跨队列 `submitAhead` 互斥条件变量同步、只读 `_hostRO` 零拷贝、`RGBA16F` / `A8Unorm` 计算重排替身与可重试 `nvmtl_vk_init()`。
-- **XeGfx.kext**（`shim/`、`kexts/XeGfxAccel/accel/`、`userland/patches/`）：新增 `'XGDR'` IOKit 节点枚举、打开与关闭通道（含 `clientClose` 句柄回收），并在 `libdrm-xegfx.patch` 与 `mesa-xegfx.patch` 接入 `drmXeGfxEnumNode()` / `drmXeGfxOpen()` / `drmXeGfxClose()` / `drmXeGfxStat()`；App Sandbox 拦截 `/dev/dri` 时仍可枚举并跑通 `XeMTLDriver` 与 `XeDecVT`，QuickTime Player 播放 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0%（原软解为 205.9% + 86.1%），退出后 `xegfx_fd` 句柄数归零。
+- **XeGfx.kext**（`kext/`、`shim/`、`xkpi/`、`userland/patches/`）：将 `IOResourceMatch` 改为 `IOKit`，支持 `xegfx=1` 内核态早期自动拉起（配合 NVRAM `xegfx-auto-starts >= 2` 回退保护与内核自启动期间跳过 AuxKC 30 秒缺失固件等待），放宽 `fbr_run` 为 `(u64)surf + size > GUC_GGTT_TOP` 修复 Arrow Lake Media GT1 GuC/HuC 地址重叠，为 `xg_i915_exec.c` 补入 GT PM wake 与 `clflush` 并合入 `linux_hrtimer.c`/`linux_idr.c`；同时包含 `'XGDR'` IOKit 节点接口（QuickTime Player 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0% 对比软解 205.9% + 86.1%，退出后 `xegfx_fd` 句柄数归零）。
 
 ## 实测数据
 
