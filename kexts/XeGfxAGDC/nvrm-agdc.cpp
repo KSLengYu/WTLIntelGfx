@@ -347,6 +347,38 @@ static void nvdaAgdcScan(IOService *pci)
     FBLOG("AGDC: slot table %s (%u framebuffer node(s) seen)", gAgdcFBMap, seen);
 }
 
+#ifdef NMX_XEGFX
+#include <IOKit/IODeviceTreeSupport.h>
+static IONotifier *gAgdcFbNote = nullptr;
+static bool gAgdcAutoMode = false;
+static int gAgdcAutoRetries = 0;
+static bool agdcAutoBootGuardTripped(void)
+{
+    IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!o) return false;
+    OSObject *v = o->copyProperty("xegfx-auto-starts");
+    OSData *d = OSDynamicCast(OSData, v);
+    unsigned n = (d && d->getLength() >= 1) ? *(const unsigned char *)d->getBytesNoCopy() : 0;
+    if (v) v->release();
+    o->release();
+    return n >= 2;
+}
+static bool agdcAutoEnabled(void)
+{
+    int xe = 0, off = 0, safe = 0;
+    return PE_parse_boot_argn("xegfx", &xe, sizeof xe) && xe == 1 &&
+           !PE_parse_boot_argn("-xegfxoff", &off, sizeof off) &&
+           !PE_parse_boot_argn("-x", &safe, sizeof safe) &&
+           !agdcAutoBootGuardTripped();
+}
+static bool agdcFbPublished(void *, void *, IOService *, IONotifier *)
+{
+    if (gAgdcWant == 1 && !gAgdc && gAgdcCall) {
+        thread_call_enter(gAgdcCall);
+    }
+    return true;
+}
+#endif
 static SInt32 gAgdcBusy = 0;
 static void nvdaAgdcWorkBody(void);
 static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t)
@@ -357,8 +389,28 @@ static void nvdaAgdcWorkBody(void)
 {
     if (gAgdcWant == 1 && !gAgdc) {
         IOService *pci = nullptr, *fb = nullptr; nvdaAgdcTargets(&pci, &fb);
-        if (!pci || !fb) { gAgdcState = -1; FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb); return; }
+        if (!pci || !fb) {
+            gAgdcState = -1;
+            FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb);
+#ifdef NMX_XEGFX
+            if (gAgdcAutoMode && gAgdcCall && gAgdcAutoRetries++ < 100) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(50, kMillisecondScale, &dl);
+                thread_call_enter_delayed(gAgdcCall, dl);
+            }
+#endif
+            return;
+        }
         nvdaAgdcScan(pci);
+#ifdef NMX_XEGFX
+        if (gAgdcNFB == 0 && gAgdcAutoMode && gAgdcCall && gAgdcAutoRetries++ < 100) {
+            nvdaAgdcDropFB();
+            uint64_t dl = 0;
+            clock_interval_to_deadline(50, kMillisecondScale, &dl);
+            thread_call_enter_delayed(gAgdcCall, dl);
+            return;
+        }
+#endif
         NVDADeviceControl *d = OSTypeAlloc(NVDADeviceControl);
         if (!d) { gAgdcState = -2; FBLOG("AGDC: alloc failed"); nvdaAgdcDropFB(); return; }
         if (!d->init(nullptr)) { gAgdcState = -3; FBLOG("AGDC: init failed"); d->release(); nvdaAgdcDropFB(); return; }
@@ -467,11 +519,32 @@ bool NVDAGDCLoader::start(IOService *provider)
         else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10) && !val10) gAgdcBpc = 8;
     }
 #endif
-    nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
+    nvdaAgdcInstallSysctl();
+#ifdef NMX_XEGFX
+    if (agdcAutoEnabled()) {
+        gAgdcAutoMode = true;
+        gAgdcAutoRetries = 0;
+        gAgdcK5 = 1;
+        gAgdcWant = 1;
+        if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
+        if (OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS)) {
+            gAgdcFbNote = IOService::addMatchingNotification(gIOPublishNotification, m, &agdcFbPublished, nullptr, nullptr, 0);
+            m->release();
+        }
+        if (gAgdcCall) thread_call_enter(gAgdcCall);
+        FBLOG("xegfx=1 auto-boot: AGDC + K5 armed automatically");
+        return true;
+    }
+#endif
+    FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
 }
 void NVDAGDCLoader::stop(IOService *provider)
 {
     nvdaAgdcRemoveSysctl();
+#ifdef NMX_XEGFX
+    gAgdcAutoMode = false;
+    if (gAgdcFbNote) { gAgdcFbNote->remove(); gAgdcFbNote = nullptr; }
+#endif
     if (gAgdcCall) {
         thread_call_cancel(gAgdcCall); int spins = 0;
         while (gAgdcBusy && spins++ < 200) IOSleep(10);

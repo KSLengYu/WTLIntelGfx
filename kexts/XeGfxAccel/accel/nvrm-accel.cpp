@@ -43,6 +43,8 @@ static bool               nvAccelCopyToScanout(IOAccelResource2 *res);
 void                      nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2);
 bool                      nvAccelResHasContent(IOAccelResource2 *res);
 static void               nvAccelWriteStamp(int index, unsigned int value);
+class NVAccel;
+static int                nvAccelSetIopEnabled(NVAccel *a, bool on);
 #ifdef NMX_ACCEL
 #define NV_LOG_TAG "NMXAccel: "
 #else
@@ -61,6 +63,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #include "nvkms-kapi.h"
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
+#include <IOKit/IODeviceTreeSupport.h>
 
 // ---- GPU core temperature, published into PerformanceStatistics -------------
 // Same register the out-of-tree NvidiaSensor.kext reads. nouveau's gp100_temp_get() reads
@@ -80,12 +83,14 @@ static constexpr unsigned kNvTempFirstMs     = 5000;
 
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
+int thread_call_enter(struct thread_call *call);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
 boolean_t thread_call_cancel(struct thread_call *call);
+boolean_t thread_call_free(struct thread_call *call);
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
@@ -148,6 +153,25 @@ OSDefineMetaClassAndStructors(NVEventMachine, IOAccelEventMachineFast2)
 static void (*gEnableAccel)(const char *why) = nullptr;
 static int gNvScanout = 0;
 static int gNvAperture = 0;
+#ifdef NMX_XEGFX
+static bool xegfxAutoGuardTripped(void) {
+    IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!o) return false;
+    OSObject *v = o->copyProperty("xegfx-auto-starts");
+    OSData *d = OSDynamicCast(OSData, v);
+    unsigned n = (d && d->getLength() >= 1) ? *(const unsigned char *)d->getBytesNoCopy() : 0;
+    if (v) v->release();
+    o->release();
+    return n >= 2;
+}
+static bool xegfxAutoEnabled(void) {
+    int xe = 0, off = 0, safe = 0;
+    return PE_parse_boot_argn("xegfx", &xe, sizeof xe) && xe == 1 &&
+           !PE_parse_boot_argn("-xegfxoff", &off, sizeof off) &&
+           !PE_parse_boot_argn("-x", &safe, sizeof safe) &&
+           !xegfxAutoGuardTripped();
+}
+#endif
 class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
     OSDeclareDefaultStructors(NVDisplayMachine)
     NM_TAHOE_FWD(NVDisplayMachine)
@@ -704,8 +728,8 @@ public:
         }
         return added;
     }
-    void onCountGrewLocked() {
-        deliverModeChange();
+    void onCountGrewLocked(bool doModeChange = true) {
+        if (doModeChange) deliverModeChange();
         gNvAccelArmed = 1;
         if (fMetalPlugin && !getProperty("MetalPluginName")) {
             setProperty("MetalPluginName", fMetalPlugin);
@@ -724,7 +748,7 @@ public:
         registerFramebufferLocked(how);
         if (fRegLock) IOLockUnlock(fRegLock);
     }
-    bool registerFramebufferLocked(int how) {
+    bool registerFramebufferLocked(int how, bool doModeChange = true) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
         if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
         unsigned before = fDM->getFramebufferCount();
@@ -737,7 +761,7 @@ public:
         }
         unsigned after = fDM->getFramebufferCount();
         ALOG("  framebuffer count after = %u", after);
-        if (after > before) { onCountGrewLocked(); return true; }
+        if (after > before) { onCountGrewLocked(doModeChange); return true; }
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
@@ -855,6 +879,13 @@ public:
             if (fUcLogged < 40) { fUcLogged++; ALOG("newUserClient('XGDR') -> DRM ioctl client for pid %d", proc_selfpid()); }
             *handler = uc;
             return kIOReturnSuccess;
+        }
+#endif
+#ifdef NMX_XEGFX
+        if (type == 4 && xegfxAutoEnabled() && !fAutoArmed && !fAutoArmStop) {
+            for (int w = 0; w < 25 && !fAutoArmStop && !tryAutoArmNow(); w++) {
+                IOSleep(2);
+            }
         }
 #endif
         if ((type & 0xFFFF0000u) != 0x4E560000u) {
@@ -1026,6 +1057,13 @@ public:
                 fBootNote = addMatchingNotification(gIOFirstPublishNotification, bm, &NVAccel::fbPublished, this, nullptr, 0);
                 bm->release();
             }
+            if (xegfxAutoEnabled()) {
+                fAutoArmCall = thread_call_allocate(&NVAccel::autoArmWork, this);
+                if (fAutoArmCall) {
+                    thread_call_enter(fAutoArmCall);
+                    ALOG("xegfx=1 auto-boot: scheduled early framebuffer + display-pipe arming");
+                }
+            }
             OSDictionary *fbm = nullptr;
 #elif defined(NMX_ACCEL)
             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
@@ -1138,12 +1176,68 @@ public:
         stopTemperature();
 #ifdef NMX_XEGFX
         if (fPmNote) { fPmNote->remove(); fPmNote = nullptr; }
+        if (fAutoArmCall) {
+            fAutoArmStop = 1;
+            thread_call_cancel(fAutoArmCall);
+            while (!thread_call_free(fAutoArmCall)) {
+                thread_call_cancel(fAutoArmCall);
+                IOSleep(5);
+            }
+            fAutoArmCall = nullptr;
+        }
         nvXeFlipShutdown(true);   // <xeflip> boot framebuffer back on the panel, surfaces let go
 #endif
         IOGraphicsAccelerator2::stop(provider);
     }
 #ifdef NMX_XEGFX
     IONotifier *fPmNote = nullptr;
+    struct thread_call *fAutoArmCall = nullptr;
+    volatile int fAutoArmStop = 0;
+    volatile int fAutoArmed = 0;
+    static bool svcHasChildClass(IOService *svc, const char *cls) {
+        if (!svc) return false;
+        bool found = false;
+        if (OSIterator *it = svc->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                if (o->metaCast(cls)) { found = true; break; }
+            }
+            it->release();
+        }
+        return found;
+    }
+    bool tryAutoArmNow(void) {
+        if (fAutoArmStop || fAutoArmed) return fAutoArmed != 0;
+        if (!fFB || !svcHasChildClass(fFB, "IODisplayConnect") ||
+            !svcHasChildClass(fPCI, "AppleGraphicsDeviceControl")) {
+            return false;
+        }
+        if (fRegLock) IOLockLock(fRegLock);
+        if (!fAutoArmed && !fAutoArmStop) {
+            const bool fbOpened = svcHasChildClass(fFB, "IOFramebufferSharedUserClient") ||
+                                  svcHasChildClass(fFB, "IOFramebufferUserClient");
+            gNvScanout = 1;
+            bool grew = registerFramebufferLocked(1, fbOpened);
+            if (!grew && fDM && fDM->getFramebufferCount() > 0) {
+                onCountGrewLocked(fbOpened);
+            }
+            nvAccelSetIopEnabled(this, true);
+            fAutoArmed = 1;
+            ALOG("xegfx=1 auto-boot: armed accelfb=3 + xegfx_iop=1 (fbOpened=%d)", (int)fbOpened);
+        }
+        if (fRegLock) IOLockUnlock(fRegLock);
+        return fAutoArmed != 0;
+    }
+    static void autoArmWork(void *p0, void *) {
+        NVAccel *me = (NVAccel *)p0;
+        if (!me || me != gAccel || me->fAutoArmStop) return;
+        for (int i = 0; i < 2000 && !me->fAutoArmStop; i++) {
+            if (me->tryAutoArmNow()) return;
+            IOSleep(5);
+        }
+        if (me->fAutoArmStop || !me->fAutoArmed) {
+            ALOG("xegfx=1 auto-boot: timed out waiting for framebuffer/display0/AGDC (fb=%p)", me->fFB);
+        }
+    }
     static IOReturn pmSleepWakeHandler(void *target, void *refCon, UInt32 messageType,
                                        IOService *provider, void *messageArgument, vm_size_t argSize) {
         (void)target; (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
@@ -2263,6 +2357,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
+    if (nh == 0 && head == 4 && a->fPCI) a->fPCI->setProperty("xegfx-iop-live", kOSBooleanTrue);
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
     for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
         unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
@@ -2279,14 +2374,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     return kIOReturnSuccess;
 }
 
-static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+static int nvAccelSetIopEnabled(NVAccel *a, bool on)
 {
-    int v = gNvIop;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || req->newptr == 0) return err;
-    NVAccel *a = NVAccel::gAccel;
     if (!a) return ENXIO;
-    if (v) {
+    if (on) {
         OSDictionary *caps = OSDictionary::withCapacity(2);
         if (!caps) return ENOMEM;
         caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
@@ -2307,6 +2398,14 @@ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
         ALOG("iop: debug.xegfx_iop=0 -- capabilities removed, transaction hooks answer as the base class");
     }
     return 0;
+}
+
+static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gNvIop;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    return nvAccelSetIopEnabled(NVAccel::gAccel, v != 0);
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_iop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, nvacceliop_sysctl, "I",

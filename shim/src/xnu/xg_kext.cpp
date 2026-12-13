@@ -17,6 +17,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <string.h>
@@ -137,6 +138,150 @@ static size_t gLogLen;
 static IOSimpleLock *gLogLock;
 static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
 
+#define XG_AUTO_GUARD_VAR "xegfx-auto-starts"
+static thread_call_t gAutoBootCall;
+static thread_call_t gAutoClearCall;
+static volatile SInt32 gAutoBootActive;
+
+extern "C" bool
+xg_is_auto_booting(void)
+{
+	return gAutoBootActive != 0;
+}
+
+static unsigned
+xg_auto_starts_from(IORegistryEntry *o)
+{
+	OSObject *v = o->copyProperty(XG_AUTO_GUARD_VAR);
+	OSData *d = OSDynamicCast(OSData, v);
+	unsigned n = (d && d->getLength() >= 1) ? *(const unsigned char *)d->getBytesNoCopy() : 0;
+	if (v)
+		v->release();
+	return n;
+}
+
+static bool
+xg_auto_tripped(void)
+{
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	if (!o)
+		return false;
+	bool t = xg_auto_starts_from(o) >= 2;
+	o->release();
+	return t;
+}
+
+static void
+xg_auto_count(void)
+{
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	if (!o)
+		return;
+	unsigned char n = (unsigned char)(xg_auto_starts_from(o) + 1);
+	if (OSData *d = OSData::withBytes(&n, 1)) {
+		if (o->setProperty(XG_AUTO_GUARD_VAR, d))
+			IOLog("XeGfx: auto-boot guard count=%u (disabled at >=2)\n", n);
+		d->release();
+	}
+	o->release();
+}
+
+static void
+xg_auto_clear(void)
+{
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	if (!o)
+		return;
+	unsigned char z = 0;
+	if (OSData *d = OSData::withBytes(&z, 1)) {
+		if (o->setProperty(XG_AUTO_GUARD_VAR, d))
+			IOLog("XeGfx: auto-boot guard cleared\n");
+		d->release();
+	}
+	o->release();
+}
+
+static void
+xg_auto_clear_fire(thread_call_param_t, thread_call_param_t)
+{
+	xg_auto_clear();
+}
+
+static int
+xegfx_auto_confirm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = 0;
+	int err = sysctl_handle_int(nullptr, &v, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (v) {
+		if (gAutoClearCall)
+			thread_call_cancel(gAutoClearCall);
+		xg_auto_clear();
+	}
+	return 0;
+}
+
+static IOPCIDevice *xg_find_igpu(void);
+static int xg_run_stage(int s);
+
+static bool
+xg_igpu_fb_ready(void)
+{
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return false;
+	bool ready = false;
+	if (OSIterator *it = gpu->getChildIterator(gIOServicePlane)) {
+		while (OSObject *o = it->getNextObject()) {
+			IOService *s = OSDynamicCast(IOService, o);
+			if (s && s->metaCast("IOFramebuffer") && s->getProperty("IOFBDependentIndex")) {
+				ready = true;
+				break;
+			}
+		}
+		it->release();
+	}
+	gpu->release();
+	return ready;
+}
+
+static void
+xg_auto_boot_worker(thread_call_param_t, thread_call_param_t)
+{
+	gAutoBootActive = 1;
+	/* Wait for the iGPU framebuffer (XeGfxIntelFramebuffer / IONDRVFramebuffer) to finish probe/start
+	 * before moving/reserving the boot surface and starting i915 in stage 4. */
+	for (int i = 0; i < 1500; i++) {
+		if (xg_igpu_fb_ready())
+			break;
+		IOSleep(20);
+	}
+	IOLockLock(gStageLock);
+	while (gStage < 7) {
+		int s = gStage + 1, rc = -1;
+		for (int attempt = 0; attempt < 3; attempt++) {
+			rc = xg_run_stage(s);
+			if (rc >= 0 || s < 5 || s > 6)
+				break;
+			IOLog("XeGfx: xegfx=1 stage %d attempt %d failed (rc=%d), retrying...\n", s, attempt + 1, rc);
+			IOSleep(500);
+		}
+		gResult[s] = rc;
+		if (gResident)
+			gResident->setProperty("XeGfxStage", (unsigned long long)s, 32);
+		if (rc < 0) {
+			IOLog("XeGfx: xegfx=1 auto-boot stopped at stage %d (rc=%d)\n", s, rc);
+			break;
+		}
+		gStage = s;
+	}
+	IOLockUnlock(gStageLock);
+	gAutoBootActive = 0;
+	if (gStage == 7)
+		IOLog("XeGfx: xegfx=1 auto-boot reached stage 7\n");
+}
+
 bool
 XeGfxResident::start(IOService *provider)
 {
@@ -144,6 +289,22 @@ XeGfxResident::start(IOService *provider)
 		return false;
 	gResident = this;
 	registerService();
+	int autoEn = 0, autoOff = 0, safeMode = 0;
+	if (PE_parse_boot_argn("xegfx", &autoEn, sizeof autoEn) && autoEn == 1 &&
+	    !PE_parse_boot_argn("-xegfxoff", &autoOff, sizeof autoOff) &&
+	    !PE_parse_boot_argn("-x", &safeMode, sizeof safeMode)) {
+		if (xg_auto_tripped()) {
+			IOLog("XeGfx: xegfx=1 auto-boot guard tripped (xegfx-auto-starts >= 2); staying idle\n");
+		} else if (gAutoBootCall) {
+			xg_auto_count();
+			if (gAutoClearCall) {
+				uint64_t dl = 0;
+				clock_interval_to_deadline(120, NSEC_PER_SEC, &dl);
+				thread_call_enter_delayed(gAutoClearCall, dl);
+			}
+			thread_call_enter(gAutoBootCall);
+		}
+	}
 	return true;
 }
 
@@ -353,8 +514,13 @@ xg_display_check(void)
 		uint32_t surf = r[0x7019c / 4] & ~0xfffu, f0 = r[0x70040 / 4];
 		gBootSurf = surf;
 		uint64_t pte = ((volatile uint64_t *)(mm->getVirtualAddress() + (8ull << 20)))[surf >> 12];
-		IOSleep(100);
-		uint32_t f1 = r[0x70040 / 4];
+		uint32_t f1 = f0;
+		for (int t = 0; t < 20; t++) {
+			IOSleep(5);
+			f1 = r[0x70040 / 4];
+			if (f1 != f0)
+				break;
+		}
 		xg_put(d, "plane-surf-1-a", surf);
 		xg_put(d, "ggtt-pte-surf", pte, 64);
 		xg_put(d, "frmcount-delta", f1 - f0);
@@ -456,7 +622,7 @@ xg_store_check(void)
 {
 	static struct xg_i915_store sd;
 	OSDictionary *d = OSDictionary::withCapacity(2 * XG_I915_MAX_ENGINES + 3);
-	int rc = xg_i915_store(&sd, 2000) == 0 ? 1 : -19;
+	int rc = xg_i915_store(&sd, 3000) == 0 ? 1 : -19;
 
 	if (rc == 1 && (sd.engines == 0 || sd.ok != sd.engines))
 		rc = -5;
@@ -791,12 +957,17 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_L
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_env, CTLFLAG_RW | CTLFLAG_LOCKED, xg_env, sizeof(xg_env),
     "tunables for the stages, name=value pairs");
 
+static int xegfx_auto_confirm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_auto_confirm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_auto_confirm_sysctl, "I", "write 1 to clear the xegfx=1 NVRAM crash-loop boot guard");
+
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_auto_confirm,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */
@@ -1007,7 +1178,9 @@ _start(kmod_info_t *ki, void *)
 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gSnapLock)
+	gAutoBootCall = thread_call_allocate(xg_auto_boot_worker, nullptr);
+	gAutoClearCall = thread_call_allocate(xg_auto_clear_fire, nullptr);
+	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gAutoBootCall || !gAutoClearCall || !gLogLock || !gSnapLock)
 		return KERN_FAILURE;
 	/*
 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
@@ -1033,6 +1206,10 @@ _stop(kmod_info_t *, void *)
 	thread_call_free(gHoldCall);
 	thread_call_cancel(gTraceCall);
 	thread_call_free(gTraceCall);
+	thread_call_cancel(gAutoBootCall);
+	thread_call_free(gAutoBootCall);
+	thread_call_cancel(gAutoClearCall);
+	thread_call_free(gAutoClearCall);
 	IOLockFree(gStageLock);
 	IOSimpleLockFree(gLogLock);
 	IOLockFree(gSnapLock);

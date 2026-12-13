@@ -102,6 +102,8 @@ xg_i915_exec(struct xg_i915_exec *ex, int timeout_ms)
 	struct intel_engine_cs *engine;
 	struct i915_request *rq;
 	struct pci_dev *pdev;
+	struct intel_gt *gt;
+	unsigned int id;
 	ktime_t t0;
 	long t;
 	int n;
@@ -109,6 +111,8 @@ xg_i915_exec(struct xg_i915_exec *ex, int timeout_ms)
 	memset(ex, 0, sizeof(*ex));
 	if ((i915 = xg_i915_find(&pdev)) == NULL)
 		return (-ENODEV);
+	for_each_gt(gt, i915, id)
+		intel_gt_pm_get_untracked(gt);
 	for_each_uabi_engine(engine, i915) {
 		if ((n = ex->engines) >= XG_I915_MAX_ENGINES)
 			break;
@@ -130,6 +134,8 @@ xg_i915_exec(struct xg_i915_exec *ex, int timeout_ms)
 		else
 			ex->done++;
 	}
+	for_each_gt(gt, i915, id)
+		intel_gt_pm_put_untracked(gt);
 	pci_dev_put(pdev);
 	return (0);
 }
@@ -144,6 +150,8 @@ xg_i915_store(struct xg_i915_store *sd, int timeout_ms)
 	struct intel_engine_cs *engine;
 	struct i915_request *rq;
 	struct pci_dev *pdev;
+	struct intel_gt *gt;
+	unsigned int id;
 	u32 *cs, *slot;
 	long t;
 	int n;
@@ -151,6 +159,8 @@ xg_i915_store(struct xg_i915_store *sd, int timeout_ms)
 	memset(sd, 0, sizeof(*sd));
 	if ((i915 = xg_i915_find(&pdev)) == NULL)
 		return (-ENODEV);
+	for_each_gt(gt, i915, id)
+		intel_gt_pm_get_untracked(gt);
 	for_each_uabi_engine(engine, i915) {
 		if (!intel_engine_can_store_dword(engine))
 			continue;
@@ -161,6 +171,7 @@ xg_i915_store(struct xg_i915_store *sd, int timeout_ms)
 		sd->want[n] = 0x58670000 | (n << 8) | engine->uabi_class;
 		slot = &engine->status_page.addr[XG_HWS_SLOT];
 		intel_write_status_page(engine, XG_HWS_SLOT, 0);
+		drm_clflush_virt_range(slot, sizeof(*slot));
 		rq = intel_engine_create_kernel_request(engine);
 		if (IS_ERR(rq)) {
 			sd->err[n] = PTR_ERR(rq);
@@ -190,6 +201,8 @@ xg_i915_store(struct xg_i915_store *sd, int timeout_ms)
 		else
 			sd->ok++;
 	}
+	for_each_gt(gt, i915, id)
+		intel_gt_pm_put_untracked(gt);
 	pci_dev_put(pdev);
 	return (0);
 }

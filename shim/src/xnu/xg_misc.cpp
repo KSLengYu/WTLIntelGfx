@@ -21,6 +21,7 @@ struct xg_fw_blob {
 	uint64_t	len;
 };
 extern "C" const xg_fw_blob xg_fw_embedded[];
+extern "C" bool xg_is_auto_booting(void);
 
 /* shared by the waiter and the callback; whoever drops the last reference frees it, so a late callback after a
  * timeout never touches freed memory */
@@ -89,6 +90,9 @@ xg_misc_fw_request(const char *name, void **datap, unsigned long *lenp, unsigned
 		*lenp = b->len;
 		return (0);
 	}
+	/* AuxKC OSKextRequestResource blocks 30 s per missing file when kextd is not ready at boot. */
+	if (xg_fw_embedded[0].name != nullptr && xg_is_auto_booting())
+		return (ENOENT);
 	r = (xg_fw_req *)IOMallocZero(sizeof(*r));
 	if (r == nullptr)
 		return (ENOMEM);

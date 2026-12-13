@@ -1470,7 +1470,7 @@ public:
     }
     bool xifbIopArmed() {
         IOService *p = getProvider();
-        return p && p->getProperty("xegfx-iop-armed") == kOSBooleanTrue;
+        return p && p->getProperty("xegfx-iop-live") == kOSBooleanTrue;
     }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         if (!fHiDpiOn) return IONDRVFramebuffer::setDisplayMode(mode, depth);

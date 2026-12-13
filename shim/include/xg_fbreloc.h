@@ -181,9 +181,9 @@ static int fbr_run(volatile u8 *bar, int mode, struct fbr_result *r)
 	if (stride == 0 || size > FB_MAX_SIZE || (u64)surf + size > GGTT_SIZE)
 		return r->status = FBR_BAD_SIZE;
 	r->pages = (u32)((size + 0xfff) >> 12);
-	/* only a surface that crosses GUC_GGTT_TOP is moved: one that ends below it is left to reserve_bootfb, and one
-	   that starts at or above it is i915's own GuC-top reservation */
-	if (surf >= GUC_GGTT_TOP || (u64)surf + size <= GUC_GGTT_TOP)
+	/* Move any boot framebuffer that overlaps [GUC_GGTT_TOP, GGTT_SIZE): on dual-GT Arrow Lake, GT1 (Media GT)
+	   maps GuC at GUC_GGTT_TOP + 8 MiB (0xFF600000) and HuC at +10 MiB (0xFF800000), right inside GOP's 0xFF000000 FB. */
+	if ((u64)surf + size <= GUC_GGTT_TOP)
 		return r->status = FBR_NOT_NEEDED;
 	src = surf >> 12;
 	for (i = 0; i < r->pages; i++)
