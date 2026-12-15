@@ -27,6 +27,7 @@ typedef struct {
     int32_t  idr_period;   /* 0 = auto (~2s or 60 frames) */
     int32_t  h264_profile; /* 66=Baseline, 77=Main, 100=High */
     bool     h264_cabac;
+    bool     real_time;
     bool     full_range;
     int32_t  colour[3];    /* H.273: primaries, transfer, matrix (0 = unset) */
 } XeEncVkConfig;

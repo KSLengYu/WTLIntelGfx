@@ -4,7 +4,7 @@
 
 Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX Intel Xe-LPG iGPU (`8086:7D67`) on Lenovo Legion 5 Pro 2025 (internal Samsung OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`, `1920x1200` HiDPI, macOS `26.7.3` `25G342`).
 
-Experimental build under ongoing optimization, tested on one machine; source and scripts only. Some desktop and media paths are still rough around the edges, and Sidecar is not properly tuned yet. Hybrid dGPU / dual-display work is out of scope for this repository.
+Experimental build under ongoing optimization, tested on one machine; source and scripts only. Some desktop and media paths are still rough around the edges, and wireless Sidecar on Intel Xe hardware encode still stutters under sustained fast window drags (unresolved). Hybrid dGPU / dual-display work is out of scope for this repository.
 
 ## Credits
 
@@ -45,7 +45,7 @@ Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560
 - Only tested on Lenovo Legion 5 Pro 2025 (`8086:7D67`, Samsung OLED `ATNA60HS01-0`) with `XeGfx 0.0.48` and `XeGfxAGDC 0.1.2`.
 - `XeGfxIntelFB` only drives the internal eDP panel.
 - No S3/S0ix system sleep/wake (`pmset sleep 0`).
-- Sidecar is not properly tuned yet (tracked with [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe)): current iGPU Sidecar paths still stutter/drop frames under continuous window dragging, and the Xe hardware encoder (`XeEncVT`) is not ready on Sidecar yet.
+- `XeEncVT` H.264 hardware encode (`GT1` VDEnc + `XGDR` consumer surface wait) is wired into [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) and works on wired Sidecar; wireless Sidecar still hits brief stutters during sustained fast window drags on the Intel Xe hardware-encode path (unresolved).
 - `Safari` (`com.apple.WebKit.GPU`) HEVC playback still falls back to `VCPHEVC`: `WebKit.GPU` enforces `flags=0x2000(library-validation)` so it cannot load `XeMTLDriver.bundle`, and VideoToolbox resolves `FigRegistry` in the client process (scanning `/System/Library/Video/Plug-Ins` only) and forwards `DecoderID=com.apple.videotoolbox.videodecoder.hevc.vcp` to `VTDecoderXPCService` even though `XeDecVT` is registered inside `VTDecoderXPCService`.
 - Cold-start CLI processes calling `VTDecompressionSessionCreate` before loading Metal fall back to software decoding on the first call (~887-900 ms) because `FigRegistryCopyFilteredItemList` runs before Metal device initialization registers `XeDecVT`; the second and later calls in the same process (~0.4 ms) use `XeDecVT`.
 

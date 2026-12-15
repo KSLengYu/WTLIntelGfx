@@ -151,6 +151,9 @@ public:
 };
 OSDefineMetaClassAndStructors(NVEventMachine, IOAccelEventMachineFast2)
 static void (*gEnableAccel)(const char *why) = nullptr;
+#ifdef NMX_XEGFX
+static bool (*gTryAutoArm)(void) = nullptr;
+#endif
 static int gNvScanout = 0;
 static int gNvAperture = 0;
 #ifdef NMX_XEGFX
@@ -176,7 +179,13 @@ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
     OSDeclareDefaultStructors(NVDisplayMachine)
     NM_TAHOE_FWD(NVDisplayMachine)
 public:
-    bool displayModeWillChange() APPLE_KEXT_OVERRIDE { ALOG("DM displayModeWillChange"); return true; }
+    bool displayModeWillChange() APPLE_KEXT_OVERRIDE {
+        ALOG("DM displayModeWillChange");
+#ifdef NMX_XEGFX
+        if (gTryAutoArm && xegfxAutoEnabled()) (void)gTryAutoArm();
+#endif
+        return true;
+    }
     bool displayModeDidChange() APPLE_KEXT_OVERRIDE {
         ALOG("DM displayModeDidChange -> true");
         if (gEnableAccel) gEnableAccel("displayModeDidChange");
@@ -247,12 +256,15 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 
 #ifdef NMX_XEGFX
 static IOReturn nvXeWsMark(IOExternalMethodArguments *a);   // <wsmark> selector 1 below
+static IOReturn nvXeSurfWait(IOExternalMethodArguments *a); // selector 2 below
+static void nvAccelUpdateWsDrm(bool open);
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
 class IOAccelXeGfxDRMClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelXeGfxDRMClient)
     IOLock   *fLock   = nullptr;
     pid_t     fPid    = 0;
+    bool      fIsWindowServer = false;
     int      *fMinors = nullptr;
     uint32_t  fCount  = 0;
     uint32_t  fCap    = 0;
@@ -312,19 +324,37 @@ public:
         if (!IOUserClient::start(provider)) return false;
         fLock = IOLockAlloc();
         fPid = proc_selfpid();
+        char pn[32] = {};
+        proc_selfname(pn, sizeof(pn));
+        if (strcmp(pn, "WindowServer") == 0) {
+            fIsWindowServer = true;
+            nvAccelUpdateWsDrm(true);
+        }
         return fLock != nullptr;
     }
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (fIsWindowServer) {
+            fIsWindowServer = false;
+            nvAccelUpdateWsDrm(false);
+        }
         closeAllMinors();
         IOUserClient::stop(provider);
     }
     void free() APPLE_KEXT_OVERRIDE {
+        if (fIsWindowServer) {
+            fIsWindowServer = false;
+            nvAccelUpdateWsDrm(false);
+        }
         closeAllMinors();
         if (fMinors) { IOFree(fMinors, fCap * sizeof(int)); fMinors = nullptr; fCap = 0; }
         if (fLock) { IOLockFree(fLock); fLock = nullptr; }
         IOUserClient::free();
     }
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
+        if (fIsWindowServer) {
+            fIsWindowServer = false;
+            nvAccelUpdateWsDrm(false);
+        }
         closeAllMinors();
         terminate();
         return kIOReturnSuccess;
@@ -332,6 +362,7 @@ public:
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
         if (sel == 1) return nvXeWsMark(a);   // <wsmark>
+        if (sel == 2) return nvXeSurfWait(a);
         IOService *res = resident();
         if (!res) return kIOReturnNotAttached;
         if (sel == 0) {
@@ -867,6 +898,14 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) APPLE_KEXT_OVERRIDE {
 #ifdef NMX_XEGFX
+        if (type == 0x58474452u || type == 4) {
+            char pn[32] = {};
+            proc_selfname(pn, sizeof(pn));
+            const bool isWS = (strcmp(pn, "WindowServer") == 0);
+            if ((type == 4 || isWS) && xegfxAutoEnabled() && !fAutoArmStop) {
+                waitAutoBootReady(isWS);
+            }
+        }
         if (type == 0x58474452u) {   // 'XGDR'
             IOService *carrier = nullptr;
             for (unsigned i = 0; i < NV_CARRIERS && !carrier; i++)
@@ -879,13 +918,6 @@ public:
             if (fUcLogged < 40) { fUcLogged++; ALOG("newUserClient('XGDR') -> DRM ioctl client for pid %d", proc_selfpid()); }
             *handler = uc;
             return kIOReturnSuccess;
-        }
-#endif
-#ifdef NMX_XEGFX
-        if (type == 4 && xegfxAutoEnabled() && !fAutoArmed && !fAutoArmStop) {
-            for (int w = 0; w < 25 && !fAutoArmStop && !tryAutoArmNow(); w++) {
-                IOSleep(2);
-            }
         }
 #endif
         if ((type & 0xFFFF0000u) != 0x4E560000u) {
@@ -1023,6 +1055,9 @@ public:
             setProperty("NVAccelSurfaceWait", 1ULL, 32);
             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
+#ifdef NMX_XEGFX
+            gTryAutoArm = &NVAccel::tryAutoArmFromHook;
+#endif
             for (unsigned i = 0; i < NV_CARRIERS; i++) {
                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
                 if (!c) break;
@@ -1194,6 +1229,26 @@ public:
     struct thread_call *fAutoArmCall = nullptr;
     volatile int fAutoArmStop = 0;
     volatile int fAutoArmed = 0;
+    thread_t fAutoArmThread = nullptr;
+    uint32_t xegfxAutoState(void) {
+        if (!fPCI) return 0;
+        OSObject *v = fPCI->copyProperty("xegfx-auto-state");
+        OSNumber *n = OSDynamicCast(OSNumber, v);
+        uint32_t st = n ? n->unsigned32BitValue() : 0;
+        if (v) v->release();
+        return st;
+    }
+    void waitAutoBootReady(bool waitDrmStage) {
+        for (int w = 0; w < 600 && !fAutoArmStop; w++) {
+            uint32_t st = xegfxAutoState();
+            if (st == 3) break;
+            if (st == 2 || !waitDrmStage) {
+                if (tryAutoArmNow() && (st == 2 || !waitDrmStage)) break;
+            }
+            if (st == 0 && w >= 150) break;
+            IOSleep(10);
+        }
+    }
     static bool svcHasChildClass(IOService *svc, const char *cls) {
         if (!svc) return false;
         bool found = false;
@@ -1205,14 +1260,19 @@ public:
         }
         return found;
     }
+    static bool tryAutoArmFromHook(void) {
+        return gAccel ? gAccel->tryAutoArmNow() : false;
+    }
     bool tryAutoArmNow(void) {
         if (fAutoArmStop || fAutoArmed) return fAutoArmed != 0;
+        if (fAutoArmThread == current_thread()) return fAutoArmed != 0;
         if (!fFB || !svcHasChildClass(fFB, "IODisplayConnect") ||
             !svcHasChildClass(fPCI, "AppleGraphicsDeviceControl")) {
             return false;
         }
         if (fRegLock) IOLockLock(fRegLock);
         if (!fAutoArmed && !fAutoArmStop) {
+            fAutoArmThread = current_thread();
             const bool fbOpened = svcHasChildClass(fFB, "IOFramebufferSharedUserClient") ||
                                   svcHasChildClass(fFB, "IOFramebufferUserClient");
             gNvScanout = 1;
@@ -1222,6 +1282,7 @@ public:
             }
             nvAccelSetIopEnabled(this, true);
             fAutoArmed = 1;
+            fAutoArmThread = nullptr;
             ALOG("xegfx=1 auto-boot: armed accelfb=3 + xegfx_iop=1 (fbOpened=%d)", (int)fbOpened);
         }
         if (fRegLock) IOLockUnlock(fRegLock);
@@ -1260,6 +1321,11 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
 {
 #ifdef NMX_XEGFX
     OSIncrementAtomic64(&gCntPipeInit);
+#endif
+#ifdef NMX_XEGFX
+    if (!gNvScanout && NVAccel::gAccel && xegfxAutoEnabled()) {
+        (void)NVAccel::gAccel->tryAutoArmNow();
+    }
 #endif
     if (!gNvScanout) {
         ALOG("NVDisplayPipe::initFramebufferResource(index %u): scanout gate CLOSED -- returning NULL, "
@@ -2357,7 +2423,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
-    if (nh == 0 && head == 4 && a->fPCI) a->fPCI->setProperty("xegfx-iop-live", kOSBooleanTrue);
+    if (head == 4 && a->fPCI && a->fPCI->getProperty("xegfx-iop-live") != kOSBooleanTrue)
+        a->fPCI->setProperty("xegfx-iop-live", kOSBooleanTrue);
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
     for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
         unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
@@ -2392,13 +2459,34 @@ static int nvAccelSetIopEnabled(NVAccel *a, bool on)
     } else {
         gNvIop = 0;
 #ifdef NMX_XEGFX
-        if (a->fPCI) a->fPCI->removeProperty("xegfx-iop-armed");
+        if (a->fPCI) {
+            a->fPCI->removeProperty("xegfx-iop-armed");
+            a->fPCI->removeProperty("xegfx-iop-live");
+        }
 #endif
         a->removeProperty("IOAccelDisplayPipeCapabilities");
         ALOG("iop: debug.xegfx_iop=0 -- capabilities removed, transaction hooks answer as the base class");
     }
     return 0;
 }
+
+#ifdef NMX_XEGFX
+static volatile SInt32 gWsDrmClients = 0;
+static void nvAccelUpdateWsDrm(bool open)
+{
+    NVAccel *a = NVAccel::gAccel;
+    if (open) {
+        if (OSAddAtomic(1, &gWsDrmClients) == 0 && a && a->fPCI) {
+            a->fPCI->setProperty("xegfx-ws-drm-open", kOSBooleanTrue);
+        }
+    } else {
+        if (OSAddAtomic(-1, &gWsDrmClients) == 1 && a && a->fPCI) {
+            a->fPCI->removeProperty("xegfx-ws-drm-open");
+            a->fPCI->removeProperty("xegfx-iop-live");
+        }
+    }
+}
+#endif
 
 static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -2930,6 +3018,13 @@ static IOReturn nvXeWsMark(IOExternalMethodArguments *a)
     if (st == 0 && e.surfaceID && nvSurfIsScanout(e.surfaceID))
         st |= 0x2u;   // bit 1: kernel-confirmed panel scanout surface
     a->scalarOutput[0] = st;
+    return kIOReturnSuccess;
+}
+static IOReturn nvXeSurfWait(IOExternalMethodArguments *a)
+{
+    if (a->scalarInputCount != 1) return kIOReturnBadArgument;
+    unsigned int sid = (unsigned int)a->scalarInput[0];
+    if (sid) nvSurfWaitReady(sid);
     return kIOReturnSuccess;
 }
 #endif

@@ -9,7 +9,9 @@
 
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurface.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -200,12 +202,16 @@ static CFDictionaryRef supported_props_dict(void) {
         CFDictionarySetValue(d, kVTCompressionPropertyKey_MaxKeyFrameInterval, num);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, num);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_ExpectedFrameRate, num);
+        CFDictionarySetValue(d, kVTCompressionPropertyKey_BaseLayerFrameRate, num);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_Quality, num);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_RealTime, bol);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_AllowFrameReordering, bol);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_ProfileLevel, enm);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_H264EntropyMode, enm);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, bol);
+        CFDictionarySetValue(d, CFSTR("EnableLowLatencyRateControl"), bol);
+        CFDictionarySetValue(d, CFSTR("MaxFrameDelayCount"), num);
+        CFDictionarySetValue(d, CFSTR("ReferenceBufferCount"), num);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_ColorPrimaries, enm);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_TransferFunction, enm);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_YCbCrMatrix, enm);
@@ -305,7 +311,19 @@ static void emit_encoded_packet(XeEncInstance *inst, VTEncoderFrameRef frame_ref
         CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
         if (att && CFArrayGetCount(att) > 0) {
             CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
-            CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, is_idr ? kCFBooleanFalse : kCFBooleanTrue);
+            if (is_idr) {
+                CFDictionaryRemoveValue(a, kCMSampleAttachmentKey_NotSync);
+                if (inst->is_hevc && out_len >= 5) {
+                    int ntype = ((uint8_t)buf[4] >> 1) & 0x3f;
+                    CFNumberRef nt = CFNumberCreate(NULL, kCFNumberIntType, &ntype);
+                    if (nt) {
+                        CFDictionarySetValue(a, CFSTR("HEVCSyncSampleNALUnitType"), nt);
+                        CFRelease(nt);
+                    }
+                }
+            } else {
+                CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+            }
             CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, is_idr ? kCFBooleanFalse : kCFBooleanTrue);
         }
     }
@@ -348,6 +366,7 @@ static OSStatus open_vk_locked(XeEncInstance *inst, CVImageBufferRef first_pb) {
         .idr_period = inst->max_key_interval,
         .h264_profile = inst->h264_profile ? inst->h264_profile : 100,
         .h264_cabac = (inst->entropy != 0),
+        .real_time = inst->real_time,
         .full_range = inst->full_range,
         .colour = { inst->colour[0], inst->colour[1], inst->colour[2] },
     };
@@ -381,6 +400,7 @@ static OSStatus open_vk_locked(XeEncInstance *inst, CVImageBufferRef first_pb) {
 }
 
 static void *encode_worker(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     XeEncInstance *inst = (XeEncInstance *)arg;
     pthread_mutex_lock(&inst->lock);
     for (;;) {
@@ -404,6 +424,8 @@ static void *encode_worker(void *arg) {
         bool ok = (open_st == noErr && vk) ? xeenc_vk_encode_frame(vk, qf.img, qf.force_idr, &is_idr, &bs, &bs_sz) : false;
 
         emit_encoded_packet(inst, qf.frame_ref, qf.pts, qf.dur, is_idr, bs, bs_sz, ok ? noErr : kVTVideoEncoderMalfunctionErr);
+        IOSurfaceRef surf = CVPixelBufferGetIOSurface(qf.img);
+        if (surf) IOSurfaceDecrementUseCount(surf);
         CVPixelBufferRelease(qf.img);
 
         pthread_mutex_lock(&inst->lock);
@@ -436,6 +458,8 @@ static OSStatus xe_base_invalidate(CMBaseObjectRef obj) {
     while (inst->qh != inst->qt) {
         XeQueuedFrame qf = inst->q[inst->qh % inst->qcap];
         inst->qh++;
+        IOSurfaceRef surf = CVPixelBufferGetIOSurface(qf.img);
+        if (surf) IOSurfaceDecrementUseCount(surf);
         CVPixelBufferRelease(qf.img);
     }
     if (inst->vk) { xeenc_vk_session_destroy(inst->vk); inst->vk = NULL; }
@@ -483,12 +507,19 @@ static OSStatus xe_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAlloca
         int n = inst->cbr ? inst->bitrate : 0; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
         int n = inst->max_key_interval; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) ||
+               CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate)) {
         int n = inst->fps; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
     } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
         v = CFRetain(inst->real_time ? kCFBooleanTrue : kCFBooleanFalse);
     } else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
         v = CFRetain(kCFBooleanFalse);
+    } else if (CFEqual(key, CFSTR("EnableLowLatencyRateControl"))) {
+        v = CFRetain(kCFBooleanTrue);
+    } else if (CFEqual(key, CFSTR("MaxFrameDelayCount"))) {
+        int n = inst->real_time ? 0 : 1; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
+    } else if (CFEqual(key, CFSTR("ReferenceBufferCount"))) {
+        int n = 1; v = CFNumberCreate(alloc, kCFNumberIntType, &n);
     } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
         if (inst->is_hevc) v = CFRetain(inst->is_10bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel);
         else v = CFRetain(inst->h264_profile == 66 ? kVTProfileLevel_H264_Baseline_AutoLevel :
@@ -530,7 +561,8 @@ static OSStatus xe_base_set_prop(CMBaseObjectRef obj, CFStringRef key, CFTypeRef
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
         int d = num_val(val, 0);
         if (!inst->max_key_interval && d > 0) inst->max_key_interval = d * (inst->fps ? inst->fps : 30);
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) ||
+               CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate)) {
         int fps = num_val(val, 30);
         if (fps > 0) inst->fps = fps;
     } else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) {
@@ -542,8 +574,11 @@ static OSStatus xe_base_set_prop(CMBaseObjectRef obj, CFStringRef key, CFTypeRef
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
         inst->real_time = val && CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val);
-    } else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
-        /* P-only / IP low-latency pipeline */
+    } else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering) ||
+               CFEqual(key, CFSTR("EnableLowLatencyRateControl")) ||
+               CFEqual(key, CFSTR("MaxFrameDelayCount")) ||
+               CFEqual(key, CFSTR("ReferenceBufferCount"))) {
+        /* P-only / IP low-latency pipeline (1 ref frame, depth 1) */
     } else if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) {
         inst->speed_over_quality = val && CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val);
     } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
@@ -620,7 +655,15 @@ static OSStatus xe_enc_encode_frame(VTVideoEncoderRef enc, VTEncoderFrameRef fra
     bool force_idr = false;
     if (props) {
         CFTypeRef k = CFDictionaryGetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame);
-        if (k && CFGetTypeID(k) == CFBooleanGetTypeID() && CFBooleanGetValue(k)) force_idr = true;
+        if (k) {
+            if (CFGetTypeID(k) == CFBooleanGetTypeID()) {
+                force_idr = CFBooleanGetValue((CFBooleanRef)k);
+            } else if (CFGetTypeID(k) == CFNumberGetTypeID()) {
+                int v = 0;
+                CFNumberGetValue((CFNumberRef)k, kCFNumberIntType, &v);
+                force_idr = (v != 0);
+            }
+        }
     }
 
     pthread_mutex_lock(&inst->lock);
@@ -639,6 +682,8 @@ static OSStatus xe_enc_encode_frame(VTVideoEncoderRef enc, VTEncoderFrameRef fra
         inst->qcap = ncap;
     }
     CVPixelBufferRetain(img);
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(img);
+    if (surf) IOSurfaceIncrementUseCount(surf);
     inst->q[inst->qt % inst->qcap] = (XeQueuedFrame){
         .frame_ref = frame_ref, .img = img, .pts = pts, .dur = dur, .force_idr = force_idr,
     };
@@ -646,10 +691,15 @@ static OSStatus xe_enc_encode_frame(VTVideoEncoderRef enc, VTEncoderFrameRef fra
     pthread_cond_broadcast(&inst->cv);
 
     if (inst->real_time) {
-        while (inst->qh < ticket && inst->thread_on) pthread_cond_wait(&inst->cv, &inst->lock);
-        while (inst->inflight > 0 && inst->thread_on) pthread_cond_wait(&inst->cv, &inst->lock);
+        if (getenv("XEENC_SYNC")) {
+            while (inst->qh < ticket && inst->thread_on) pthread_cond_wait(&inst->cv, &inst->lock);
+            while (inst->inflight > 0 && inst->thread_on) pthread_cond_wait(&inst->cv, &inst->lock);
+        } else {
+            /* Keep capture queue shallow (max 1 queued + 1 in-flight) without blocking caller on frame N */
+            while ((inst->qt - inst->qh) > 1 && inst->thread_on) pthread_cond_wait(&inst->cv, &inst->lock);
+        }
     }
-    bool sync = inst->real_time;
+    bool sync = inst->real_time && getenv("XEENC_SYNC");
     pthread_mutex_unlock(&inst->lock);
 
     if (info_out) *info_out = sync ? 0 : kVTEncodeInfo_Asynchronous;

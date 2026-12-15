@@ -225,6 +225,16 @@ xegfx_auto_confirm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
 static IOPCIDevice *xg_find_igpu(void);
 static int xg_run_stage(int s);
 
+static void
+xg_set_auto_state(uint32_t st)
+{
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return;
+	gpu->setProperty("xegfx-auto-state", (unsigned long long)st, 32);
+	gpu->release();
+}
+
 static bool
 xg_igpu_fb_ready(void)
 {
@@ -250,12 +260,13 @@ static void
 xg_auto_boot_worker(thread_call_param_t, thread_call_param_t)
 {
 	gAutoBootActive = 1;
+	xg_set_auto_state(1);
 	/* Wait for the iGPU framebuffer (XeGfxIntelFramebuffer / IONDRVFramebuffer) to finish probe/start
 	 * before moving/reserving the boot surface and starting i915 in stage 4. */
-	for (int i = 0; i < 1500; i++) {
+	for (int i = 0; i < 3000; i++) {
 		if (xg_igpu_fb_ready())
 			break;
-		IOSleep(20);
+		IOSleep(10);
 	}
 	IOLockLock(gStageLock);
 	while (gStage < 7) {
@@ -278,8 +289,12 @@ xg_auto_boot_worker(thread_call_param_t, thread_call_param_t)
 	}
 	IOLockUnlock(gStageLock);
 	gAutoBootActive = 0;
-	if (gStage == 7)
+	if (gStage == 7) {
+		xg_set_auto_state(2);
 		IOLog("XeGfx: xegfx=1 auto-boot reached stage 7\n");
+	} else {
+		xg_set_auto_state(3);
+	}
 }
 
 bool
@@ -294,8 +309,10 @@ XeGfxResident::start(IOService *provider)
 	    !PE_parse_boot_argn("-xegfxoff", &autoOff, sizeof autoOff) &&
 	    !PE_parse_boot_argn("-x", &safeMode, sizeof safeMode)) {
 		if (xg_auto_tripped()) {
+			xg_set_auto_state(3);
 			IOLog("XeGfx: xegfx=1 auto-boot guard tripped (xegfx-auto-starts >= 2); staying idle\n");
 		} else if (gAutoBootCall) {
+			xg_set_auto_state(1);
 			xg_auto_count();
 			if (gAutoClearCall) {
 				uint64_t dl = 0;

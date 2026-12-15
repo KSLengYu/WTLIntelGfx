@@ -8,21 +8,122 @@
 #include "xeenc_vk.h"
 
 #include <vulkan/vulkan.h>
+#include <cpuid.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <math.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Sandboxed daemons (avconferenced) block sysctl hw.memsize; fall back to Mach host_info so ANV finds physical memory. */
+static long xeenc_sysconf(int name) {
+    long v = sysconf(name);
+    if (v > 0 || name != _SC_PHYS_PAGES) return v;
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    host_basic_info_data_t hi;
+    mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
+    if (host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n) != KERN_SUCCESS || !hi.max_mem) return v;
+    long page = getpagesize();
+    return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
+}
+
+static int xeenc_rebind_import(const void *inside, const char *symbol, void *repl) {
+    Dl_info di;
+    if (!dladdr(inside, &di) || !di.dli_fbase) return -1;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+    if (mh->magic != MH_MAGIC_64) return -1;
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct symtab_command *st = NULL;
+    const struct dysymtab_command *dst = NULL;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct load_command *c = (const struct load_command *)lc;
+        if (c->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
+            if (!strcmp(sg->segname, SEG_TEXT)) text = sg;
+            else if (!strcmp(sg->segname, SEG_LINKEDIT)) linkedit = sg;
+        } else if (c->cmd == LC_SYMTAB) st = (const struct symtab_command *)c;
+        else if (c->cmd == LC_DYSYMTAB) dst = (const struct dysymtab_command *)c;
+    }
+    if (!text || !linkedit || !st || !dst || !dst->nindirectsyms) return -1;
+    const intptr_t slide = (intptr_t)mh - (intptr_t)text->vmaddr;
+    const uint8_t *lebase = (const uint8_t *)(slide + linkedit->vmaddr - linkedit->fileoff);
+    const struct nlist_64 *syms = (const struct nlist_64 *)(lebase + st->symoff);
+    const char *strs = (const char *)(lebase + st->stroff);
+    const uint32_t *ind = (const uint32_t *)(lebase + dst->indirectsymoff);
+    int changed = 0;
+    lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct load_command *c = (const struct load_command *)lc;
+        if (c->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
+        if (strncmp(sg->segname, "__DATA", 6)) continue;
+        const struct section_64 *sec = (const struct section_64 *)(sg + 1);
+        for (uint32_t k = 0; k < sg->nsects; k++, sec++) {
+            const uint32_t type = sec->flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+            void **slots = (void **)(slide + sec->addr);
+            for (uint64_t e = 0; e < sec->size / sizeof(void *); e++) {
+                if ((uint64_t)sec->reserved1 + e >= dst->nindirectsyms) break;
+                const uint32_t si = ind[sec->reserved1 + e];
+                if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL ||
+                    (si & INDIRECT_SYMBOL_ABS) || si >= st->nsyms) continue;
+                if (syms[si].n_un.n_strx >= st->strsize) continue;
+                if (strcmp(strs + syms[si].n_un.n_strx, symbol)) continue;
+                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(getpagesize() - 1);
+                if (vm_protect(mach_task_self(), page, getpagesize(), 0,
+                               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+                slots[e] = repl;
+                if (!strcmp(sg->segname, "__DATA_CONST"))
+                    vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ);
+                changed++;
+            }
+        }
+    }
+    return changed;
+}
+
+static bool xeenc_has_clflushopt(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid_max(0, NULL) >= 7) {
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+            cached = (ebx & (1U << 23)) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}
 
 static void xeenc_clflush_range(const void *ptr, size_t len) {
     if (!ptr || !len) return;
     const uint8_t *p = (const uint8_t *)((uintptr_t)ptr & ~(uintptr_t)63);
     const uint8_t *end = (const uint8_t *)ptr + len;
-    while (p < end) {
-        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
-        p += 64;
+    if (xeenc_has_clflushopt()) {
+        __asm__ volatile("sfence" ::: "memory");
+        while (p < end) {
+            __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory");
+            p += 64;
+        }
+        __asm__ volatile("sfence" ::: "memory");
+    } else {
+        while (p < end) {
+            __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+            p += 64;
+        }
+        __asm__ volatile("mfence" ::: "memory");
     }
-    __asm__ volatile("mfence" ::: "memory");
 }
 
 static struct {
@@ -72,6 +173,8 @@ static struct {
     PFN_vkDestroyFence     vkDestroyFence;
     PFN_vkResetFences      vkResetFences;
     PFN_vkWaitForFences    vkWaitForFences;
+    PFN_vkCreateSemaphore  vkCreateSemaphore;
+    PFN_vkDestroySemaphore vkDestroySemaphore;
     PFN_vkQueueSubmit      vkQueueSubmit;
     PFN_vkCreateQueryPool  vkCreateQueryPool;
     PFN_vkDestroyQueryPool vkDestroyQueryPool;
@@ -98,10 +201,20 @@ static uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags req) {
     for (uint32_t i = 0; i < g_vk.mp.memoryTypeCount; i++) {
         if ((bits & (1U << i)) && (g_vk.mp.memoryTypes[i].propertyFlags & req) == req) return i;
     }
-    for (uint32_t i = 0; i < g_vk.mp.memoryTypeCount; i++) {
-        if (bits & (1U << i)) return i;
+    return UINT32_MAX;
+}
+
+static uint32_t pick_host_mem_type(uint32_t bits, VkMemoryPropertyFlags pref, bool *out_cached) {
+    uint32_t idx = find_mem_type(bits, pref);
+    if (idx == UINT32_MAX) {
+        idx = find_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     }
-    return 0;
+    if (idx == UINT32_MAX) {
+        idx = find_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    if (idx == UINT32_MAX) idx = 0;
+    if (out_cached) *out_cached = (g_vk.mp.memoryTypes[idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+    return idx;
 }
 
 bool xeenc_vk_global_init(void) {
@@ -111,17 +224,72 @@ bool xeenc_vk_global_init(void) {
 
     /* Ensure ANV enables video encode if an older ICD was not yet rebuilt with Apple default */
     setenv("ANV_DEBUG", "video-encode", 0);
+    /* Keep GuC SLPC clocks responsive across 60Hz intervals and expose BCS copy engine to avoid RCS contention */
+    setenv("force_guc_low_latency", "true", 0);
+    if (!getenv("XEENC_NO_BCS")) setenv("ANV_QUEUE_OVERRIDE", "b=1", 0);
+
+    /* Sandboxed daemons (e.g. avconferenced) block /tmp and ~/.cache; redirect Mesa runtime/cache to a writable path */
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (!xdg || !*xdg || access(xdg, W_OK | X_OK) != 0) {
+        const char *cands[3] = { getenv("TMPDIR"), "/private/var/tmp/AVConference", "/private/var/tmp" };
+        for (int i = 0; i < 3; i++) {
+            if (cands[i] && *cands[i] && access(cands[i], W_OK | X_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", cands[i], 1);
+                break;
+            }
+        }
+    }
+    if (!getenv("MESA_SHADER_CACHE_DISABLE") && !getenv("XDG_CACHE_HOME")) {
+        const char *scd = getenv("MESA_SHADER_CACHE_DIR");
+        if (!scd || !*scd || access(scd, W_OK | X_OK) != 0) {
+            const char *home = getenv("HOME");
+            char hcache[512];
+            bool cache_ok = false;
+            if (home && *home) {
+                snprintf(hcache, sizeof(hcache), "%s/.cache", home);
+                cache_ok = (access(hcache, W_OK | X_OK) == 0);
+            }
+            if (!cache_ok) {
+                char ucd[1024], dir[1024];
+                const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof(ucd));
+                if (n > 0 && n <= sizeof(ucd) && snprintf(dir, sizeof(dir), "%snvmtl-mesa", ucd) < (int)sizeof(dir)) {
+                    mkdir(dir, 0700);
+                    if (access(dir, W_OK | X_OK) == 0) {
+                        setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+                        cache_ok = true;
+                    }
+                }
+            }
+            if (!cache_ok) setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        }
+    }
 
     const char *icd_path = getenv("XEENC_INTEL_ICD");
     if (!icd_path || !*icd_path) icd_path = "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib";
     g_vk.icd = dlopen(icd_path, RTLD_NOW | RTLD_LOCAL);
-    if (!g_vk.icd) { g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false; }
+    if (!g_vk.icd) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: dlopen(%s) failed: %{public}s", icd_path, dlerror() ?: "?");
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
+    }
 
     g_vk.gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_vk.icd, "vk_icdGetInstanceProcAddr");
-    if (!g_vk.gipa) { g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false; }
+    if (!g_vk.gipa) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: missing vk_icdGetInstanceProcAddr in %{public}s", icd_path);
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
+    }
+    xeenc_rebind_import((const void *)g_vk.gipa, "_sysconf", (void *)xeenc_sysconf);
 
     PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)g_vk.gipa(NULL, "vkCreateInstance");
-    if (!create_inst) { g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false; }
+    if (!create_inst) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: missing vkCreateInstance");
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
+    }
 
     VkApplicationInfo ai = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -132,12 +300,18 @@ bool xeenc_vk_global_init(void) {
         .apiVersion = VK_API_VERSION_1_4,
     };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
-    if (create_inst(&ici, NULL, &g_vk.inst) != VK_SUCCESS || !g_vk.inst) {
-        g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false;
+    VkResult cir = create_inst(&ici, NULL, &g_vk.inst);
+    if (cir != VK_SUCCESS || !g_vk.inst) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: vkCreateInstance failed -> %d", (int)cir);
+        g_vk.inst = VK_NULL_HANDLE;
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
     }
 
 #define GI(name) g_vk.name = (PFN_##name)g_vk.gipa(g_vk.inst, #name)
     PFN_vkEnumeratePhysicalDevices enum_pd = (PFN_vkEnumeratePhysicalDevices)g_vk.gipa(g_vk.inst, "vkEnumeratePhysicalDevices");
+    PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)g_vk.gipa(g_vk.inst, "vkDestroyInstance");
     PFN_vkGetPhysicalDeviceProperties get_props = (PFN_vkGetPhysicalDeviceProperties)g_vk.gipa(g_vk.inst, "vkGetPhysicalDeviceProperties");
     PFN_vkGetPhysicalDeviceMemoryProperties get_mp = (PFN_vkGetPhysicalDeviceMemoryProperties)g_vk.gipa(g_vk.inst, "vkGetPhysicalDeviceMemoryProperties");
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qfp = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)g_vk.gipa(g_vk.inst, "vkGetPhysicalDeviceQueueFamilyProperties");
@@ -148,15 +322,26 @@ bool xeenc_vk_global_init(void) {
 
     uint32_t pd_cnt = 4;
     VkPhysicalDevice pds[4] = {0};
-    if (!enum_pd || enum_pd(g_vk.inst, &pd_cnt, pds) != VK_SUCCESS || pd_cnt == 0) {
-        g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false;
+    VkResult epdr = enum_pd ? enum_pd(g_vk.inst, &pd_cnt, pds) : VK_ERROR_INITIALIZATION_FAILED;
+    if ((epdr != VK_SUCCESS && epdr != VK_INCOMPLETE) || pd_cnt == 0) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: vkEnumeratePhysicalDevices failed -> %d (cnt=%u)", (int)epdr, pd_cnt);
+        if (destroy_inst && g_vk.inst) destroy_inst(g_vk.inst, NULL);
+        g_vk.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
     }
     for (uint32_t i = 0; i < pd_cnt; i++) {
         VkPhysicalDeviceProperties props;
         get_props(pds[i], &props);
         if (props.vendorID == 0x8086) { g_vk.pd = pds[i]; break; }
     }
-    if (!g_vk.pd) { g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false; }
+    if (!g_vk.pd) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: no 0x8086 physical device among %u device(s)", pd_cnt);
+        if (destroy_inst && g_vk.inst) destroy_inst(g_vk.inst, NULL);
+        g_vk.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
+    }
 
     get_mp(g_vk.pd, &g_vk.mp);
 
@@ -168,12 +353,20 @@ bool xeenc_vk_global_init(void) {
 
     g_vk.qf_gfx = UINT32_MAX;
     g_vk.qf_vid = UINT32_MAX;
+    uint32_t qf_xfer = UINT32_MAX;
     for (uint32_t i = 0; i < qcnt; i++) {
-        if (g_vk.qf_gfx == UINT32_MAX && (qfp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) g_vk.qf_gfx = i;
-        if (g_vk.qf_vid == UINT32_MAX && (qfp[i].queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) g_vk.qf_vid = i;
+        VkQueueFlags fl = qfp[i].queueFlags;
+        if (qf_xfer == UINT32_MAX && (fl & VK_QUEUE_TRANSFER_BIT) &&
+            !(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) qf_xfer = i;
+        if (g_vk.qf_gfx == UINT32_MAX && (fl & VK_QUEUE_GRAPHICS_BIT)) g_vk.qf_gfx = i;
+        if (g_vk.qf_vid == UINT32_MAX && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) g_vk.qf_vid = i;
     }
+    if (qf_xfer != UINT32_MAX && !getenv("XEENC_NO_BCS")) g_vk.qf_gfx = qf_xfer;
     if (g_vk.qf_gfx == UINT32_MAX || g_vk.qf_vid == UINT32_MAX) {
-        g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false;
+        os_log(OS_LOG_DEFAULT, "xeencvt: missing required queues (qf_gfx=%u qf_vid=%u)", g_vk.qf_gfx, g_vk.qf_vid);
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
     }
 
     float prio = 1.0f;
@@ -195,8 +388,13 @@ bool xeenc_vk_global_init(void) {
         .enabledExtensionCount = (uint32_t)(sizeof(exts) / sizeof(exts[0])),
         .ppEnabledExtensionNames = exts,
     };
-    if (create_dev(g_vk.pd, &dci, NULL, &g_vk.dev) != VK_SUCCESS || !g_vk.dev) {
-        g_vk.failed = true; pthread_mutex_unlock(&g_vk.init_lock); return false;
+    VkResult cdr = create_dev(g_vk.pd, &dci, NULL, &g_vk.dev);
+    if (cdr != VK_SUCCESS || !g_vk.dev) {
+        os_log(OS_LOG_DEFAULT, "xeencvt: vkCreateDevice failed -> %d (qf_gfx=%u qf_vid=%u)", (int)cdr, g_vk.qf_gfx, g_vk.qf_vid);
+        g_vk.dev = VK_NULL_HANDLE;
+        g_vk.failed = true;
+        pthread_mutex_unlock(&g_vk.init_lock);
+        return false;
     }
 
 #define GD(name) g_vk.name = (PFN_##name)g_vk.gdpa(g_vk.dev, #name)
@@ -210,7 +408,8 @@ bool xeenc_vk_global_init(void) {
     GD(vkCreateImageView); GD(vkDestroyImageView);
     GD(vkCreateCommandPool); GD(vkDestroyCommandPool); GD(vkResetCommandPool); GD(vkAllocateCommandBuffers);
     GD(vkBeginCommandBuffer); GD(vkEndCommandBuffer); GD(vkCmdPipelineBarrier); GD(vkCmdCopyBufferToImage);
-    GD(vkCreateFence); GD(vkDestroyFence); GD(vkResetFences); GD(vkWaitForFences); GD(vkQueueSubmit);
+    GD(vkCreateFence); GD(vkDestroyFence); GD(vkResetFences); GD(vkWaitForFences);
+    GD(vkCreateSemaphore); GD(vkDestroySemaphore); GD(vkQueueSubmit);
     GD(vkCreateQueryPool); GD(vkDestroyQueryPool); GD(vkGetQueryPoolResults);
     GD(vkCreateVideoSessionKHR); GD(vkDestroyVideoSessionKHR);
     GD(vkGetVideoSessionMemoryRequirementsKHR); GD(vkBindVideoSessionMemoryKHR);
@@ -249,31 +448,38 @@ struct XeEncVkSession {
     VkDeviceMemory src_mem;
     VkImageView    src_view;
 
-    VkImage        dpb_img;
-    VkDeviceMemory dpb_mem;
-    VkImageView    dpb_view;
+    VkImage        dpb_img[2];
+    VkDeviceMemory dpb_mem[2];
+    VkImageView    dpb_view[2];
 
     VkBuffer       stg_buf;
     VkDeviceMemory stg_mem;
     void          *stg_map;
     size_t         stg_cap;
+    bool           stg_cached;
 
     VkBuffer       bs_buf;
     VkDeviceMemory bs_mem;
     void          *bs_map;
     size_t         bs_cap;
+    bool           bs_cached;
 
     VkQueryPool     qpool;
     VkCommandPool   gfx_cp;
     VkCommandBuffer gfx_cb;
     VkFence         gfx_fence;
+    VkSemaphore     upload_sem;
 
     VkCommandPool   vid_cp;
     VkCommandBuffer vid_cb;
     VkFence         vid_fence;
 
     bool     dpb_inited;
+    bool     use_aqp;
     bool     rc_dirty;
+    int32_t  rc_last_bitrate;
+    float    aqp_qp;
+    double   aqp_vbv_bits;
     uint64_t frame_idx;
     uint32_t since_idr;
     uint32_t cur_slot;
@@ -300,7 +506,8 @@ static StdVideoH265LevelIdc pick_h265_level(uint32_t w, uint32_t h) {
 }
 
 static bool alloc_host_buf(size_t sz, VkBufferUsageFlags usage, const void *pnext,
-                           VkBuffer *out_b, VkDeviceMemory *out_m, void **out_map) {
+                           VkMemoryPropertyFlags pref_flags,
+                           VkBuffer *out_b, VkDeviceMemory *out_m, void **out_map, bool *out_cached) {
     VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = pnext, .size = sz, .usage = usage };
     if (g_vk.vkCreateBuffer(g_vk.dev, &bci, NULL, out_b) != VK_SUCCESS) return false;
     VkMemoryRequirements mr;
@@ -308,12 +515,34 @@ static bool alloc_host_buf(size_t sz, VkBufferUsageFlags usage, const void *pnex
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = mr.size,
-        .memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        .memoryTypeIndex = pick_host_mem_type(mr.memoryTypeBits, pref_flags, out_cached),
     };
     if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, out_m) != VK_SUCCESS) return false;
     if (g_vk.vkBindBufferMemory(g_vk.dev, *out_b, *out_m, 0) != VK_SUCCESS) return false;
     if (g_vk.vkMapMemory(g_vk.dev, *out_m, 0, sz, 0, out_map) != VK_SUCCESS) return false;
     return true;
+}
+
+static bool xeenc_pick_aqp(const XeEncVkConfig *cfg) {
+    const char *rc = getenv("XEENC_RC");
+    if (rc && strcasecmp(rc, "brc") == 0) return false;
+    if (rc && strcasecmp(rc, "cqp") == 0) return false;
+    if (rc && strcasecmp(rc, "aqp") == 0) return cfg->bitrate > 0;
+    return cfg->real_time && cfg->bitrate > 0;
+}
+
+static float xeenc_init_aqp(const XeEncVkConfig *cfg) {
+    if (cfg->bitrate <= 0) return (float)(cfg->qp > 0 ? cfg->qp : 26);
+    double px = (double)cfg->width * (double)cfg->height;
+    double mbps = (double)cfg->bitrate / 1e6;
+    double norm = (px > 0.0) ? (mbps * (2073600.0 / px)) : mbps;
+    float qp = 28.0f;
+    if (norm >= 18.0) qp = 24.0f;
+    else if (norm >= 12.0) qp = 26.0f;
+    else if (norm >= 7.0) qp = 29.0f;
+    else if (norm >= 3.5) qp = 32.0f;
+    else qp = 35.0f;
+    return qp;
 }
 
 XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
@@ -326,7 +555,9 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
     if (s->cfg.fps <= 0) s->cfg.fps = 30;
     s->coded_w = ((uint32_t)cfg->width + 15U) & ~15U;
     s->coded_h = ((uint32_t)cfg->height + 15U) & ~15U;
-    s->rc_dirty = true;
+    s->use_aqp = xeenc_pick_aqp(cfg);
+    s->aqp_qp = xeenc_init_aqp(cfg);
+    s->rc_dirty = !s->use_aqp;
 
     const void *prof_pnext = NULL;
     if (!cfg->is_hevc) {
@@ -410,19 +641,22 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
     if (mr_cnt && g_vk.vkBindVideoSessionMemoryKHR(g_vk.dev, s->session, mr_cnt, binds) != VK_SUCCESS) goto fail;
 
     bool has_colour = (cfg->colour[0] || cfg->colour[1] || cfg->colour[2]);
-    bool has_vui = cfg->full_range || has_colour;
+    bool has_vui = true;
     if (!cfg->is_hevc) {
         bool crop = (s->coded_w != (uint32_t)cfg->width) || (s->coded_h != (uint32_t)cfg->height);
         StdVideoH264SequenceParameterSetVui vui = {
             .flags = {
-                .video_signal_type_present_flag = has_vui ? 1U : 0U,
+                .video_signal_type_present_flag = (cfg->full_range || has_colour) ? 1U : 0U,
                 .video_full_range_flag = cfg->full_range ? 1U : 0U,
                 .color_description_present_flag = has_colour ? 1U : 0U,
+                .bitstream_restriction_flag = 1U,
             },
             .video_format = 5,
             .colour_primaries = (uint8_t)(cfg->colour[0] ? cfg->colour[0] : 2),
             .transfer_characteristics = (uint8_t)(cfg->colour[1] ? cfg->colour[1] : 2),
             .matrix_coefficients = (uint8_t)(cfg->colour[2] ? cfg->colour[2] : 2),
+            .max_num_reorder_frames = 0U,
+            .max_dec_frame_buffering = 1U,
         };
         StdVideoH264SequenceParameterSet sps = {
             .flags = {
@@ -434,6 +668,8 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
             .profile_idc = s->prof_ext.h264.stdProfileIdc,
             .level_idc = pick_h264_level(s->coded_w, s->coded_h),
             .chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
+            .log2_max_frame_num_minus4 = 4,
+            .log2_max_pic_order_cnt_lsb_minus4 = 4,
             .max_num_ref_frames = 1,
             .pic_width_in_mbs_minus1 = (s->coded_w / 16U) - 1U,
             .pic_height_in_map_units_minus1 = (s->coded_h / 16U) - 1U,
@@ -585,27 +821,33 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
     };
     if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &s->src_view) != VK_SUCCESS) goto fail;
 
-    ici.arrayLayers = 2;
+    ici.arrayLayers = 1;
     ici.usage = VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR;
-    if (g_vk.vkCreateImage(g_vk.dev, &ici, NULL, &s->dpb_img) != VK_SUCCESS) goto fail;
-    g_vk.vkGetImageMemoryRequirements(g_vk.dev, s->dpb_img, &mr);
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, &s->dpb_mem) != VK_SUCCESS) goto fail;
-    if (g_vk.vkBindImageMemory(g_vk.dev, s->dpb_img, s->dpb_mem, 0) != VK_SUCCESS) goto fail;
-    ivci.image = s->dpb_img;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    ivci.subresourceRange.layerCount = 2;
-    if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &s->dpb_view) != VK_SUCCESS) goto fail;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.subresourceRange.layerCount = 1;
+    for (uint32_t i = 0; i < 2; i++) {
+        if (g_vk.vkCreateImage(g_vk.dev, &ici, NULL, &s->dpb_img[i]) != VK_SUCCESS) goto fail;
+        g_vk.vkGetImageMemoryRequirements(g_vk.dev, s->dpb_img[i], &mr);
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, &s->dpb_mem[i]) != VK_SUCCESS) goto fail;
+        if (g_vk.vkBindImageMemory(g_vk.dev, s->dpb_img[i], s->dpb_mem[i], 0) != VK_SUCCESS) goto fail;
+        ivci.image = s->dpb_img[i];
+        if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &s->dpb_view[i]) != VK_SUCCESS) goto fail;
+    }
 
     size_t pxb = cfg->is_10bit ? 2U : 1U;
     s->stg_cap = (size_t)s->coded_w * s->coded_h * 3U / 2U * pxb;
-    if (!alloc_host_buf(s->stg_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, NULL, &s->stg_buf, &s->stg_mem, &s->stg_map)) goto fail;
+    if (!alloc_host_buf(s->stg_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, NULL,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        &s->stg_buf, &s->stg_mem, &s->stg_map, &s->stg_cached)) goto fail;
 
     size_t min_bs = (size_t)s->coded_w * s->coded_h * 2U;
     if (min_bs < 1024U * 1024U) min_bs = 1024U * 1024U;
     s->bs_cap = (min_bs + 4095U) & ~(size_t)4095U;
-    if (!alloc_host_buf(s->bs_cap, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &s->prof_list, &s->bs_buf, &s->bs_mem, &s->bs_map)) goto fail;
+    if (!alloc_host_buf(s->bs_cap, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &s->prof_list,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                        &s->bs_buf, &s->bs_mem, &s->bs_map, &s->bs_cached)) goto fail;
 
     VkQueryPoolVideoEncodeFeedbackCreateInfoKHR qpf = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR,
@@ -634,6 +876,8 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &s->gfx_fence) != VK_SUCCESS) goto fail;
     if (g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &s->vid_fence) != VK_SUCCESS) goto fail;
+    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    if (g_vk.vkCreateSemaphore(g_vk.dev, &sci, NULL, &s->upload_sem) != VK_SUCCESS) goto fail;
 
     return s;
 
@@ -644,6 +888,7 @@ fail:
 
 void xeenc_vk_session_destroy(XeEncVkSession *s) {
     if (!s) return;
+    if (s->upload_sem) g_vk.vkDestroySemaphore(g_vk.dev, s->upload_sem, NULL);
     if (s->vid_fence) g_vk.vkDestroyFence(g_vk.dev, s->vid_fence, NULL);
     if (s->gfx_fence) g_vk.vkDestroyFence(g_vk.dev, s->gfx_fence, NULL);
     if (s->vid_cp) g_vk.vkDestroyCommandPool(g_vk.dev, s->vid_cp, NULL);
@@ -655,9 +900,11 @@ void xeenc_vk_session_destroy(XeEncVkSession *s) {
     if (s->stg_map) g_vk.vkUnmapMemory(g_vk.dev, s->stg_mem);
     if (s->stg_buf) g_vk.vkDestroyBuffer(g_vk.dev, s->stg_buf, NULL);
     if (s->stg_mem) g_vk.vkFreeMemory(g_vk.dev, s->stg_mem, NULL);
-    if (s->dpb_view) g_vk.vkDestroyImageView(g_vk.dev, s->dpb_view, NULL);
-    if (s->dpb_img) g_vk.vkDestroyImage(g_vk.dev, s->dpb_img, NULL);
-    if (s->dpb_mem) g_vk.vkFreeMemory(g_vk.dev, s->dpb_mem, NULL);
+    for (uint32_t i = 0; i < 2; i++) {
+        if (s->dpb_view[i]) g_vk.vkDestroyImageView(g_vk.dev, s->dpb_view[i], NULL);
+        if (s->dpb_img[i]) g_vk.vkDestroyImage(g_vk.dev, s->dpb_img[i], NULL);
+        if (s->dpb_mem[i]) g_vk.vkFreeMemory(g_vk.dev, s->dpb_mem[i], NULL);
+    }
     if (s->src_view) g_vk.vkDestroyImageView(g_vk.dev, s->src_view, NULL);
     if (s->src_img) g_vk.vkDestroyImage(g_vk.dev, s->src_img, NULL);
     if (s->src_mem) g_vk.vkFreeMemory(g_vk.dev, s->src_mem, NULL);
@@ -673,12 +920,18 @@ void xeenc_vk_update_rc(XeEncVkSession *s, int32_t bitrate, int32_t max_bitrate,
     if (!s) return;
     if (qp <= 0) qp = 24;
     if (fps <= 0) fps = 30;
-    if (s->cfg.bitrate != bitrate || s->cfg.max_bitrate != max_bitrate || s->cfg.cbr != cbr || s->cfg.qp != qp || s->cfg.fps != fps) {
-        s->cfg.bitrate = bitrate;
-        s->cfg.max_bitrate = max_bitrate;
-        s->cfg.cbr = cbr;
-        s->cfg.qp = qp;
-        s->cfg.fps = fps;
+    bool mode_changed = (s->cfg.cbr != cbr) || ((s->cfg.bitrate > 0) != (bitrate > 0)) ||
+                        (s->cfg.qp != qp) || (s->cfg.fps != fps);
+    int32_t base_br = s->rc_last_bitrate > 0 ? s->rc_last_bitrate : s->cfg.bitrate;
+    bool br_drop = (base_br > 0 && bitrate > 0 && bitrate < base_br);
+    bool max_drop = (s->cfg.max_bitrate > 0 && max_bitrate > 0 && max_bitrate < s->cfg.max_bitrate);
+    bool br_major_up = (base_br <= 0) ? (bitrate > 0) : (bitrate > base_br && (bitrate - base_br) * 5 >= base_br);
+    s->cfg.bitrate = bitrate;
+    s->cfg.max_bitrate = max_bitrate;
+    s->cfg.cbr = cbr;
+    s->cfg.qp = qp;
+    s->cfg.fps = fps;
+    if (!s->use_aqp && (mode_changed || br_drop || max_drop || br_major_up)) {
         s->rc_dirty = true;
     }
 }
@@ -734,19 +987,42 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
         size_t row_bytes = (size_t)w * pxb;
         size_t pad_bytes = (cw - w) * pxb;
         uint8_t *dy = (uint8_t *)s->stg_map;
-        for (uint32_t r = 0; r < ch; r++) {
-            uint32_t sr = (r < h) ? r : (h - 1U);
-            uint8_t *dst = dy + (size_t)r * cw * pxb;
-            memcpy(dst, src_y + (size_t)sr * sy_stride, row_bytes);
-            if (pad_bytes) memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
-        }
         uint8_t *duv = dy + y_plane_sz;
         uint32_t uv_h = h / 2U, uv_ch = (uint32_t)(ch / 2U);
-        for (uint32_t r = 0; r < uv_ch; r++) {
-            uint32_t sr = (r < uv_h) ? r : (uv_h - 1U);
-            uint8_t *dst = duv + (size_t)r * cw * pxb;
-            memcpy(dst, src_uv + (size_t)sr * suv_stride, row_bytes);
-            if (pad_bytes) memset(dst + row_bytes, 0x80, pad_bytes);
+        if (ch >= 64U) {
+            const size_t bands = 8;
+            dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+            dispatch_apply(bands, dq, ^(size_t band) {
+                uint32_t y0 = (uint32_t)((ch * band) / bands);
+                uint32_t y1 = (uint32_t)((ch * (band + 1)) / bands);
+                for (uint32_t r = y0; r < y1; r++) {
+                    uint32_t sr = (r < h) ? r : (h - 1U);
+                    uint8_t *dst = dy + (size_t)r * cw * pxb;
+                    memcpy(dst, src_y + (size_t)sr * sy_stride, row_bytes);
+                    if (pad_bytes) memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+                }
+                uint32_t u0 = (uint32_t)((uv_ch * band) / bands);
+                uint32_t u1 = (uint32_t)((uv_ch * (band + 1)) / bands);
+                for (uint32_t r = u0; r < u1; r++) {
+                    uint32_t sr = (r < uv_h) ? r : (uv_h - 1U);
+                    uint8_t *dst = duv + (size_t)r * cw * pxb;
+                    memcpy(dst, src_uv + (size_t)sr * suv_stride, row_bytes);
+                    if (pad_bytes) memset(dst + row_bytes, 0x80, pad_bytes);
+                }
+            });
+        } else {
+            for (uint32_t r = 0; r < ch; r++) {
+                uint32_t sr = (r < h) ? r : (h - 1U);
+                uint8_t *dst = dy + (size_t)r * cw * pxb;
+                memcpy(dst, src_y + (size_t)sr * sy_stride, row_bytes);
+                if (pad_bytes) memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+            }
+            for (uint32_t r = 0; r < uv_ch; r++) {
+                uint32_t sr = (r < uv_h) ? r : (uv_h - 1U);
+                uint8_t *dst = duv + (size_t)r * cw * pxb;
+                memcpy(dst, src_uv + (size_t)sr * suv_stride, row_bytes);
+                if (pad_bytes) memset(dst + row_bytes, 0x80, pad_bytes);
+            }
         }
     } else {
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -754,7 +1030,7 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
     }
 
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    xeenc_clflush_range(s->stg_map, s->stg_cap);
+    if (s->stg_cached) xeenc_clflush_range(s->stg_map, s->stg_cap);
     return true;
 }
 
@@ -766,66 +1042,52 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     size_t pxb = s->cfg.is_10bit ? 2U : 1U;
     size_t y_plane_sz = (size_t)s->coded_w * s->coded_h * pxb;
 
-    /* Upload staging -> src_img (+ transition dpb_img on first frame) */
+    /* Upload staging -> src_img on dedicated BCS copy queue, pipelined into vid_cb via upload_sem */
     pthread_mutex_lock(&g_vk.gfx_q_lock);
     g_vk.vkResetCommandPool(g_vk.dev, s->gfx_cp, 0);
-    g_vk.vkResetFences(g_vk.dev, 1, &s->gfx_fence);
     VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     g_vk.vkBeginCommandBuffer(s->gfx_cb, &cbbi);
 
-    VkImageMemoryBarrier bars[2] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = s->src_img,
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = s->dpb_img,
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2 },
-        },
+    VkImageMemoryBarrier bar_src = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = s->src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
     };
-    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                              0, 0, NULL, 0, NULL, s->dpb_inited ? 1U : 2U, bars);
-    s->dpb_inited = true;
+    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1U, &bar_src);
 
     VkBufferImageCopy copies[2] = {
         { .bufferOffset = 0, .imageSubresource = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1 }, .imageExtent = { s->coded_w, s->coded_h, 1 } },
         { .bufferOffset = y_plane_sz, .imageSubresource = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1 }, .imageExtent = { s->coded_w / 2U, s->coded_h / 2U, 1 } },
     };
     g_vk.vkCmdCopyBufferToImage(s->gfx_cb, s->stg_buf, s->src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, copies);
-
-    VkImageMemoryBarrier to_enc = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    VkMemoryBarrier xfer_done = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = s->src_img,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        .dstAccessMask = 0,
     };
-    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                              0, 0, NULL, 0, NULL, 1, &to_enc);
+    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                              0, 1U, &xfer_done, 0, NULL, 0, NULL);
     g_vk.vkEndCommandBuffer(s->gfx_cb);
-    VkSubmitInfo si_g = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->gfx_cb };
-    VkResult gr = g_vk.vkQueueSubmit(g_vk.q_gfx, 1, &si_g, s->gfx_fence);
-    if (gr == VK_SUCCESS) gr = g_vk.vkWaitForFences(g_vk.dev, 1, &s->gfx_fence, VK_TRUE, 3000000000ULL);
+    VkSubmitInfo si_g = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &s->gfx_cb,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &s->upload_sem,
+    };
+    VkResult gr = g_vk.vkQueueSubmit(g_vk.q_gfx, 1, &si_g, VK_NULL_HANDLE);
     pthread_mutex_unlock(&g_vk.gfx_q_lock);
     if (gr != VK_SUCCESS) return false;
 
-    uint32_t idr_per = (uint32_t)(s->cfg.idr_period > 0 ? s->cfg.idr_period : (s->cfg.fps * 2));
+    uint32_t idr_per = (s->cfg.idr_period > 0) ? (uint32_t)s->cfg.idr_period : 0U;
+    uint32_t rc_gop = idr_per;
+    if (rc_gop == 0 || rc_gop > 300U) rc_gop = (uint32_t)(s->cfg.fps > 0 ? s->cfg.fps * 2 : 120);
     bool is_idr = (s->frame_idx == 0) || force_idr || (idr_per > 0 && s->since_idr >= idr_per);
     if (is_idr) {
         s->frame_num = 0;
@@ -840,6 +1102,46 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     g_vk.vkResetCommandPool(g_vk.dev, s->vid_cp, 0);
     g_vk.vkResetFences(g_vk.dev, 1, &s->vid_fence);
     g_vk.vkBeginCommandBuffer(s->vid_cb, &cbbi);
+    VkImageMemoryBarrier to_enc = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = s->src_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    g_vk.vkCmdPipelineBarrier(s->vid_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 0, NULL, 0, NULL, 1U, &to_enc);
+    if (!s->dpb_inited) {
+        VkImageMemoryBarrier bar_dpb[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->dpb_img[0],
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = s->dpb_img[1],
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+        };
+        g_vk.vkCmdPipelineBarrier(s->vid_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  0, 0, NULL, 0, NULL, 2U, bar_dpb);
+        s->dpb_inited = true;
+    }
 
     VkVideoPictureResourceInfoKHR src_res = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
@@ -847,26 +1149,35 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
         .baseArrayLayer = 0, .imageViewBinding = s->src_view,
     };
     VkVideoPictureResourceInfoKHR dpb_res[2] = {
-        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = { s->coded_w, s->coded_h }, .baseArrayLayer = dst_slot, .imageViewBinding = s->dpb_view },
-        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = { s->coded_w, s->coded_h }, .baseArrayLayer = ref_slot, .imageViewBinding = s->dpb_view },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = { s->coded_w, s->coded_h }, .baseArrayLayer = 0, .imageViewBinding = s->dpb_view[dst_slot] },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = { s->coded_w, s->coded_h }, .baseArrayLayer = 0, .imageViewBinding = s->dpb_view[ref_slot] },
     };
 
     VkVideoEncodeRateControlModeFlagBitsKHR rc_mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
-    if (s->cfg.bitrate > 0) {
+    const char *rc_env = getenv("XEENC_RC");
+    bool force_cqp = (rc_env && strcasecmp(rc_env, "cqp") == 0);
+    if (!s->use_aqp && !force_cqp && s->cfg.bitrate > 0) {
         rc_mode = s->cfg.cbr ? VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR : VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+    }
+    int32_t frame_qp = s->cfg.qp;
+    if (s->use_aqp) {
+        int32_t q = (int32_t)lroundf(s->aqp_qp) + (is_idr ? 3 : 0);
+        if (q < 18) q = 18;
+        if (q > 46) q = 46;
+        frame_qp = q;
     }
     uint64_t avg_br = (uint64_t)(s->cfg.bitrate > 0 ? s->cfg.bitrate : 0);
     uint64_t max_br = (uint64_t)(s->cfg.max_bitrate > s->cfg.bitrate ? s->cfg.max_bitrate : (avg_br + avg_br / 4U));
 
     VkVideoEncodeH264RateControlLayerInfoKHR h264_rcl = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_LAYER_INFO_KHR,
-        .useMinQp = VK_TRUE, .minQp = { 10, 10, 10 },
-        .useMaxQp = VK_TRUE, .maxQp = { 51, 51, 51 },
+        .useMinQp = VK_TRUE, .minQp = { 26, 22, 22 },
+        .useMaxQp = VK_TRUE, .maxQp = { 48, 48, 48 },
     };
     VkVideoEncodeH265RateControlLayerInfoKHR h265_rcl = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_RATE_CONTROL_LAYER_INFO_KHR,
-        .useMinQp = VK_TRUE, .minQp = { 10, 10, 10 },
-        .useMaxQp = VK_TRUE, .maxQp = { 51, 51, 51 },
+        .useMinQp = VK_TRUE, .minQp = { 24, 20, 20 },
+        .useMaxQp = VK_TRUE, .maxQp = { 48, 48, 48 },
     };
     VkVideoEncodeRateControlLayerInfoKHR rc_layer = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
@@ -879,12 +1190,12 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     VkVideoEncodeH264RateControlInfoKHR h264_rc = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR,
         .flags = VK_VIDEO_ENCODE_H264_RATE_CONTROL_REGULAR_GOP_BIT_KHR,
-        .gopFrameCount = idr_per, .idrPeriod = idr_per, .temporalLayerCount = 1,
+        .gopFrameCount = rc_gop, .idrPeriod = rc_gop, .temporalLayerCount = 1,
     };
     VkVideoEncodeH265RateControlInfoKHR h265_rc = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_RATE_CONTROL_INFO_KHR,
         .flags = VK_VIDEO_ENCODE_H265_RATE_CONTROL_REGULAR_GOP_BIT_KHR,
-        .gopFrameCount = idr_per, .idrPeriod = idr_per, .subLayerCount = 1,
+        .gopFrameCount = rc_gop, .idrPeriod = rc_gop, .subLayerCount = 1,
     };
     VkVideoEncodeRateControlInfoKHR rc_info = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
@@ -892,6 +1203,8 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
                      ? ((!s->cfg.is_hevc) ? (const void *)&h264_rc : (const void *)&h265_rc)
                      : NULL,
         .rateControlMode = rc_mode,
+        .virtualBufferSizeInMs = (rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) ? 100U : 0U,
+        .initialVirtualBufferSizeInMs = (rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) ? 50U : 0U,
         .layerCount = (rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) ? 1U : 0U,
         .pLayers = (rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) ? &rc_layer : NULL,
     };
@@ -925,9 +1238,13 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
 
     const void *pic_pnext = NULL;
     if (!s->cfg.is_hevc) {
+        uint32_t h264_fn = s->frame_num & 0xFFU;
+        uint32_t prev_h264_fn = (s->frame_num - 1U) & 0xFFU;
+        int32_t h264_poc = s->poc & 0xFF;
+        int32_t prev_h264_poc = (s->poc - 2) & 0xFF;
         st.h264.r_dst = (StdVideoEncodeH264ReferenceInfo){
             .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-            .FrameNum = s->frame_num, .PicOrderCnt = s->poc,
+            .FrameNum = h264_fn, .PicOrderCnt = h264_poc,
         };
         st.h264.d_dst = (VkVideoEncodeH264DpbSlotInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR, .pStdReferenceInfo = &st.h264.r_dst,
@@ -939,7 +1256,7 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
         if (!is_idr) {
             st.h264.r_ref = (StdVideoEncodeH264ReferenceInfo){
                 .primary_pic_type = (s->since_idr == 1) ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-                .FrameNum = (uint32_t)(s->frame_num - 1U), .PicOrderCnt = s->poc - 2,
+                .FrameNum = prev_h264_fn, .PicOrderCnt = prev_h264_poc,
             };
             st.h264.d_ref = (VkVideoEncodeH264DpbSlotInfoKHR){
                 .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR, .pStdReferenceInfo = &st.h264.r_ref,
@@ -956,6 +1273,8 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
             begin_slots[0].slotIndex = -1;
         }
 
+        memset(st.h264.rli.RefPicList0, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(st.h264.rli.RefPicList0));
+        memset(st.h264.rli.RefPicList1, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(st.h264.rli.RefPicList1));
         st.h264.rli.num_ref_idx_l0_active_minus1 = 0;
         st.h264.rli.RefPicList0[0] = (uint8_t)ref_slot;
         st.h264.sh = (StdVideoEncodeH264SliceHeader){
@@ -964,14 +1283,14 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
         };
         st.h264.nalu = (VkVideoEncodeH264NaluSliceInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR,
-            .constantQp = s->cfg.qp, .pStdSliceHeader = &st.h264.sh,
+            .constantQp = frame_qp, .pStdSliceHeader = &st.h264.sh,
         };
         st.h264.sp = (StdVideoEncodeH264PictureInfo){
             .flags = { .IdrPicFlag = is_idr ? 1U : 0U, .is_reference = 1U },
             .seq_parameter_set_id = 0, .pic_parameter_set_id = 0,
             .idr_pic_id = is_idr ? s->idr_id : 0U,
             .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-            .frame_num = s->frame_num, .PicOrderCnt = s->poc,
+            .frame_num = h264_fn, .PicOrderCnt = h264_poc,
             .pRefLists = is_idr ? NULL : &st.h264.rli,
         };
         st.h264.pic = (VkVideoEncodeH264PictureInfoKHR){
@@ -1012,6 +1331,8 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
             begin_slots[0].slotIndex = -1;
         }
 
+        memset(st.h265.rli.RefPicList0, STD_VIDEO_H265_NO_REFERENCE_PICTURE, sizeof(st.h265.rli.RefPicList0));
+        memset(st.h265.rli.RefPicList1, STD_VIDEO_H265_NO_REFERENCE_PICTURE, sizeof(st.h265.rli.RefPicList1));
         st.h265.rli.num_ref_idx_l0_active_minus1 = 0;
         st.h265.rli.RefPicList0[0] = (uint8_t)ref_slot;
         st.h265.ssh = (StdVideoEncodeH265SliceSegmentHeader){
@@ -1021,7 +1342,7 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
         };
         st.h265.nalu = (VkVideoEncodeH265NaluSliceSegmentInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_NALU_SLICE_SEGMENT_INFO_KHR,
-            .constantQp = s->cfg.qp, .pStdSliceSegmentHeader = &st.h265.ssh,
+            .constantQp = frame_qp, .pStdSliceSegmentHeader = &st.h265.ssh,
         };
         st.h265.sp = (StdVideoEncodeH265PictureInfo){
             .flags = {
@@ -1050,12 +1371,22 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     };
     g_vk.vkCmdBeginVideoCodingKHR(s->vid_cb, &vbci);
 
-    if (s->frame_idx == 0 || s->rc_dirty) {
+    if (!s->use_aqp && (s->frame_idx == 0 || s->rc_dirty)) {
         VkVideoCodingControlFlagsKHR cflags = VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
-        if (s->frame_idx == 0) cflags |= VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR;
+        if (s->frame_idx == 0 || (s->rc_dirty && rc_mode != VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR)) {
+            cflags |= VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR;
+        }
         VkVideoCodingControlInfoKHR vcci = {
             .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
             .pNext = &rc_info, .flags = cflags,
+        };
+        g_vk.vkCmdControlVideoCodingKHR(s->vid_cb, &vcci);
+        s->rc_dirty = false;
+        s->rc_last_bitrate = s->cfg.bitrate;
+    } else if (s->use_aqp && s->frame_idx == 0) {
+        VkVideoCodingControlInfoKHR vcci = {
+            .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
+            .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR,
         };
         g_vk.vkCmdControlVideoCodingKHR(s->vid_cb, &vcci);
         s->rc_dirty = false;
@@ -1086,7 +1417,15 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
         return false;
     }
 
-    VkSubmitInfo si_v = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->vid_cb };
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si_v = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &s->upload_sem,
+        .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &s->vid_cb,
+    };
     VkResult vr = g_vk.vkQueueSubmit(g_vk.q_vid, 1, &si_v, s->vid_fence);
     if (vr == VK_SUCCESS) vr = g_vk.vkWaitForFences(g_vk.dev, 1, &s->vid_fence, VK_TRUE, 5000000000ULL);
     if (vr != VK_SUCCESS) {
@@ -1102,7 +1441,33 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     if (qst != VK_SUCCESS || qr[2] == 0 || qr[1] == 0 || qr[0] + qr[1] > s->bs_cap) return false;
 
     const uint8_t *bs_ptr = (const uint8_t *)s->bs_map + qr[0];
-    xeenc_clflush_range(bs_ptr, (size_t)qr[1]);
+    if (s->bs_cached) xeenc_clflush_range(bs_ptr, (size_t)qr[1]);
+
+    if (s->use_aqp) {
+        int32_t eff_br = s->cfg.bitrate;
+        if (s->cfg.max_bitrate > 0 && (eff_br <= 0 || s->cfg.max_bitrate < eff_br)) {
+            eff_br = s->cfg.max_bitrate;
+        }
+        double fps = (s->cfg.fps > 0) ? (double)s->cfg.fps : 60.0;
+        double target_bits = (eff_br > 0) ? ((double)eff_br / fps) : 200000.0;
+        if (target_bits < 16000.0) target_bits = 16000.0;
+        double frame_bits = (double)qr[1] * 8.0;
+        double vbv_cap = target_bits * 6.0;
+        s->aqp_vbv_bits += frame_bits - target_bits;
+        if (s->aqp_vbv_bits < -vbv_cap) s->aqp_vbv_bits = -vbv_cap;
+        if (s->aqp_vbv_bits > vbv_cap * 3.0) s->aqp_vbv_bits = vbv_cap * 3.0;
+
+        float delta = 0.0f;
+        if (frame_bits > target_bits * 2.2) delta = 2.5f;
+        else if (frame_bits > target_bits * 1.35 || s->aqp_vbv_bits > vbv_cap * 0.75) delta = 1.0f;
+        else if (frame_bits > target_bits * 1.12 || s->aqp_vbv_bits > vbv_cap * 0.30) delta = 0.45f;
+        else if (frame_bits < target_bits * 0.70 && s->aqp_vbv_bits < -vbv_cap * 0.25) delta = -0.6f;
+        else if (frame_bits < target_bits * 0.88 && s->aqp_vbv_bits < 0.0) delta = -0.25f;
+
+        s->aqp_qp += delta;
+        if (s->aqp_qp < 18.0f) s->aqp_qp = 18.0f;
+        if (s->aqp_qp > 44.0f) s->aqp_qp = 44.0f;
+    }
 
     if (out_is_idr) *out_is_idr = is_idr;
     if (out_data) *out_data = bs_ptr;

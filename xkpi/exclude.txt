@@ -20,3 +20,7 @@ intel_guc_ads.c                 # MIT; replaced by src/i915/intel_guc_ads.c (ski
 intel_guc_ct.c                  # MIT; replaced by src/i915/intel_guc_ct.c (clflush non-coherent Wa_22016122933 CTB on XNU)
 i915_gem_pages.c                # MIT; replaced by src/i915/i915_gem_pages.c (clflush non-coherent I915_MAP_WC RAM on XNU)
 intel_guc_slpc.c                # MIT; replaced by src/i915/intel_guc_slpc.c (clflush SLPC shared_data reset on non-coherent GT_MEDIA)
+i915_request.c                  # MIT; replaced by src/i915/i915_request.c (pick up xkpi/include/i915_request.h HWSP clflush)
+intel_engine_cs.c               # MIT; replaced by src/i915/intel_engine_cs.c (Wa_22016122933 I915_CACHE_NONE + clflush on GT_MEDIA HWSP)
+intel_timeline.c                # MIT; replaced by src/i915/intel_timeline.c (Wa_22016122933 I915_CACHE_NONE on GT_MEDIA timeline HWSP)
+intel_rc6.c                     # MIT; replaced by src/i915/intel_rc6.c (disable GT_MEDIA RC6/powergating without GSC FW)

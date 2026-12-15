@@ -479,9 +479,9 @@ static bool nvmtl_xedec_register(void)
         if (!h) { nvlog("xedecvt: not loaded (%s)", dlerror()); return; }
         int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeDecVT_Register");
         if (!reg) { nvlog("xedecvt: missing XeDecVT_Register"); return; }
-        int32_t r = reg(1100);
+        int32_t r = reg(1200);
         if (r == 0) registered = true;
-        nvlog("xedecvt: XeDecVT_Register(1100) -> %d", (int)r);
+        nvlog("xedecvt: XeDecVT_Register(1200) -> %d", (int)r);
     });
     return registered;
 }
@@ -490,13 +490,9 @@ static bool nvmtl_xeenc_register(void)
 {
     static dispatch_once_t once;
     static bool registered = false;
-    if (getenv("NVMTL_NO_XEENC") || g_xemtl_sidecar_loaded) return false;
+    if (getenv("NVMTL_NO_XEENC")) return false;
     const char *me = getprogname();
     if (!me || strcmp(me, "WindowServer") == 0) return false;
-    /* Keep Sidecar's own shim/encoder path untouched */
-    if (!getenv("XEENC_ALLOW_SIDECAR") &&
-        (strcmp(me, "avconferenced") == 0 || strcmp(me, "SidecarDisplayAgent") == 0 || strncmp(me, "vcp", 3) == 0))
-        return false;
     dispatch_once(&once, ^{
         io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
         if (!nmx) return;
@@ -519,11 +515,30 @@ static bool nvmtl_xeenc_register(void)
         if (!h) { nvlog("xeencvt: not loaded (%s)", dlerror()); return; }
         int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeEncVT_Register");
         if (!reg) { nvlog("xeencvt: missing XeEncVT_Register"); return; }
-        int32_t r = reg(1050);
+        int32_t r = reg(1200);
         if (r == 0) registered = true;
-        nvlog("xeencvt: XeEncVT_Register(1050) -> %d", (int)r);
+        nvlog("xeencvt: XeEncVT_Register(1200) -> %d", (int)r);
     });
     return registered;
+}
+
+static bool nvmtl_xedec_register(void);
+static bool nvmtl_xeenc_register(void);
+static bool nvmtl_has_nvaccel(void);
+static bool nvmtl_app_wants_dgpu(const char *me);
+static bool nvmtl_prefer_dgpu_video(const char *me)
+{
+    const char *force_xe = getenv("SIDECARFIX_FORCE_XE");
+    if (force_xe && !strcmp(force_xe, "1")) return false;
+    const char *g = getenv("NVMTL_GPU");
+    if (g && *g) {
+        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
+            return false;
+        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
+            return true;
+    }
+    if (!nvmtl_has_nvaccel()) return false;
+    return nvmtl_app_wants_dgpu(me);
 }
 
 static bool nvmtl_gpu_env_allows(uint16_t vendor);
@@ -533,18 +548,23 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
     bool is_dec = nvmtl_is_decode_service(me);
     bool is_enc = nvmtl_is_encode_service(me);
     if ((!is_dec && !is_enc) || getenv("NVMTL_NO_NVDEC")) return;
-    /* Register Intel Xe codecs synchronously before the first VTDecompression/CompressionSessionCreate */
+    const bool prefer_dgpu = nvmtl_prefer_dgpu_video(me);
+    /* Register Intel Xe codecs synchronously only when this process is routed to Intel iGPU. */
     bool sync_xedec = false, sync_xeenc = false;
-    if (nvmtl_gpu_env_allows(0x8086) && !nvmtl_gpu_env_allows(0x10de)) {
-        if (is_dec && dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
+    if (!prefer_dgpu && nvmtl_gpu_env_allows(0x8086)) {
+        if (is_dec && !getenv("NVMTL_PREFER_NVDEC") && dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo"))
             sync_xedec = nvmtl_xedec_register();
-        if (is_enc && dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo"))
+        if (is_enc && !getenv("NVMTL_PREFER_NVENC") && dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo"))
             sync_xeenc = nvmtl_xeenc_register();
     }
     // off the loader's thread: NVIDIA probe and fallback dlopen
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        bool xedec_ok = sync_xedec ? true : (is_dec && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xedec_register() : false);
-        bool xeenc_ok = sync_xeenc ? true : (is_enc && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xeenc_register() : false);
+        bool xedec_ok = sync_xedec ? true : (!prefer_dgpu && is_dec && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xedec_register() : false);
+        bool xeenc_ok = sync_xeenc ? true : (!prefer_dgpu && is_enc && nvmtl_gpu_env_allows(0x8086) ? nvmtl_xeenc_register() : false);
+        if (!prefer_dgpu && (!is_dec || xedec_ok) && (!is_enc || xeenc_ok)) {
+            nvlog("xeencvt/xedecvt: Intel Xe codecs active in %s; skipping NVIDIA probe (keeping dGPU asleep)", me);
+            return;
+        }
         uint32_t dev = 0;
         io_iterator_t it = IO_OBJECT_NULL;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
@@ -567,13 +587,13 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
         nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
-        if (is_dec && (!xedec_ok || getenv("NVMTL_PREFER_NVDEC"))) {
+        if (is_dec && (prefer_dgpu || !xedec_ok || getenv("NVMTL_PREFER_NVDEC"))) {
             nvmtl_nvdec_register();
             nvmtl_nvdec_hevc_register();
         } else if (is_dec) {
             nvlog("xedecvt: decode service skipping NVDEC (Xe Vulkan Video active)");
         }
-        if (is_enc && (!xeenc_ok || getenv("NVMTL_PREFER_NVENC"))) {
+        if (is_enc && (prefer_dgpu || !xeenc_ok || getenv("NVMTL_PREFER_NVENC"))) {
             nvmtl_nvencvt_register();
         } else {
             nvlog("xeencvt: encode service skipping NVENC (Xe VDEnc active)");
@@ -774,6 +794,8 @@ __attribute__((constructor)) static void xemtl_sidecar_shim_autoload(void)
         strcmp(me, "SidecarDisplayAgent") != 0 &&
         strncmp(me, "vcp", 3) != 0)
         return;
+    if (nvmtl_prefer_dgpu_video(me))
+        return;
     const char *force = getenv("SIDECARFIX_FORCE_XE");
     if (!(force && !strcmp(force, "1")) && !nvmtl_gpu_env_allows(0x8086))
         return;
@@ -818,9 +840,29 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
                 nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off");
                 return false;
             }
-            int hv = 1; size_t hn = sizeof hv;
-            if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0 || hv != 0) {
+            int hv = 1, af = 0; size_t hn = sizeof hv, an = sizeof af;
+            if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0) hv = 1;
+            if (sysctlbyname("debug.nvaccelfb", &af, &an, NULL, 0) != 0) af = 0;
+            // On legion-dgpu hotplug, NVAccel::start() registers ~5s before NVRM GSP finishes bringing up
+            // external display heads and sets debug.nvaccelfb=1 (or marks debug.nvaccel_headless=1).
+            // Wait here before touching libvulkan_nouveau so macOS does not permanently cache nil for NVAccel.
+            if (hv == 0 && af == 0) {
+                nvlog("  waiting for NVIDIA display stack (nva_hl=%d, nvaccelfb=%d)...", hv, af);
+                for (int i = 0; i < 240; i++) {
+                    usleep(50000);
+                    if (access("/Library/GPUBundles/nvmtl-ws-off", F_OK) == 0 || !nvmtl_has_nvaccel()) return false;
+                    hn = sizeof hv; an = sizeof af;
+                    if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0) hv = 1;
+                    if (sysctlbyname("debug.nvaccelfb", &af, &an, NULL, 0) != 0) af = 0;
+                    if (hv != 0 || af != 0) break;
+                }
+            }
+            if (hv != 0) {
                 nvlog("  headless NVIDIA GPU: no WindowServer Metal device (nva_hl=%d)", hv);
+                return false;
+            }
+            if (af == 0) {
+                nvlog("  NVIDIA GPU not armed after wait (nvaccelfb=0): no WindowServer Metal device");
                 return false;
             }
         } else {
@@ -924,26 +966,33 @@ static void nvmtl_install_hw_resource_pools(id dev)
         return nil;
     }
     nvmtl_gl_caps_enable();
+    const char *me = getprogname();
+    const bool prefer_dgpu = nvmtl_prefer_dgpu_video(me);
+    bool xedec_ok = false, xeenc_ok = false;
+    if (!prefer_dgpu && nvmtl_gpu_env_allows(0x8086)) {
+        if (!getenv("NVMTL_PREFER_NVDEC"))
+            xedec_ok = nvmtl_xedec_register();
+        if (!getenv("NVMTL_PREFER_NVENC"))
+            xeenc_ok = nvmtl_xeenc_register();
+    }
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
-        nvmtl_nvdec_register();
+        if (prefer_dgpu || !xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
+            nvmtl_nvdec_register();
+            nvmtl_nvdec_hevc_register();
+        }
         nvmtl_nvenc_register();
-        nvmtl_nvdec_hevc_register();
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
-    } else if (nvmtl_vk_vendor() == 0x8086 && !nvmtl_gpu_env_allows(0x10de)) {
-        bool xedec_ok = nvmtl_xedec_register();
-        bool xeenc_ok = nvmtl_xeenc_register();
-        /* Hybrid / Dual-GPU: keep NVENC/NVDEC fallback only if Xe Vulkan Video did not register or override is set. */
-        if (nvmtl_has_nvaccel()) {
-            if (!xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
-                nvmtl_nvdec_register();
-                nvmtl_nvdec_hevc_register();
-            }
-            if (!xeenc_ok || getenv("NVMTL_PREFER_NVENC")) {
-                nvmtl_nvenc_register();
-                nvmtl_nvenc_hevc_register();
-                nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
-            }
+    } else if (nvmtl_vk_vendor() == 0x8086 && nvmtl_has_nvaccel() && nvmtl_gpu_env_allows(0x10de)) {
+        /* Hybrid / Dual-GPU: keep NVENC/NVDEC fallback only if dGPU is preferred, Xe failed, or override is set. */
+        if (prefer_dgpu || !xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
+            nvmtl_nvdec_register();
+            nvmtl_nvdec_hevc_register();
+        }
+        if ((prefer_dgpu || !xeenc_ok || getenv("NVMTL_PREFER_NVENC")) && !g_xemtl_sidecar_loaded) {
+            nvmtl_nvenc_register();
+            nvmtl_nvenc_hevc_register();
+            nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
         }
     }
     SEL il = sel_registerName("initLimits");
