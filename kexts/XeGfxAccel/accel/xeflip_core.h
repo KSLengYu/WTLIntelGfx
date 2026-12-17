@@ -46,6 +46,7 @@ static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 #define XF_PLANE_SIZE(p)	(0x70190u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_SURF(p)	(0x7019cu + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_SURFLIVE(p)	(0x701acu + (xf_u32)(p) * 0x1000u)
+#define XF_PIPE_DSL(p)		(0x70000u + (xf_u32)(p) * 0x1000u)
 #define XF_PIPE_SRCSZ(p)	(0x6001cu + (xf_u32)(p) * 0x1000u)
 #define XF_PIPE_MISC(p)		(0x70030u + (xf_u32)(p) * 0x1000u)
 #define XF_PIPE_MISC_DITHER_EN	(1u << 4)
@@ -53,6 +54,15 @@ static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 #define XF_PLANE_CTL_FMT_XRGB8888	(8u << 23)
 #define XF_PLANE_CTL_FMT_XRGB2101010	(4u << 23)
 #define XF_PLANE_POS(p)		(0x7018cu + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_WM(p, l)	(0x70240u + (xf_u32)(p) * 0x1000u + (xf_u32)(l) * 4u)
+#define XF_PLANE_WM_SAGV(p)	(0x70258u + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_WM_SAGV_TR(p)	(0x7025cu + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_WM_TRANS(p)	(0x70268u + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_BUF_CFG(p)	(0x7027cu + (xf_u32)(p) * 0x1000u)
+#define XF_PLANE_WM_EN		(1u << 31)
+#define XF_PLANE_WM_LINES_SHIFT	14u
+#define XF_PLANE_WM_LINES_MASK	(0x1fffu << 14)
+#define XF_PLANE_WM_BLOCKS_MASK	0x1fffu
 #define XF_PS_WIN_POS(p)	(0x68170u + (xf_u32)(p) * 0x800u)
 #define XF_PS_WIN_SZ(p)		(0x68174u + (xf_u32)(p) * 0x800u)
 #define XF_PS_CTRL(p)		(0x68180u + (xf_u32)(p) * 0x800u)
@@ -96,7 +106,8 @@ struct xf {
 	int placed;
 	xf_u32 panel_w, panel_h, boot_stride, cur_w, cur_h, cur_pitch;
 	xf_u32 boot_ctl, boot_pipe_misc;
-	int scaler_on, cur_10bit;
+	xf_u32 boot_wm[6], boot_wm_sagv, boot_wm_sagv_tr, boot_wm_trans, boot_buf_cfg;
+	int scaler_on, cur_10bit, wm_saved;
 };
 
 /* the kernel sleeps here (IOSleep), the host test advances its fake panel */
@@ -154,8 +165,105 @@ static int xf_pipe_native(volatile xf_u8 *bar, xf_u32 *pw_out, xf_u32 *ph_out, x
 static inline xf_u32 xf_scaler_phase(xf_u32 src, xf_u32 dst)
 {
 	xf_u64 scale = dst ? (((xf_u64)src << 16) / dst) : 0x10000ull;
-	xf_u64 phase = (scale > 0x10000ull) ? ((scale - 0x10000ull) >> 1) : 0ull;
-	return ((xf_u32)((phase >> 16) & 0x1fu) << 16) | ((xf_u32)((phase & 0xffffu) >> 1) << 1);
+	long long phase = -0x8000ll + (long long)(scale >> 1);
+	xf_u32 trip = 0u;
+
+	if (phase < -0x8000ll)
+		phase = -0x8000ll;
+	else if (phase > 0x18000ll)
+		phase = 0x18000ll;
+	if (phase < 0)
+		phase += 0x10000ll;
+	else
+		trip = 1u;	/* PS_PHASE_TRIP */
+	return (((xf_u32)phase >> 2) & (0x7fffu << 1)) | trip;
+}
+
+static inline void xf_evade_vblank(volatile xf_u8 *bar, int p, xf_u32 panel_h)
+{
+	xf_u32 lo, n;
+
+	if (!bar || p < 0 || p >= 4 || panel_h <= 120u)
+		return;
+	lo = panel_h - 80u;
+	for (n = 0; n < 4000u; n++) {
+		if ((xf_rd(bar, XF_PIPE_DSL(p)) & 0x1fffu) < lo)
+			break;
+		if (xf_poll_hook)
+			xf_poll_hook(bar);
+#if defined(__x86_64__)
+		__asm__ volatile("pause");
+#endif
+	}
+}
+
+static void xf_save_boot_wm(struct xf *x)
+{
+	volatile xf_u8 *bar = x->bar;
+	int p = x->pipe, l;
+
+	if (!bar || p < 0 || p >= 4 || x->wm_saved)
+		return;
+	for (l = 0; l < 6; l++)
+		x->boot_wm[l] = xf_rd(bar, XF_PLANE_WM(p, l));
+	x->boot_wm_sagv = xf_rd(bar, XF_PLANE_WM_SAGV(p));
+	x->boot_wm_sagv_tr = xf_rd(bar, XF_PLANE_WM_SAGV_TR(p));
+	x->boot_wm_trans = xf_rd(bar, XF_PLANE_WM_TRANS(p));
+	x->boot_buf_cfg = xf_rd(bar, XF_PLANE_BUF_CFG(p));
+	x->wm_saved = 1;
+}
+
+static void xf_restore_boot_wm(struct xf *x)
+{
+	volatile xf_u8 *bar = x->bar;
+	int p = x->pipe, l;
+
+	if (!bar || p < 0 || p >= 4 || !x->wm_saved)
+		return;
+	for (l = 0; l < 6; l++)
+		xf_wr(bar, XF_PLANE_WM(p, l), x->boot_wm[l]);
+	xf_wr(bar, XF_PLANE_WM_SAGV(p), x->boot_wm_sagv);
+	xf_wr(bar, XF_PLANE_WM_SAGV_TR(p), x->boot_wm_sagv_tr);
+	xf_wr(bar, XF_PLANE_WM_TRANS(p), x->boot_wm_trans);
+}
+
+static void xf_apply_scaler_wm(struct xf *x, xf_u32 src_w, xf_u32 src_h)
+{
+	volatile xf_u8 *bar = x->bar;
+	int p = x->pipe, l;
+	xf_u32 ddb_start, ddb_end, ddb_blocks, blocks, lines, max_blocks;
+	xf_u64 num, den;
+
+	if (!bar || p < 0 || p >= 4 || !x->wm_saved || !x->panel_w || !x->panel_h)
+		return;
+	ddb_start = x->boot_buf_cfg & 0xfffu;
+	ddb_end = (x->boot_buf_cfg >> 16) & 0xfffu;
+	ddb_blocks = (ddb_end >= ddb_start) ? (ddb_end - ddb_start + 1u) : 0u;
+	for (l = 1; l < 6; l++)
+		xf_wr(bar, XF_PLANE_WM(p, l), 0);
+	xf_wr(bar, XF_PLANE_WM_SAGV(p), 0);
+	xf_wr(bar, XF_PLANE_WM_SAGV_TR(p), 0);
+	xf_wr(bar, XF_PLANE_WM_TRANS(p), 0);
+	if (!(x->boot_wm[0] & XF_PLANE_WM_EN))
+		return;
+	blocks = x->boot_wm[0] & XF_PLANE_WM_BLOCKS_MASK;
+	lines = (x->boot_wm[0] & XF_PLANE_WM_LINES_MASK) >> XF_PLANE_WM_LINES_SHIFT;
+	num = (xf_u64)(src_w > x->panel_w ? src_w : x->panel_w) * (xf_u64)(src_h > x->panel_h ? src_h : x->panel_h);
+	den = (xf_u64)x->panel_w * (xf_u64)x->panel_h;
+	blocks = (xf_u32)((blocks * num + den - 1ull) / den) + 4u;
+	max_blocks = (ddb_blocks > 4u) ? (ddb_blocks - 4u) : XF_PLANE_WM_BLOCKS_MASK;
+	if (max_blocks > XF_PLANE_WM_BLOCKS_MASK)
+		max_blocks = XF_PLANE_WM_BLOCKS_MASK;
+	if (blocks > max_blocks)
+		blocks = max_blocks;
+	if (src_h > x->panel_h)
+		lines = (xf_u32)(((xf_u64)lines * src_h + x->panel_h - 1ull) / x->panel_h);
+	lines += 2u;
+	if (lines > 31u)
+		lines = 31u;
+	xf_wr(bar, XF_PLANE_WM(p, 0),
+	      (x->boot_wm[0] & (XF_PLANE_WM_EN | (3u << 29))) |
+	      (lines << XF_PLANE_WM_LINES_SHIFT) | blocks);
 }
 
 static inline int xf_scaler_cdclk_ok(volatile xf_u8 *bar, int p, xf_u32 src_w, xf_u32 src_h, xf_u32 pw, xf_u32 ph)
@@ -350,8 +458,11 @@ static void xf_restore_native_plane(struct xf *x)
 
 	if (!bar || !x->panel_w || !x->panel_h)
 		return;
+	xf_evade_vblank(bar, p, x->panel_h);
 	xf_wr(bar, XF_PS_CTRL(p), 0);
+	xf_wr(bar, XF_PS_WIN_POS(p), 0);
 	xf_wr(bar, XF_PS_WIN_SZ(p), 0);
+	xf_restore_boot_wm(x);
 	xf_apply_plane_fmt(x, 0);
 	xf_wr(bar, XF_PLANE_STRIDE(p), x->boot_stride);
 	xf_wr(bar, XF_PLANE_POS(p), 0);
@@ -382,6 +493,7 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 		x->cur_w = x->panel_w;
 		x->cur_h = x->panel_h;
 		x->cur_pitch = (x->boot_stride & 0x7ffu) * 64u;
+		xf_save_boot_wm(x);
 	}
 	need_scale = (src_w != x->panel_w || src_h != x->panel_h);
 	if (x->front == want && x->cur_w == src_w && x->cur_h == src_h &&
@@ -390,6 +502,11 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 	if (x->cur_10bit != (is10 ? 1 : 0))
 		xf_apply_plane_fmt(x, is10);
 	if (x->cur_w != src_w || x->cur_h != src_h || x->cur_pitch != src_pitch || x->scaler_on != need_scale) {
+		xf_evade_vblank(bar, p, x->panel_h);
+		if (need_scale && (src_w > x->panel_w || src_h > x->panel_h))
+			xf_apply_scaler_wm(x, src_w, src_h);
+		else if (need_scale || x->scaler_on)
+			xf_restore_boot_wm(x);
 		xf_wr(bar, XF_PLANE_STRIDE(p), (x->boot_stride & ~0xfffu) | ((src_pitch / 64u) & 0x7ffu));
 		xf_wr(bar, XF_PLANE_POS(p), 0);
 		xf_wr(bar, XF_PLANE_SIZE(p), ((src_h - 1u) << 16) | (src_w - 1u));
@@ -401,6 +518,7 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 			xf_wr(bar, XF_PS_WIN_SZ(p), (x->panel_w << 16) | x->panel_h);
 		} else if (x->scaler_on) {
 			xf_wr(bar, XF_PS_CTRL(p), 0);
+			xf_wr(bar, XF_PS_WIN_POS(p), 0);
 			xf_wr(bar, XF_PS_WIN_SZ(p), 0);
 		}
 	}

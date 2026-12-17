@@ -4,7 +4,7 @@
 
 面向 Arrow Lake-HX Intel Xe 核显（`8086:7D67`）的纯核显 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（`137618a`）分支，在 Lenovo Legion 5 Pro 2025（内置三星 OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`、运行 `1920x1200` HiDPI、macOS `26.7.3` `25G342`）上实测。
 
-本仓库处于持续优化中，目前为实验版本，Intel Xe 核显硬编路径下的无线随航在持续快速拖窗时仍有偶发卡顿（未解决），部分使用体验尚不完善，实机仅在单台设备验证。`v0.5` 起已移除双屏/混合双显相关脚本与 `LegionHybrid` 代码（另建独立仓库维护），本仓库只保留纯 Intel Xe 核显部分，仅含源码与构建脚本。
+本仓库目前为实验版本，部分使用体验尚不完善，实机仅在单台设备验证。`v0.5` 起已移除双屏/混合双显相关脚本与 `LegionHybrid` 代码（另建独立仓库维护），本仓库只保留纯 Intel Xe 核显部分，仅含源码与构建脚本。
 
 ## 致谢与来源
 
@@ -24,9 +24,11 @@
 - **XeGfxAccel 0.9.20**（`kexts/XeGfxAccel/accel/`）与 **XeGfxAGDC 0.1.2**（`kexts/XeGfxAGDC/`）：
   - 常驻单核显翻页线程（`nvXeFlipAsyncWorkerMain`，`debug.nvaccel_xeflip_async_worker=1`）+ 1 帧异步流水重叠（`debug.nvaccel_xeflip_pipeline=1`）、`XF_PLACE_LO=0x08000000u`，并在 16 线程 SWAR 3:2 缩放核启用 32 行原子动态分块调度（`xfScaleRunChunks`、`movntiq`）。
   - `XF_SLOT_STRIDE` 扩至 40 MiB（`0x02800000u`），加入 10-bit `L10R` 解包路径、扫描输出表面跟踪（`debug.xegfx_scanout_sids`）及睡眠/关机 `nvXeFlipShutdown`。
+  - 接通 `'XGDR'` selector `5`（`nvXeSurfWait` 阻塞等待消费端表面就绪，保留 selector `2` 回退），搭配 **XeEncVT** GT1 RC6/`Wa_22016122933` 修复、沙盒 `_sysconf` 处理及 AQP 降码率 QP 补偿（`6 * log2(old/new)`，高分辨率最小 QP `22.0`、静止下限 `24.5`），解决无线随航连续拖窗抽搐；另在 `xeflip_core.h` 补齐 Display 14 `xf_scaler_phase()` u2.13 + `PS_PHASE_TRIP`、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` VBlank 避让（默认仍为 `0`）。
   - `xegfx=1` 下 `XeGfxAGDC` 自动武装 AGDC+K5，`XeGfxAccel` 通过 `autoArmWork` / `tryAutoArmNow` 自动启用显示管线与 IOP；仅在 `WindowServer` 已打开 framebuffer（`fbOpened`）时才触发 `deliverModeChange()` 以消除开机 `WindowServer` 崩溃，并在首次 `performTransaction` 成功后标记 `xegfx-iop-live`。
 - **XeMTLDriver**（`plugin/`、`build/build_plugin.sh`）：
   - 独立打包 `XeMTLDriver`（`XeMTL*`，`0x8086`），通过 `-Wl,-exported_symbol,"_OBJC_*"` 导出隔离，将每命令缓冲描述符缓存扩至 `NVMTL_SCACHE_CAP=64`、`NVMTL_SCACHE_SLOTS=32`，支持 `{VkCommandPool, VkCommandBuffer}` 复位复用。
+  - 将 Intel 着色器缓存隔离到 `spvcache-xe` 避免与 `NVMTLDriver` 互相驱逐，并在 `WindowServer` 内为 ANV 及延迟加载的 NVK 重绑定 `_getuid` / `_getgid`，使 Mesa 磁盘缓存 `nvmtl-mesa` 在 `ruid=0 / euid=88` 下正常生效。
   - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
   - 修复 macOS 26 `RenderBox` 双颜色附件分层图标透明破洞（`VK_EXT_attachment_feedback_loop_layout` 与克隆管线 AIR 反射保留）、`NVMTLEventSync.m` 跨队列 `submitAhead` 互斥条件变量同步、只读 `_hostRO` 零拷贝、`RGBA16F` / `A8Unorm` 计算重排替身与可重试 `nvmtl_vk_init()`。
 - **XeGfx.kext**（`kext/`、`shim/`、`xkpi/`、`userland/patches/`）：将 `IOResourceMatch` 改为 `IOKit`，支持 `xegfx=1` 内核态早期自动拉起（配合 NVRAM `xegfx-auto-starts >= 2` 回退保护与内核自启动期间跳过 AuxKC 30 秒缺失固件等待），放宽 `fbr_run` 为 `(u64)surf + size > GUC_GGTT_TOP` 修复 Arrow Lake Media GT1 GuC/HuC 地址重叠，为 `xg_i915_exec.c` 补入 GT PM wake 与 `clflush` 并合入 `linux_hrtimer.c`/`linux_idr.c`；同时包含 `'XGDR'` IOKit 节点接口（QuickTime Player 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0% 对比软解 205.9% + 86.1%，退出后 `xegfx_fd` 句柄数归零）。
@@ -35,17 +37,16 @@
 
 测试机：Lenovo Legion 5 Pro 2025（`8086:7D67`，内屏 `1920x1200` HiDPI = `3840x2400 -> 2560x1600`，`debug.nvaccel_xeflip_scaler=0`，`async_worker=1`，`threads=16`）：
 
+- **v0.5**（2026-12-15 缓存与无线随航）：`WindowServer` 开机 CPU 耗时从 `182.80 s` 降到 `76.41 s`（`spvcache-xe`）再到 `42.58 s`（首轮 `nvmtl-mesa` 编译 620 个文件）；热缓存含 `nvmtl-mesa` 1,110 个文件与 `spvcache-xe` 395 个文件 / 6.4 MiB（`0` 次未命中）。无线随航 `tier=xe-h264`（`22 Mbps`、`MaxKeyInt=0`）`CGDS_RATE` 约 `55 fps`，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
 - **v0.5**（`XeGfxAccel 0.9.20` `xeflip_pipeline=1`、`XeGfxIntelFB 0.10.25`）：`drag_bench` `1920x1200` HiDPI 下 `ProMotion 165 Hz`（`hw_hz 165.16-165.70 Hz`）不透明 `159.8-161.9 FPS`、毛玻璃 `163.4 FPS`（`98.2%` 帧间隔稳定 `6.06 ms`）；`120 Hz`（`hw_hz 120.29 Hz`）不透明 `114.3 FPS`；`60 Hz`（1 秒实测 `59.90 Hz`）不透明 `58.0 FPS`、毛玻璃 `59.4 FPS`。
 - **v0.4**（6 个 Tahoe 分层图标相对 Apple M1 Pro）：42/42 采样点像素差在 `+-1/255` 内（10/10 系统应用中心 `1024/1024` 像素 `alpha >= 245`）。
 - **v0.2**（`drag_bench` 8 秒中段 5 秒稳态）：不透明 `161.5 FPS`，毛玻璃 `153.5 FPS`，`drop=0`，`timeouts=0`。
 
 ## 已知限制
 
-- 在 `3840x2400 -> 2560x1600 @ 165 Hz` 下启用 `debug.nvaccel_xeflip_scaler=1` 时，移动窗口会黑屏且字体失真，默认保持 `0`。
-- 桌面上可能随机出现一两条横向噪点带，移动窗口或触发重绘后消失。这是显示通路的瞬态缓存一致性问题，不影响数据与稳定性，正在跟踪修复。
+- `debug.nvaccel_xeflip_scaler=1` 无法在 `3840x2400 -> 2560x1600 @ 165 Hz`（`1920x1200` HiDPI）上启用 Display 14 硬件平面缩放：面板像素时钟为 `743.2 MHz`（`2760 x 1632 @ 165 Hz`，LRR 降频到 `60 Hz` 时仅拉长 `VTOTAL=4488`、像素时钟不变），`1.5 x 1.5 = 2.25x` 缩减需要 `1,672.2 MHz` 吞吐（2 PPC 下要求 `CDCLK >= 836.1 MHz`），超出当前 `CDCLK_CTL` `480.0 MHz`（`2x = 960 MHz`）及 Display 14 硬件上限 `652.8 MHz`（`2x = 1,305.6 MHz`）。因此 `xf_scaler_cdclk_ok()` 会将该分辨率留在 16 线程 CPU SWAR 路径（约 `1.0 ms`/帧）；`xeflip_core.h` 中的 `xf_scaler_phase()`（`PS_PHASE_TRIP`）、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` 避让保留给更小缩放比或低时钟场景，默认仍为 `0`。
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板；不处理双显机器的外接显卡输出与系统 S3/S0ix 睡眠唤醒（`pmset sleep 0`）。
-- `XeEncVT` 核显 H.264 硬编与 `XGDR` 表面同步已接入 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe)，有线随航已可用；无线随航在 Xe 核显硬编端持续快速拖窗时仍有偶发卡顿，未修。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 
