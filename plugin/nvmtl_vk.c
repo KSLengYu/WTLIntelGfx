@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <unistd.h>
@@ -325,6 +326,31 @@ static int nvmtl_rebind_import(const void *inside, const char *symbol, void *rep
         }
     }
     return changed;
+}
+
+static uid_t nvmtl_ws_getuid(void) { return geteuid(); }
+static gid_t nvmtl_ws_getgid(void) { return getegid(); }
+static _Atomic int g_ws_nouveau_rebound;
+
+static void nvmtl_ws_enable_mesa_cache_in_image(const void *inside, const char *label)
+{
+    int ru = nvmtl_rebind_import(inside, "_getuid", (void *)nvmtl_ws_getuid);
+    int rg = nvmtl_rebind_import(inside, "_getgid", (void *)nvmtl_ws_getgid);
+    nvlog("vk: WindowServer Mesa disk cache: rebound _getuid(%d) _getgid(%d) in %s (ruid=%u euid=%u)",
+          ru, rg, label ?: "?", (unsigned)getuid(), (unsigned)geteuid());
+}
+
+static void nvmtl_ws_on_image_add(const struct mach_header *mh, intptr_t slide)
+{
+    (void)slide;
+    if (!mh || atomic_load(&g_ws_nouveau_rebound)) return;
+    Dl_info di;
+    if (!dladdr((const void *)mh, &di) || !di.dli_fname) return;
+    if (strstr(di.dli_fname, "/libvulkan_nouveau.dylib")) {
+        if (atomic_exchange(&g_ws_nouveau_rebound, 1) == 0) {
+            nvmtl_ws_enable_mesa_cache_in_image((const void *)mh, di.dli_fname);
+        }
+    }
 }
 
 INSTANCE_FNS(DECL) DEVICE_FNS(DECL)
@@ -725,6 +751,18 @@ static int nvmtl_vk_initialize(void)
                 nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
                 { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
                   if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
+                if (!getenv("NVMTL_NO_MESA_CACHE_DIR") && !strcmp(getprogname(), "WindowServer") &&
+                    getuid() == 0 && geteuid() != 0) {
+                    const char *mcd = getenv("MESA_SHADER_CACHE_DIR");
+                    if (mcd && *mcd && access(mcd, W_OK) == 0) {
+                        nvmtl_ws_enable_mesa_cache_in_image((const void *)pvkGetInstanceProcAddr, NVMTL_ICD_LIB);
+                        static int ws_dyld_reg;
+                        if (!ws_dyld_reg) {
+                            ws_dyld_reg = 1;
+                            _dyld_register_func_for_add_image(nvmtl_ws_on_image_add);
+                        }
+                    }
+                }
                 if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
                   if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
                 pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");

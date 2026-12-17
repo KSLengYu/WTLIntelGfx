@@ -531,6 +531,18 @@ static bool xeenc_pick_aqp(const XeEncVkConfig *cfg) {
     return cfg->real_time && cfg->bitrate > 0;
 }
 
+static int32_t xeenc_eff_bitrate(int32_t bitrate, int32_t max_bitrate) {
+    int32_t eff = bitrate;
+    if (max_bitrate > 0 && (eff <= 0 || max_bitrate < eff)) eff = max_bitrate;
+    return eff;
+}
+
+static void xeenc_aqp_bounds(uint32_t w, uint32_t h, float *out_min_qp, float *out_idle_floor) {
+    bool hi_res = ((uint64_t)w * (uint64_t)h) > 2100000ULL; /* > 1080p */
+    if (out_min_qp) *out_min_qp = hi_res ? 22.0f : 20.0f;
+    if (out_idle_floor) *out_idle_floor = hi_res ? 24.5f : 22.5f;
+}
+
 static float xeenc_init_aqp(const XeEncVkConfig *cfg) {
     if (cfg->bitrate <= 0) return (float)(cfg->qp > 0 ? cfg->qp : 26);
     double px = (double)cfg->width * (double)cfg->height;
@@ -542,6 +554,9 @@ static float xeenc_init_aqp(const XeEncVkConfig *cfg) {
     else if (norm >= 7.0) qp = 29.0f;
     else if (norm >= 3.5) qp = 32.0f;
     else qp = 35.0f;
+    float idle_floor = 22.5f;
+    xeenc_aqp_bounds((uint32_t)cfg->width, (uint32_t)cfg->height, NULL, &idle_floor);
+    if (qp < idle_floor) qp = idle_floor;
     return qp;
 }
 
@@ -557,6 +572,7 @@ XeEncVkSession *xeenc_vk_session_create(const XeEncVkConfig *cfg,
     s->coded_h = ((uint32_t)cfg->height + 15U) & ~15U;
     s->use_aqp = xeenc_pick_aqp(cfg);
     s->aqp_qp = xeenc_init_aqp(cfg);
+    s->rc_last_bitrate = xeenc_eff_bitrate(cfg->bitrate, cfg->max_bitrate);
     s->rc_dirty = !s->use_aqp;
 
     const void *prof_pnext = NULL;
@@ -920,6 +936,7 @@ void xeenc_vk_update_rc(XeEncVkSession *s, int32_t bitrate, int32_t max_bitrate,
     if (!s) return;
     if (qp <= 0) qp = 24;
     if (fps <= 0) fps = 30;
+    int32_t old_eff = s->rc_last_bitrate > 0 ? s->rc_last_bitrate : xeenc_eff_bitrate(s->cfg.bitrate, s->cfg.max_bitrate);
     bool mode_changed = (s->cfg.cbr != cbr) || ((s->cfg.bitrate > 0) != (bitrate > 0)) ||
                         (s->cfg.qp != qp) || (s->cfg.fps != fps);
     int32_t base_br = s->rc_last_bitrate > 0 ? s->rc_last_bitrate : s->cfg.bitrate;
@@ -931,7 +948,18 @@ void xeenc_vk_update_rc(XeEncVkSession *s, int32_t bitrate, int32_t max_bitrate,
     s->cfg.cbr = cbr;
     s->cfg.qp = qp;
     s->cfg.fps = fps;
-    if (!s->use_aqp && (mode_changed || br_drop || max_drop || br_major_up)) {
+    int32_t new_eff = xeenc_eff_bitrate(bitrate, max_bitrate);
+    if (s->use_aqp) {
+        if (old_eff > 0 && new_eff > 0 && new_eff < old_eff) {
+            float bump = 6.0f * log2f((float)old_eff / (float)new_eff);
+            if (bump < 0.5f) bump = 0.5f;
+            if (bump > 8.0f) bump = 8.0f;
+            s->aqp_qp += bump;
+            if (s->aqp_qp > 44.0f) s->aqp_qp = 44.0f;
+            if (s->aqp_vbv_bits < 0.0) s->aqp_vbv_bits = 0.0;
+        }
+        if (new_eff > 0) s->rc_last_bitrate = new_eff;
+    } else if (mode_changed || br_drop || max_drop || br_major_up) {
         s->rc_dirty = true;
     }
 }
@@ -1161,8 +1189,10 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     }
     int32_t frame_qp = s->cfg.qp;
     if (s->use_aqp) {
-        int32_t q = (int32_t)lroundf(s->aqp_qp) + (is_idr ? 3 : 0);
-        if (q < 18) q = 18;
+        float min_qp = 20.0f;
+        xeenc_aqp_bounds(s->coded_w, s->coded_h, &min_qp, NULL);
+        int32_t q = (int32_t)lroundf(s->aqp_qp) + (is_idr ? 4 : 0);
+        if (q < (int32_t)min_qp) q = (int32_t)min_qp;
         if (q > 46) q = 46;
         frame_qp = q;
     }
@@ -1444,28 +1474,42 @@ bool xeenc_vk_encode_frame(XeEncVkSession *s, CVPixelBufferRef pb, bool force_id
     if (s->bs_cached) xeenc_clflush_range(bs_ptr, (size_t)qr[1]);
 
     if (s->use_aqp) {
-        int32_t eff_br = s->cfg.bitrate;
-        if (s->cfg.max_bitrate > 0 && (eff_br <= 0 || s->cfg.max_bitrate < eff_br)) {
-            eff_br = s->cfg.max_bitrate;
-        }
+        float min_qp = 20.0f, idle_floor = 22.5f;
+        xeenc_aqp_bounds(s->coded_w, s->coded_h, &min_qp, &idle_floor);
+        int32_t eff_br = xeenc_eff_bitrate(s->cfg.bitrate, s->cfg.max_bitrate);
         double fps = (s->cfg.fps > 0) ? (double)s->cfg.fps : 60.0;
         double target_bits = (eff_br > 0) ? ((double)eff_br / fps) : 200000.0;
         if (target_bits < 16000.0) target_bits = 16000.0;
         double frame_bits = (double)qr[1] * 8.0;
-        double vbv_cap = target_bits * 6.0;
+        double vbv_cap = target_bits * 3.0;
+        double credit_floor = -target_bits * 1.5;
         s->aqp_vbv_bits += frame_bits - target_bits;
-        if (s->aqp_vbv_bits < -vbv_cap) s->aqp_vbv_bits = -vbv_cap;
-        if (s->aqp_vbv_bits > vbv_cap * 3.0) s->aqp_vbv_bits = vbv_cap * 3.0;
+        if (s->aqp_vbv_bits < credit_floor) s->aqp_vbv_bits = credit_floor;
+        if (s->aqp_vbv_bits > vbv_cap * 2.0) s->aqp_vbv_bits = vbv_cap * 2.0;
 
         float delta = 0.0f;
-        if (frame_bits > target_bits * 2.2) delta = 2.5f;
-        else if (frame_bits > target_bits * 1.35 || s->aqp_vbv_bits > vbv_cap * 0.75) delta = 1.0f;
-        else if (frame_bits > target_bits * 1.12 || s->aqp_vbv_bits > vbv_cap * 0.30) delta = 0.45f;
-        else if (frame_bits < target_bits * 0.70 && s->aqp_vbv_bits < -vbv_cap * 0.25) delta = -0.6f;
-        else if (frame_bits < target_bits * 0.88 && s->aqp_vbv_bits < 0.0) delta = -0.25f;
+        if (frame_bits > target_bits * 2.5) {
+            delta = 4.5f;
+        } else if (frame_bits > target_bits * 1.65 || s->aqp_vbv_bits > vbv_cap * 0.80) {
+            delta = 2.5f;
+        } else if (frame_bits > target_bits * 1.25 || s->aqp_vbv_bits > vbv_cap * 0.35) {
+            delta = 1.0f;
+        } else if (frame_bits > target_bits * 1.08 || s->aqp_vbv_bits > vbv_cap * 0.15) {
+            delta = 0.4f;
+        } else if (frame_bits < target_bits * 0.25) {
+            /* Static/cursor-only frame: settle back down to idle_floor quickly, but never dive below idle_floor */
+            if (s->aqp_qp > idle_floor) {
+                delta = (s->aqp_qp > idle_floor + 2.0f) ? -1.8f : -0.8f;
+                if (s->aqp_qp + delta < idle_floor) delta = idle_floor - s->aqp_qp;
+            }
+        } else if (frame_bits < target_bits * 0.65 && s->aqp_vbv_bits < 0.0) {
+            delta = -0.8f;
+        } else if (frame_bits < target_bits * 0.85 && s->aqp_vbv_bits <= 0.0) {
+            delta = -0.35f;
+        }
 
         s->aqp_qp += delta;
-        if (s->aqp_qp < 18.0f) s->aqp_qp = 18.0f;
+        if (s->aqp_qp < min_qp) s->aqp_qp = min_qp;
         if (s->aqp_qp > 44.0f) s->aqp_qp = 44.0f;
     }
 

@@ -256,7 +256,7 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 
 #ifdef NMX_XEGFX
 static IOReturn nvXeWsMark(IOExternalMethodArguments *a);   // <wsmark> selector 1 below
-static IOReturn nvXeSurfWait(IOExternalMethodArguments *a); // selector 2 below
+static IOReturn nvXeSurfWait(IOExternalMethodArguments *a); // selector 5 below (fallback sel 2 w/ 0 outputs)
 static void nvAccelUpdateWsDrm(bool open);
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
@@ -362,7 +362,7 @@ public:
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
         if (sel == 1) return nvXeWsMark(a);   // <wsmark>
-        if (sel == 2) return nvXeSurfWait(a);
+        if (sel == 5 || (sel == 2 && a && a->scalarOutputCount == 0)) return nvXeSurfWait(a);
         IOService *res = resident();
         if (!res) return kIOReturnNotAttached;
         if (sel == 0) {

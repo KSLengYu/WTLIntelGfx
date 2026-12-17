@@ -399,17 +399,25 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         nvlog("spvcache: dropped %lu entries / %llu MiB left by earlier drivers (%lu match %s, %lu could not be removed)",
               gone, freed >> 20, kept, gXlateTag, failed);
 }
+#ifdef XEMTL_BUNDLE
+#define NVMTL_SPVCACHE_LEAF @"spvcache-xe"
+#define NVMTL_SPVCACHE_SUB  @"nvmtl/spvcache-xe"
+#else
+#define NVMTL_SPVCACHE_LEAF @"spvcache"
+#define NVMTL_SPVCACHE_SUB  @"nvmtl/spvcache"
+#endif
+
 static NSString *nvmtl_spvcache_dir(void) {
     static NSString *dir; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
-        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
+        NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:NVMTL_SPVCACHE_LEAF];
+        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:NVMTL_SPVCACHE_SUB];
         // <wtl>
         // WindowServer's sandbox allows writes only inside its own named folders (…/C/WindowServer, …/T/WindowServer):
         // both folders above refused it, so it translated every CoreAnimation shader again on each boot (seen on Tahoe).
         NSString *own = nil;
         { char ucd[PATH_MAX]; const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-          if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/spvcache"]; }
+          if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:NVMTL_SPVCACHE_SUB]; }
         if (nvmtl_dir_writable(beside)) { dir = beside; nvlog("spvcache: caching in %s", beside.UTF8String); }   // <wtl>
         else if (nvmtl_dir_writable(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
         // </wtl>
