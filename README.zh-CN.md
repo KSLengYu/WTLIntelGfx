@@ -24,12 +24,12 @@
 - **XeGfxAccel 0.9.20**（`kexts/XeGfxAccel/accel/`）与 **XeGfxAGDC 0.1.2**（`kexts/XeGfxAGDC/`）：
   - 常驻单核显翻页线程（`nvXeFlipAsyncWorkerMain`，`debug.nvaccel_xeflip_async_worker=1`）+ 1 帧异步流水重叠（`debug.nvaccel_xeflip_pipeline=1`）、`XF_PLACE_LO=0x08000000u`，并在 16 线程 SWAR 3:2 缩放核启用 32 行原子动态分块调度（`xfScaleRunChunks`、`movntiq`）。
   - `XF_SLOT_STRIDE` 扩至 40 MiB（`0x02800000u`），加入 10-bit `L10R` 解包路径、扫描输出表面跟踪（`debug.xegfx_scanout_sids`）及睡眠/关机 `nvXeFlipShutdown`。
-  - 接通 `'XGDR'` selector `5`（`nvXeSurfWait` 阻塞等待消费端表面就绪，保留 selector `2` 回退），搭配 **XeEncVT** GT1 RC6/`Wa_22016122933` 修复、沙盒 `_sysconf` 处理及 AQP 降码率 QP 补偿（`6 * log2(old/new)`，高分辨率最小 QP `22.0`、静止下限 `24.5`），解决无线随航连续拖窗抽搐；另在 `xeflip_core.h` 补齐 Display 14 `xf_scaler_phase()` u2.13 + `PS_PHASE_TRIP`、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` VBlank 避让（默认仍为 `0`）。
+  - 接通 `'XGDR'` selector `5`（`nvXeSurfWait` 阻塞等待消费端表面就绪，保留 selector `2` 回退），搭配 **XeEncVT** GT1 RC6/`Wa_22016122933` 修复、沙盒 `_sysconf` 处理及 AQP 降码率 QP 补偿（`6 * log2(old/new)`，高分辨率最小 QP `22.0`、静止下限 `24.5`），缓解无线随航帧同步抖动（快速拖窗卡顿尚未确认完全修复）；另在 `xeflip_core.h` 补齐 Display 14 `xf_scaler_phase()` u2.13 + `PS_PHASE_TRIP`、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` VBlank 避让（默认仍为 `0`）。
   - `xegfx=1` 下 `XeGfxAGDC` 自动武装 AGDC+K5，`XeGfxAccel` 通过 `autoArmWork` / `tryAutoArmNow` 自动启用显示管线与 IOP；仅在 `WindowServer` 已打开 framebuffer（`fbOpened`）时才触发 `deliverModeChange()` 以消除开机 `WindowServer` 崩溃，并在首次 `performTransaction` 成功后标记 `xegfx-iop-live`。
 - **XeMTLDriver**（`plugin/`、`build/build_plugin.sh`）：
   - 独立打包 `XeMTLDriver`（`XeMTL*`，`0x8086`），通过 `-Wl,-exported_symbol,"_OBJC_*"` 导出隔离，将每命令缓冲描述符缓存扩至 `NVMTL_SCACHE_CAP=64`、`NVMTL_SCACHE_SLOTS=32`，支持 `{VkCommandPool, VkCommandBuffer}` 复位复用。
   - 将 Intel 着色器缓存隔离到 `spvcache-xe` 避免与 `NVMTLDriver` 互相驱逐，并在 `WindowServer` 内为 ANV 及延迟加载的 NVK 重绑定 `_getuid` / `_getgid`，使 Mesa 磁盘缓存 `nvmtl-mesa` 在 `ruid=0 / euid=88` 下正常生效。
-  - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
+  - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（SidecarFix-Xe 注入库，区别于 `libxeencvt.dylib`；供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
   - 修复 macOS 26 `RenderBox` 双颜色附件分层图标透明破洞（`VK_EXT_attachment_feedback_loop_layout` 与克隆管线 AIR 反射保留）、`NVMTLEventSync.m` 跨队列 `submitAhead` 互斥条件变量同步、只读 `_hostRO` 零拷贝、`RGBA16F` / `A8Unorm` 计算重排替身与可重试 `nvmtl_vk_init()`。
 - **XeGfx.kext**（`kext/`、`shim/`、`xkpi/`、`userland/patches/`）：将 `IOResourceMatch` 改为 `IOKit`，支持 `xegfx=1` 内核态早期自动拉起（配合 NVRAM `xegfx-auto-starts >= 2` 回退保护与内核自启动期间跳过 AuxKC 30 秒缺失固件等待），放宽 `fbr_run` 为 `(u64)surf + size > GUC_GGTT_TOP` 修复 Arrow Lake Media GT1 GuC/HuC 地址重叠，为 `xg_i915_exec.c` 补入 GT PM wake 与 `clflush` 并合入 `linux_hrtimer.c`/`linux_idr.c`；同时包含 `'XGDR'` IOKit 节点接口（QuickTime Player 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0% 对比软解 205.9% + 86.1%，退出后 `xegfx_fd` 句柄数归零）。
 - **xg_display_s3.c** 与 `xg_mem.c`（`shim/src/xnu/xg_kext.cpp`、`shim/src/fbsd/xg_mem.c`、`kexts/XeGfxIntelFB/intelfb.cpp`、`kexts/XeGfxAccel/accel/`）：在 `xeintelfbsleep=1` 下，`XeGfxResident` 接入 `GFX0` 电源树并在睡眠期间门控 ioctl，唤醒时执行 `i915_pm_ops` 恢复、PCI Memory/BusMaster 重启与 Display 14 内置 eDP 1.4 OLED 冷启动（`CDCLK`、`C10 PHY`、无 DSC 的 `DPCD 0x115` 链路训练、4000 条 GOP GGTT PTE 恢复、Plane 1A/Cursor DDB 与水位、Intel TCON 背光）；`XeGfxIntelFB` 在睡眠期屏蔽光标与 VBL 并在醒后 250 ms 重写 3 槽光标 PTE 与 AUX 背光，`XeGfxAccel` 在醒后 1000 ms 重武装 `xeflip` 并新增只读 `debug.xegfx_c10_vdr`。`xg_mem.c` 将 `xg_nw` 原子预留池扩至 `4096`/`1024`、加双检补池循环，且仅把真正不可抢占/原子态的 `M_NOWAIT` 分配送入预留池（可睡眠上下文直走 `IOMalloc`），将 `debug.xegfx_mem` `misses` 从 5 分钟 `9781` 次降到 3 轮 S3 `0` 次。
@@ -53,9 +53,16 @@
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板，不处理双显机器的外接显卡输出；ACPI S3 睡眠唤醒需加 `xeintelfbsleep=1` 且仅在 `ATNA60HS01-0` Display 14 无 DSC eDP 1.4 面板实测，不支持 S0ix 待机。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
+- 不支持 HDR 输出（DPCD `0x340`-`0x357` 仅用于内置 OLED 的 SDR 亮度调节）。
+- 无线随航快速拖动窗口仍可能卡顿，尚未确认完全修复。
 
 ## 许可证
 
-`kexts/XeGfxIntelFB/`、`shim/` 和 `build/` 适用 BSD 2-Clause（见 `NOTICE`）。`plugin/` 与 `kexts/XeGfxAccel/` 适用 PolyForm Noncommercial 1.0.0（见 `licenses/PolyForm-Noncommercial-1.0.0.md`）。仓库仅含源码与构建脚本，不附带编译好的 `.kext` 或 Mach-O 二进制文件。
+按目录分协议（完整表格见 [NOTICE](NOTICE)）：
+- `kexts/XeGfxIntelFB/`、`shim/`、`kext/`、`harness/`、`tools/`、`docs/`、`userland/` 脚本与 `build/`：BSD 2-Clause（`LICENSE`）。
+- `plugin/`（不含 `plugin/xedecvt/` 与 `plugin/xeencvt/`）、`kexts/XeGfxAccel/`、`kexts/XeGfxAGDC/` 与 `kexts/NMIntelFB/`：PolyForm Noncommercial 1.0.0（`licenses/PolyForm-Noncommercial-1.0.0.md`）。
+- `plugin/xedecvt/` 与 `plugin/xeencvt/`（`KSLengYu` 编写）：`MIT OR BSD-2-Clause` 双协议（`licenses/MIT.txt`）。
+- `translator/`：LGPL-3.0（`translator/LICENSE`）。
+- 仓库仅含源码与构建脚本，不附带编译好的 `.kext` 或 Mach-O 二进制文件。
 
 完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
