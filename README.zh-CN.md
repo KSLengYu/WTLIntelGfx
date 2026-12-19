@@ -41,8 +41,10 @@
 - **v0.5**（2026-12-18 `xeintelfbsleep=1` ACPI S3）：Display 14 eDP OLED 冷恢复完成（`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`），`exec=6/6`，连续 3 轮 S3 `WindowServer` 存活，`debug.xegfx_mem` `misses=0`（修复前 5 分钟 `9781`），`xegfx_surface_gpu_timeouts=0`。
 - **v0.5**（2026-12-15 缓存与无线随航）：`WindowServer` 开机 CPU 耗时从 `182.80 s` 降到 `76.41 s`（`spvcache-xe`）再到 `42.58 s`（首轮 `nvmtl-mesa` 编译 620 个文件）；热缓存含 `nvmtl-mesa` 1,110 个文件与 `spvcache-xe` 395 个文件 / 6.4 MiB（`0` 次未命中）。无线随航 `tier=xe-h264`（`22 Mbps`、`MaxKeyInt=0`）`CGDS_RATE` 约 `55 fps`，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
 - **v0.5**（`XeGfxAccel 0.9.20` `xeflip_pipeline=1`、`XeGfxIntelFB 0.10.25`）：`drag_bench` `1920x1200` HiDPI 下 `ProMotion 165 Hz`（`hw_hz 165.16-165.70 Hz`）不透明 `159.8-161.9 FPS`、毛玻璃 `163.4 FPS`（`98.2%` 帧间隔稳定 `6.06 ms`）；`120 Hz`（`hw_hz 120.29 Hz`）不透明 `114.3 FPS`；`60 Hz`（1 秒实测 `59.90 Hz`）不透明 `58.0 FPS`、毛玻璃 `59.4 FPS`。
+- **v0.5**（`XeGfxIntelFB 0.10.25`）：硬件光标遥测 `slots=3 ok=34 dec=1 live=fef80000 base=fef80000 sync=2 vbl_dsl=17 hw_hz=16548`，内置 OLED 上未再出现光标分裂或摇一摇缩小残影。
 - **v0.4**（6 个 Tahoe 分层图标相对 Apple M1 Pro）：42/42 采样点像素差在 `+-1/255` 内（10/10 系统应用中心 `1024/1024` 像素 `alpha >= 245`）。
 - **v0.2**（`drag_bench` 8 秒中段 5 秒稳态）：不透明 `161.5 FPS`，毛玻璃 `153.5 FPS`，`drop=0`，`timeouts=0`。
+- **v0.1**（`drag_bench` 3 秒空载）：`async_worker=1` 不透明 `104.5 FPS`（`314` 次翻页）对比 `async_worker=0` 的 `82.9 FPS`（`249` 次翻页，`+26%`）；毛玻璃 `88.9 FPS`（`267` 次翻页）。
 
 ## 已知限制
 
