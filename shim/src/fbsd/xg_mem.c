@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/proc.h>
 #include <sys/malloc.h>
 #include <vm/vm.h>
 #include <vm/uma.h>
@@ -29,8 +30,8 @@ size_t malloc_usable_size(const void *addr);
  * classes up from a context that may sleep.
  */
 #define XG_NW_CLASSES	7		/* 64 .. 4096 bytes including the header */
-#define XG_NW_CAP	512
-#define XG_NW_LOW	128
+#define XG_NW_CAP	4096
+#define XG_NW_LOW	1024
 struct xg_nw_class {
 	volatile u_int	lock;
 	int		count;
@@ -76,31 +77,42 @@ xg_nw_unlock(struct xg_nw_class *k)
 static void
 xg_nw_refill(void *p0, void *p1)
 {
-	for (int c = 0; c < XG_NW_CLASSES; c++) {
-		struct xg_nw_class *k = &xg_nw[c];
+	for (;;) {
+		for (int c = 0; c < XG_NW_CLASSES; c++) {
+			struct xg_nw_class *k = &xg_nw[c];
 
-		for (;;) {
-			void *b;
+			for (;;) {
+				void *b;
 
-			xg_nw_lock(k);
-			if (k->count >= XG_NW_CAP / 2) {
+				xg_nw_lock(k);
+				if (k->count >= XG_NW_CAP / 2) {
+					xg_nw_unlock(k);
+					break;
+				}
 				xg_nw_unlock(k);
-				break;
+				if ((b = IOMalloc(xg_nw_size(c))) == NULL)
+					break;
+				xg_nw_lock(k);
+				if (k->count < XG_NW_CAP) {
+					k->items[k->count++] = b;
+					b = NULL;
+				}
+				xg_nw_unlock(k);
+				if (b != NULL)
+					IOFree(b, xg_nw_size(c));
 			}
-			xg_nw_unlock(k);
-			if ((b = IOMalloc(xg_nw_size(c))) == NULL)
-				break;
-			xg_nw_lock(k);
-			if (k->count < XG_NW_CAP) {
-				k->items[k->count++] = b;
-				b = NULL;
-			}
-			xg_nw_unlock(k);
-			if (b != NULL)
-				IOFree(b, xg_nw_size(c));
 		}
+		atomic_store_rel_int(&xg_nw_pending, 0);
+		bool need_more = false;
+		for (int c = 0; c < XG_NW_CLASSES; c++) {
+			if (xg_nw[c].count < XG_NW_LOW) {
+				need_more = true;
+				break;
+			}
+		}
+		if (!need_more || !atomic_cmpset_int(&xg_nw_pending, 0, 1))
+			break;
 	}
-	atomic_store_rel_int(&xg_nw_pending, 0);
 }
 
 static void
@@ -180,23 +192,36 @@ void *
 
 	if (size > SIZE_MAX - XG_HDR)
 		return (NULL);
-	if ((flags & M_NOWAIT) && atomic_load_acq_int(&xg_nw_state) == 2 &&
-	    (h = xg_nw_take(size + XG_HDR)) != NULL) {
-		if (flags & M_ZERO)
-			memset(h, 0, size + XG_HDR);
-		h->pool = (uint32_t)xg_nw_class_of(size + XG_HDR) + 1;
-	} else {
-		if ((flags & M_NOWAIT) == 0 && xg_nw_state == 0)
-			xg_nw_start();
-		/* still IOMalloc for M_NOWAIT before the reserve exists and above 4 KiB */
-		h = (flags & M_ZERO) ? IOMallocZero(size + XG_HDR) : IOMalloc(size + XG_HDR);
-		if (h == NULL) {
-			if (flags & M_WAITOK)
-				panic("xegfx: malloc(%zu, %s) failed with M_WAITOK", size, type ? type->ks_shortdesc : "?");
-			return (NULL);
+	if (flags & M_NOWAIT) {
+		bool atomic_ctx = !ml_get_interrupts_enabled() || ml_at_interrupt_context();
+		if (!atomic_ctx) {
+			struct thread *td = curthread;
+			atomic_ctx = (td->td_critnest != 0 || td->td_md.md_spinlock_count != 0);
 		}
-		h->pool = 0;
+		if (atomic_ctx) {
+			int nw_c = (atomic_load_acq_int(&xg_nw_state) == 2) ?
+			    xg_nw_class_of(size + XG_HDR) : -1;
+			if (nw_c < 0 || (h = xg_nw_take(size + XG_HDR)) == NULL)
+				return (NULL);
+			if (flags & M_ZERO)
+				memset(h, 0, size + XG_HDR);
+			h->pool = (uint32_t)nw_c + 1;
+			h->size = size;
+			h->magic = XG_MAGIC;
+			return ((char *)h + XG_HDR);
+		}
 	}
+	if (xg_nw_state == 0)
+		xg_nw_start();
+	/* sleepable context (M_WAITOK, or M_NOWAIT outside spinlocks/crit sections): use IOMalloc directly
+	 * so non-atomic bursts never drain the spinlock reserve */
+	h = (flags & M_ZERO) ? IOMallocZero(size + XG_HDR) : IOMalloc(size + XG_HDR);
+	if (h == NULL) {
+		if (flags & M_WAITOK)
+			panic("xegfx: malloc(%zu, %s) failed with M_WAITOK", size, type ? type->ks_shortdesc : "?");
+		return (NULL);
+	}
+	h->pool = 0;
 	h->size = size;
 	h->magic = XG_MAGIC;
 	return ((char *)h + XG_HDR);

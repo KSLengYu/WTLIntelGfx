@@ -50,6 +50,13 @@ void xg_i915_map_init(void);
 int xg_i915_store(struct xg_i915_store *sd, int timeout_ms);
 /* keep i915 off the GGTT range the boot surface scans out of (Hybrid, display disabled); 0 or a negative errno */
 int xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size);
+/* ACPI S3 suspend/resume via i915_pm_ops (prepare/suspend/suspend_late and resume_early/resume/complete) */
+int xg_i915_pm_suspend(void);
+int xg_i915_pm_resume(void);
+/* Display 14 internal eDP S3 snapshot/suspend/resume (xkpi/src/i915/xg_display_s3.c) */
+int xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size);
+void xg_i915_display_s3_suspend(void);
+int xg_i915_display_s3_resume(void);
 
 #ifdef __cplusplus
 }

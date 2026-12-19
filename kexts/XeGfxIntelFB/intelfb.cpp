@@ -17,6 +17,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 
 #define XIFBLOG(fmt, ...) IOLog("XeGfxIntelFB: " fmt "\n", ##__VA_ARGS__)
 
@@ -529,6 +532,11 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
     struct XifbMode { IODisplayModeID id; uint32_t w, h, hz16; uint16_t vtot, vblankExt; };
     bool fHiDpiOn = false, fHasEdidT = false;
+    bool fAllowSleep = false;
+    IONotifier *fPmNote = nullptr;
+    thread_call_t fWakeCall = nullptr;
+    volatile bool fInSystemSleep = false;
+    int fWakeBlLevel = -1;
     IODisplayModeID fBootMode = 0, fCurMode = 0;
     IOIndex fBootDepth = 0, fCurDepth = 0;
     uint32_t fNativeW = 0, fNativeH = 0, fCurW = 0, fCurH = 0, fCurHz16 = 0;
@@ -685,12 +693,12 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     void waitFrame() { uint32_t a = rd(0x70040); for (int i = 0; i < 50 && rd(0x70040) == a; i++) IODelay(500); }
     // our PTEs, rewritten when anything else changed them; PAT index 2 (uncached) like i915 gives scanout on MTL
-    void curPtes(uint32_t slot) {
+    void curPtes(uint32_t slot, bool force = false) {
         const uint32_t ggtt = curGgttFor(slot);
         volatile uint64_t *g = (volatile uint64_t *)((volatile uint8_t *)fR + XIFB_GSM) + (ggtt >> 12);
-        bool chg = false;
-        for (unsigned i = 0; i < kCurPages; i++) if (g[i] != fCurPte[slot][i]) { g[i] = fCurPte[slot][i]; chg = true; }
-        if (chg) { wr(0x101008, 1); (void)rd(0x101008); }
+        bool chg = force;
+        for (unsigned i = 0; i < kCurPages; i++) if (force || g[i] != fCurPte[slot][i]) { g[i] = fCurPte[slot][i]; chg = true; }
+        if (chg) { wr(0x101008, 1); (void)rd(0x101008); wr(0xcee8, 1); }
     }
     bool allocCurSlot(unsigned slot, size_t bytes) {
         fCurMem[slot] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x7ffffff000ull);
@@ -770,7 +778,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         fCurDdb = true;
     }
     void curRegs(SInt32 x, SInt32 y, bool on) {
-        if (fPanelBlank) on = false;
+        if (fPanelBlank || fInSystemSleep) on = false;
         if (fHiDpiOn && fCurW && fCurH && (fCurW != fNativeW || fCurH != fNativeH)) {
             const int64_t xn = (int64_t)x * (int64_t)fNativeW;
             const int64_t yn = (int64_t)y * (int64_t)fNativeH;
@@ -947,8 +955,31 @@ public:
         static unsigned nr;
         if (++nr <= 16) XIFBLOG("hw cursor rescaled: %ux%u -> %ux%u (mode %ux%u, scale=%d, slot=%u)", sw, sh, dw, dh, fCurW, fCurH, gCurScale, nextSlot);
     }
+    bool pciMmioAccessible(uint16_t *outVid = nullptr, uint16_t *outCmd = nullptr) {
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider());
+        uint16_t vid = pci ? pci->configRead16(kIOPCIConfigVendorID) : 0;
+        uint16_t cmd = pci ? pci->configRead16(kIOPCIConfigCommand) : 0;
+        if (outVid) *outVid = vid;
+        if (outCmd) *outCmd = cmd;
+        return fR && vid != 0u && vid != 0xffffu && (cmd & kIOPCICommandMemorySpace);
+    }
+    void logDisplayRegs(const char *tag) {
+        uint16_t vid = 0, cmd = 0;
+        if (!pciMmioAccessible(&vid, &cmd)) {
+            XIFBLOG("s3-diag[%s]: vid=0x%04x cmd=0x%04x (MMIO unavailable)", tag, vid, cmd);
+            return;
+        }
+        XIFBLOG("s3-diag[%s]: vid=0x%04x cmd=0x%04x cdclk=%08x pwc=%08x tconf=%08x vtot=%08x pctl=%08x psurf=%08x dsl=%08x ppst=%08x",
+                tag, vid, cmd, rd(0x46000), rd(0x45404), rd(0x70008), rd(0x6000c),
+                rd(XIFB_P1_CTL), rd(XIFB_P1_SURF), rd(0x70000), rd(0xc7200));
+    }
     void setPanelBlank(bool blank) {
         if (!fR) return;
+        if (fAllowSleep && !pciMmioAccessible()) {
+            XIFBLOG("setPanelBlank(%d) skipped: PCI MMIO unavailable", (int)blank);
+            fPanelBlank = blank; gPanelBlank = blank ? 1 : 0;
+            return;
+        }
         if (fBlankLock) IOLockLock(fBlankLock);
         if (blank == fPanelBlank) { if (fBlankLock) IOLockUnlock(fBlankLock); return; }
         if (blank) {
@@ -1190,7 +1221,88 @@ public:
                 XIFBLOG("HiDPI scaler ready: native %ux%u (boot mode %d), %u extra modes", fNativeW, fNativeH, (int)fBootMode, fExtraCount);
             }
         }
+        {
+            int sleepArg = 0;
+            if (ok && vram && !fPmNote &&
+                PE_parse_boot_argn("xeintelfbsleep", &sleepArg, sizeof sleepArg) && sleepArg == 1) {
+                fAllowSleep = true;
+                fWakeCall = thread_call_allocate(wakeRestoreThunk, this);
+                fPmNote = registerPrioritySleepWakeInterest(&XeGfxIntelFramebuffer::pmSleepWakeHandler, this, nullptr);
+                XIFBLOG("s3-wake: sleep/wake notifier %p", fPmNote);
+            }
+        }
         return ok;
+    }
+    void stop(IOService *provider) override {
+        if (fPmNote) { fPmNote->remove(); fPmNote = nullptr; }
+        if (fWakeCall) {
+            thread_call_cancel(fWakeCall);
+            thread_call_free(fWakeCall);
+            fWakeCall = nullptr;
+        }
+        IONDRVFramebuffer::stop(provider);
+    }
+    static void wakeRestoreThunk(thread_call_param_t me, thread_call_param_t) {
+        ((XeGfxIntelFramebuffer *)me)->wakeRestoreWork();
+    }
+    void wakeRestoreWork() {
+        int lvl = -1;
+        if (pciMmioAccessible() && (rd(0x70008) & 0x80000000u)) {
+            if (fCurReady && fCurDdb &&
+                (rd(XIFB_CUR_BUF) != 0x07ff07e0u || !(rd(XIFB_CUR_WM0) & 0x80000000u))) {
+                fCurDdb = false;
+                curDdb();
+            }
+            if (fCurReady && fCurDdb && fCurLock) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                const uint32_t sc = fCurSlotCount <= 3u ? fCurSlotCount : 3u;
+                for (uint32_t s = 0; s < sc; s++) curPtes(s, true);
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            if (gAuxMode == 1) {
+                uint8_t oui[3] = { 0x00, 0xaa, 0x01 };
+                (void)xifbDpcd(true, 0x300, oui, 3);
+                IOSleep(30);
+                lvl = fWakeBlLevel >= 0 ? fWakeBlLevel : (gAuxLevel >= 0 ? gAuxLevel : 512);
+                (void)xifbBlSetRaw((uint32_t)lvl);
+            }
+            fVblCount = rd(0x70040);
+            fVblLastAbs = mach_absolute_time();
+            fHwSwitchAtSyn = fVblSynthetic;
+            fLastSurf = rd(XIFB_P1_SURF);
+            fLastActivityAbs = mach_absolute_time();
+            fHwVtot = fBootVtot;
+            fPanelBlank = false; gPanelBlank = 0;
+            fInSystemSleep = false;
+            if (fCurReady && fCurDdb && fCurLock) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                curCommitLocked();
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            XIFBLOG("s3-wake: restored cursor DDB/PTEs + AUX backlight level=%d (cbuf=%08x cwm0=%08x pbuf=%08x tconf=%08x frm=%u surf=%08x)",
+                    lvl, rd(XIFB_CUR_BUF), rd(XIFB_CUR_WM0), rd(XIFB_P1_BUF), rd(0x70008), rd(0x70040), rd(XIFB_P1_SURF));
+        } else {
+            XIFBLOG("s3-wake: Pipe A still off (tconf=%08x)", pciMmioAccessible() ? rd(0x70008) : 0u);
+            fInSystemSleep = false;
+        }
+    }
+    static IOReturn pmSleepWakeHandler(void *target, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+        XeGfxIntelFramebuffer *me = (XeGfxIntelFramebuffer *)target;
+        if (!me) return kIOReturnSuccess;
+        if (messageType == kIOMessageSystemWillSleep) {
+            me->fInSystemSleep = true;
+            const int bl = xifbBlGet();
+            if (bl >= 0) me->fWakeBlLevel = bl;
+        } else if (messageType == kIOMessageSystemHasPoweredOn) {
+            if (me->fWakeCall) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(250, kMillisecondScale, &dl);
+                thread_call_enter_delayed(me->fWakeCall, dl);
+            } else {
+                me->fInSystemSleep = false;
+            }
+        }
+        return kIOReturnSuccess;
     }
     IODeviceMemory *findVRAM() override {
         IODeviceMemory *m = IONDRVFramebuffer::findVRAM();
@@ -1286,6 +1398,12 @@ public:
     }
     void vblTick() {
         if (fVblStop) return;
+        if (fInSystemSleep) {
+            uint64_t dl = 0;
+            clock_interval_to_deadline(50, kMillisecondScale, &dl);
+            thread_call_enter_delayed(fVblCall, dl);
+            return;
+        }
         const uint64_t now = mach_absolute_time();
         const uint32_t c = rd(0x70040);
         const uint32_t prevVbl = fVblCount;
@@ -1405,9 +1523,23 @@ public:
         }
         return r;
     }
+    IOReturn registerPowerDriver(IOService *controllingDriver, IOPMPowerState *powerStates, unsigned long numberOfStates) override {
+        int allowSleep = 0;
+        if (PE_parse_boot_argn("xeintelfbsleep", &allowSleep, sizeof allowSleep) && allowSleep == 1 &&
+            powerStates && numberOfStates > 0) {
+            for (unsigned long i = 0; i < numberOfStates; i++) {
+                powerStates[i].capabilityFlags &= ~(IOPMPowerFlags)kIOPMPreventSystemSleep;
+            }
+            fAllowSleep = true;
+            XIFBLOG("xeintelfbsleep=1: cleared kIOPMPreventSystemSleep across %lu power states", numberOfStates);
+        }
+        return IONDRVFramebuffer::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
+    }
     IOReturn setAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t value) override {
         if (attr == kConnectionPower) {
+            if (fAllowSleep) logDisplayRegs(value == 0 ? "power-off-pre" : "power-on-pre");
             setPanelBlank(value == 0);
+            if (fAllowSleep) logDisplayRegs(value == 0 ? "power-off-post" : "power-on-post");
             return kIOReturnSuccess;
         }
         return IONDRVFramebuffer::setAttributeForConnection(ci, attr, value);

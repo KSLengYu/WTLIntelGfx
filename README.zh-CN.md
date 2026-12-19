@@ -32,11 +32,13 @@
   - 在 `XeMTLDriver` 增加 `xemtl_sidecar_shim_autoload()` 构造函数，在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 启动时自动加载同目录下的 **libxevencvt.dylib**（供 [SidecarFix-Xe](https://github.com/KSLengYu/SidecarFix-Xe) 使用）。
   - 修复 macOS 26 `RenderBox` 双颜色附件分层图标透明破洞（`VK_EXT_attachment_feedback_loop_layout` 与克隆管线 AIR 反射保留）、`NVMTLEventSync.m` 跨队列 `submitAhead` 互斥条件变量同步、只读 `_hostRO` 零拷贝、`RGBA16F` / `A8Unorm` 计算重排替身与可重试 `nvmtl_vk_init()`。
 - **XeGfx.kext**（`kext/`、`shim/`、`xkpi/`、`userland/patches/`）：将 `IOResourceMatch` 改为 `IOKit`，支持 `xegfx=1` 内核态早期自动拉起（配合 NVRAM `xegfx-auto-starts >= 2` 回退保护与内核自启动期间跳过 AuxKC 30 秒缺失固件等待），放宽 `fbr_run` 为 `(u64)surf + size > GUC_GGTT_TOP` 修复 Arrow Lake Media GT1 GuC/HuC 地址重叠，为 `xg_i915_exec.c` 补入 GT PM wake 与 `clflush` 并合入 `linux_hrtimer.c`/`linux_idr.c`；同时包含 `'XGDR'` IOKit 节点接口（QuickTime Player 4K 10-bit HEVC 稳态 `xeflip` 73.10 FPS，播放器 CPU 23.4%，`VTDecoderXPCService` 0.0% 对比软解 205.9% + 86.1%，退出后 `xegfx_fd` 句柄数归零）。
+- **xg_display_s3.c** 与 `xg_mem.c`（`shim/src/xnu/xg_kext.cpp`、`shim/src/fbsd/xg_mem.c`、`kexts/XeGfxIntelFB/intelfb.cpp`、`kexts/XeGfxAccel/accel/`）：在 `xeintelfbsleep=1` 下，`XeGfxResident` 接入 `GFX0` 电源树并在睡眠期间门控 ioctl，唤醒时执行 `i915_pm_ops` 恢复、PCI Memory/BusMaster 重启与 Display 14 内置 eDP 1.4 OLED 冷启动（`CDCLK`、`C10 PHY`、无 DSC 的 `DPCD 0x115` 链路训练、4000 条 GOP GGTT PTE 恢复、Plane 1A/Cursor DDB 与水位、Intel TCON 背光）；`XeGfxIntelFB` 在睡眠期屏蔽光标与 VBL 并在醒后 250 ms 重写 3 槽光标 PTE 与 AUX 背光，`XeGfxAccel` 在醒后 1000 ms 重武装 `xeflip` 并新增只读 `debug.xegfx_c10_vdr`。`xg_mem.c` 将 `xg_nw` 原子预留池扩至 `4096`/`1024`、加双检补池循环，且仅把真正不可抢占/原子态的 `M_NOWAIT` 分配送入预留池（可睡眠上下文直走 `IOMalloc`），将 `debug.xegfx_mem` `misses` 从 5 分钟 `9781` 次降到 3 轮 S3 `0` 次。
 
 ## 实测数据
 
 测试机：Lenovo Legion 5 Pro 2025（`8086:7D67`，内屏 `1920x1200` HiDPI = `3840x2400 -> 2560x1600`，`debug.nvaccel_xeflip_scaler=0`，`async_worker=1`，`threads=16`）：
 
+- **v0.5**（2026-12-18 `xeintelfbsleep=1` ACPI S3）：Display 14 eDP OLED 冷恢复完成（`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`），`exec=6/6`，连续 3 轮 S3 `WindowServer` 存活，`debug.xegfx_mem` `misses=0`（修复前 5 分钟 `9781`），`xegfx_surface_gpu_timeouts=0`。
 - **v0.5**（2026-12-15 缓存与无线随航）：`WindowServer` 开机 CPU 耗时从 `182.80 s` 降到 `76.41 s`（`spvcache-xe`）再到 `42.58 s`（首轮 `nvmtl-mesa` 编译 620 个文件）；热缓存含 `nvmtl-mesa` 1,110 个文件与 `spvcache-xe` 395 个文件 / 6.4 MiB（`0` 次未命中）。无线随航 `tier=xe-h264`（`22 Mbps`、`MaxKeyInt=0`）`CGDS_RATE` 约 `55 fps`，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
 - **v0.5**（`XeGfxAccel 0.9.20` `xeflip_pipeline=1`、`XeGfxIntelFB 0.10.25`）：`drag_bench` `1920x1200` HiDPI 下 `ProMotion 165 Hz`（`hw_hz 165.16-165.70 Hz`）不透明 `159.8-161.9 FPS`、毛玻璃 `163.4 FPS`（`98.2%` 帧间隔稳定 `6.06 ms`）；`120 Hz`（`hw_hz 120.29 Hz`）不透明 `114.3 FPS`；`60 Hz`（1 秒实测 `59.90 Hz`）不透明 `58.0 FPS`、毛玻璃 `59.4 FPS`。
 - **v0.4**（6 个 Tahoe 分层图标相对 Apple M1 Pro）：42/42 采样点像素差在 `+-1/255` 内（10/10 系统应用中心 `1024/1024` 像素 `alpha >= 245`）。
@@ -46,7 +48,7 @@
 
 - `debug.nvaccel_xeflip_scaler=1` 无法在 `3840x2400 -> 2560x1600 @ 165 Hz`（`1920x1200` HiDPI）上启用 Display 14 硬件平面缩放：面板像素时钟为 `743.2 MHz`（`2760 x 1632 @ 165 Hz`，LRR 降频到 `60 Hz` 时仅拉长 `VTOTAL=4488`、像素时钟不变），`1.5 x 1.5 = 2.25x` 缩减需要 `1,672.2 MHz` 吞吐（2 PPC 下要求 `CDCLK >= 836.1 MHz`），超出当前 `CDCLK_CTL` `480.0 MHz`（`2x = 960 MHz`）及 Display 14 硬件上限 `652.8 MHz`（`2x = 1,305.6 MHz`）。因此 `xf_scaler_cdclk_ok()` 会将该分辨率留在 16 线程 CPU SWAR 路径（约 `1.0 ms`/帧）；`xeflip_core.h` 中的 `xf_scaler_phase()`（`PS_PHASE_TRIP`）、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` 避让保留给更小缩放比或低时钟场景，默认仍为 `0`。
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
-- `XeGfxIntelFB` 仅驱动内置 eDP 面板；不处理双显机器的外接显卡输出与系统 S3/S0ix 睡眠唤醒（`pmset sleep 0`）。
+- `XeGfxIntelFB` 仅驱动内置 eDP 面板，不处理双显机器的外接显卡输出；ACPI S3 睡眠唤醒需加 `xeintelfbsleep=1` 且仅在 `ATNA60HS01-0` Display 14 无 DSC eDP 1.4 面板实测，不支持 S0ix 待机。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 

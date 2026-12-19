@@ -9,6 +9,7 @@
 #include <linux/string.h>
 
 #include "i915_drv.h"
+#include "i915_driver.h"
 #include "i915_request.h"
 #include "gt/intel_engine.h"
 #include "gt/intel_engine_pm.h"
@@ -232,4 +233,61 @@ xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 	err = i915_gem_gtt_reserve(&ggtt->vm, NULL, &node, size, offset, I915_COLOR_UNEVICTABLE, PIN_NOEVICT);
 	mutex_unlock(&ggtt->vm.mutex);
 	return (err);
+}
+
+extern void xg_dma_acpi_set_target_state(unsigned int state);
+
+int
+xg_i915_pm_suspend(void)
+{
+	struct pci_dev *pdev;
+	int rc = 0;
+
+	if (xg_i915_find(&pdev) == NULL)
+		return (-ENODEV);
+	xg_i915_display_s3_suspend();
+	xg_dma_acpi_set_target_state(3);
+	if (i915_pm_ops.prepare != NULL && (rc = i915_pm_ops.prepare(&pdev->dev)) != 0) {
+		printf("xegfx: i915_pm_ops.prepare failed: %d\n", rc);
+		goto fail;
+	}
+	if (i915_pm_ops.suspend != NULL && (rc = i915_pm_ops.suspend(&pdev->dev)) != 0) {
+		printf("xegfx: i915_pm_ops.suspend failed: %d\n", rc);
+		goto fail;
+	}
+	if (i915_pm_ops.suspend_late != NULL && (rc = i915_pm_ops.suspend_late(&pdev->dev)) != 0) {
+		printf("xegfx: i915_pm_ops.suspend_late failed: %d\n", rc);
+		goto fail;
+	}
+	pci_dev_put(pdev);
+	return (0);
+fail:
+	xg_dma_acpi_set_target_state(0);
+	pci_dev_put(pdev);
+	return (rc);
+}
+
+#ifdef complete
+#undef complete
+#endif
+
+int
+xg_i915_pm_resume(void)
+{
+	struct pci_dev *pdev;
+	int rc = 0;
+
+	if (xg_i915_find(&pdev) == NULL)
+		return (-ENODEV);
+	if (i915_pm_ops.resume_early != NULL && (rc = i915_pm_ops.resume_early(&pdev->dev)) != 0)
+		printf("xegfx: i915_pm_ops.resume_early failed: %d\n", rc);
+	if (rc == 0 && i915_pm_ops.resume != NULL && (rc = i915_pm_ops.resume(&pdev->dev)) != 0)
+		printf("xegfx: i915_pm_ops.resume failed: %d\n", rc);
+	if (rc == 0 && i915_pm_ops.complete != NULL)
+		i915_pm_ops.complete(&pdev->dev);
+	xg_dma_acpi_set_target_state(0);
+	if (rc == 0)
+		(void)xg_i915_display_s3_resume();
+	pci_dev_put(pdev);
+	return (rc);
 }

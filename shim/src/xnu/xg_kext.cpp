@@ -12,6 +12,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IONVRAM.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <architecture/i386/pio.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSDictionary.h>
@@ -82,9 +83,41 @@ class XeGfxResident : public IOService {
 	OSDeclareDefaultStructors(XeGfxResident)
 public:
 	bool start(IOService *provider) override;
+	IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
+	void ensurePmJoined(void);
 	using IOService::callPlatformFunction;
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
+
+static IOLock *gPmLock;
+static volatile int gPmSuspended;
+static volatile int gPmActiveIoctls;
+static bool gPmJoined;
+static bool gPmDidSuspend;
+
+static void
+xg_pm_enter(void)
+{
+	if (!gPmLock)
+		return;
+	IOLockLock(gPmLock);
+	while (gPmSuspended)
+		IOLockSleep(gPmLock, (void *)&gPmSuspended, THREAD_UNINT);
+	gPmActiveIoctls++;
+	IOLockUnlock(gPmLock);
+}
+
+static void
+xg_pm_leave(void)
+{
+	if (!gPmLock)
+		return;
+	IOLockLock(gPmLock);
+	gPmActiveIoctls--;
+	if (gPmActiveIoctls == 0 && gPmSuspended)
+		IOLockWakeup(gPmLock, (void *)&gPmActiveIoctls, true);
+	IOLockUnlock(gPmLock);
+}
 
 static XeGfxResident *gResident;
 static int gStage;	/* highest stage done */
@@ -325,26 +358,120 @@ XeGfxResident::start(IOService *provider)
 	return true;
 }
 
+void
+XeGfxResident::ensurePmJoined(void)
+{
+	int allowSleep = 0;
+	if (!PE_parse_boot_argn("xeintelfbsleep", &allowSleep, sizeof allowSleep) || allowSleep != 1)
+		return;
+	if (gPmJoined)
+		return;
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return;
+	static IOPMPowerState kXePmStates[2] = {
+		{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	PMinit();
+	gpu->joinPMtree(this);
+	IOReturn pr = registerPowerDriver(this, kXePmStates, 2);
+	gPmJoined = (pr == kIOReturnSuccess);
+	IOLog("XeGfx: joined GFX0 PM tree (xeintelfbsleep=1, rc=0x%x)\n", (unsigned)pr);
+	gpu->release();
+}
+
+IOReturn
+XeGfxResident::setPowerState(unsigned long state, IOService *whatDevice)
+{
+	(void)whatDevice;
+	if (gStage < 4)
+		return kIOPMAckImplied;
+	if (state == 0) {
+		if (gPmDidSuspend)
+			return kIOPMAckImplied;
+		int inflight = 0;
+		if (gPmLock) {
+			IOLockLock(gPmLock);
+			gPmSuspended = 1;
+			AbsoluteTime dl;
+			clock_interval_to_deadline(3000, kMillisecondScale, &dl);
+			while (gPmActiveIoctls > 0) {
+				if (IOLockSleepDeadline(gPmLock, (void *)&gPmActiveIoctls, dl, THREAD_UNINT) == THREAD_TIMED_OUT)
+					break;
+			}
+			inflight = gPmActiveIoctls;
+			IOLockUnlock(gPmLock);
+		}
+		IOPCIDevice *gpu = xg_find_igpu();
+		uint16_t vid = gpu ? gpu->configRead16(kIOPCIConfigVendorID) : 0;
+		uint16_t cmd = gpu ? gpu->configRead16(kIOPCIConfigCommand) : 0;
+		if (gpu)
+			gpu->release();
+		IOLog("XeGfx: S3 suspend start vid=0x%04x cmd=0x%04x inflight=%d\n", vid, cmd, inflight);
+		int rc = xg_i915_pm_suspend();
+		gPmDidSuspend = true;
+		IOLog("XeGfx: S3 suspend done rc=%d inflight=%d\n", rc, inflight);
+		return kIOPMAckImplied;
+	}
+	if (!gPmDidSuspend)
+		return kIOPMAckImplied;
+	IOPCIDevice *gpu = xg_find_igpu();
+	uint16_t preVid = gpu ? gpu->configRead16(kIOPCIConfigVendorID) : 0;
+	uint16_t preCmd = gpu ? gpu->configRead16(kIOPCIConfigCommand) : 0;
+	if (gpu) {
+		gpu->setMemoryEnable(true);
+		gpu->setBusMasterEnable(true);
+	}
+	int rc = xg_i915_pm_resume();
+	struct xg_i915_state st;
+	int stRc = xg_i915_state(&st);
+	static struct xg_i915_exec ex;
+	int exRc = (rc == 0 && stRc == 0 && st.wedged == 0) ? xg_i915_exec(&ex, 2000) : -1;
+	uint16_t postVid = gpu ? gpu->configRead16(kIOPCIConfigVendorID) : 0;
+	uint16_t postCmd = gpu ? gpu->configRead16(kIOPCIConfigCommand) : 0;
+	if (gpu)
+		gpu->release();
+	IOLog("XeGfx: S3 resume pre=0x%04x/0x%04x post=0x%04x/0x%04x rc=%d stRc=%d guc=%d wedged=0x%x execRc=%d exec=%d/%d\n",
+	    preVid, preCmd, postVid, postCmd, rc, stRc, st.guc_status, st.wedged, exRc, ex.done, ex.engines);
+	gPmDidSuspend = false;
+	if (gPmLock) {
+		IOLockLock(gPmLock);
+		gPmSuspended = 0;
+		IOLockWakeup(gPmLock, (void *)&gPmSuspended, false);
+		IOLockUnlock(gPmLock);
+	}
+	return kIOPMAckImplied;
+}
+
 /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
 IOReturn
 XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
 	if (name && name->isEqualTo("xgDrmIoctl") && p4) {
+		xg_pm_enter();
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
+		xg_pm_leave();
 		return kIOReturnSuccess;
 	}
 	if (name && name->isEqualTo("xgDrmEnum") && p2 && p3) {
 		int *out = (int *)p2;
+		xg_pm_enter();
 		*(int *)p3 = xg_fd_remote_enum((int)(uintptr_t)p1, &out[0], &out[1], &out[2], &out[3]);
+		xg_pm_leave();
 		return kIOReturnSuccess;
 	}
 	if (name && name->isEqualTo("xgDrmOpen") && p4) {
 		int *out = (int *)p4;
+		xg_pm_enter();
 		out[0] = xg_fd_remote_open((int)(uintptr_t)p1, (int)(uintptr_t)p2, (int)(uintptr_t)p3, &out[1]);
+		xg_pm_leave();
 		return kIOReturnSuccess;
 	}
 	if (name && name->isEqualTo("xgDrmClose") && p3) {
+		xg_pm_enter();
 		*(int *)p3 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(uintptr_t)p2);
+		xg_pm_leave();
 		return kIOReturnSuccess;
 	}
 	/* "xgTrace" (const char *line): XeGfxAccel's state, stored with the console trace (thread context only) */
@@ -773,6 +900,11 @@ xg_run_stage(int s)
 				if (err == -28 && gBootSurf < 0xfee00000u)
 					rc = -28;	/* something else sits there: compositing into it would overwrite it */
 			}
+			if (rc == 1 && gResident) {
+				gResident->ensurePmJoined();
+				if (gPmJoined && gPipeLit)
+					(void)xg_i915_display_s3_snapshot(gBootSurf, xg_boot_fb_size);
+			}
 		}
 	}
 	if (s == 5)
@@ -1192,12 +1324,13 @@ _start(kmod_info_t *ki, void *)
 	gStageLock = IOLockAlloc();
 	gLogLock = IOSimpleLockAlloc();
 	gSnapLock = IOLockAlloc();
+	gPmLock = IOLockAlloc();
 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
 	gAutoBootCall = thread_call_allocate(xg_auto_boot_worker, nullptr);
 	gAutoClearCall = thread_call_allocate(xg_auto_clear_fire, nullptr);
-	if (!gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gAutoBootCall || !gAutoClearCall || !gLogLock || !gSnapLock)
+	if (!gStageLock || !gPmLock || !gWdogCall || !gHoldCall || !gTraceCall || !gAutoBootCall || !gAutoClearCall || !gLogLock || !gSnapLock)
 		return KERN_FAILURE;
 	/*
 	 * i915 stays off the display until XeGfx owns it, and gets the GuC explicitly: drm-kmod leaves enable_guc at -1 on
@@ -1230,5 +1363,6 @@ _stop(kmod_info_t *, void *)
 	IOLockFree(gStageLock);
 	IOSimpleLockFree(gLogLock);
 	IOLockFree(gSnapLock);
+	IOLockFree(gPmLock);
 	return KERN_SUCCESS;
 }

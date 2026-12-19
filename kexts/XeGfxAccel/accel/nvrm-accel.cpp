@@ -99,6 +99,8 @@ static void nvaccelInstallSysctl(void);
 extern SInt64 gCntPipeInit;
 static void nvXeTraceStart(void);
 static void nvXeFlipShutdown(bool permanent = true);   // <xeflip>
+static void nvXeFlipPrepareSleep(void);                // <xeflip>
+static void nvXeFlipScheduleWake(void);                // <xeflip>
 #endif
 static int gNvAccelArmed = 0;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
@@ -1306,8 +1308,9 @@ public:
             ALOG("xeflip: system shutdown/restart (0x%x) -- disarming xeflip safely", (unsigned)messageType);
             nvXeFlipShutdown(true);
         } else if (messageType == kIOMessageSystemWillSleep) {
-            ALOG("xeflip: system will sleep -- disarming xeflip safely");
-            nvXeFlipShutdown(false);
+            nvXeFlipPrepareSleep();
+        } else if (messageType == kIOMessageSystemHasPoweredOn) {
+            nvXeFlipScheduleWake();
         }
         return kIOReturnSuccess;
     }
@@ -1821,6 +1824,136 @@ static int nvaccel_dpcd_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_dpcd, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvaccel_dpcd_sysctl, "S", "256 DPCD bytes from dpcd_addr, then 16 status bytes");
 
+// Read-only Display 14 C10 PHY VDR & GOP GGTT PTE baseline snapshot for Port A (never sets UPDATE_CFG).
+static volatile SInt32 gC10Busy;
+static void nvXeC10BusReset(volatile uint32_t *r, int lane)
+{
+    volatile uint32_t *m2p = &r[(0x64040 + lane * 4) / 4];
+    volatile uint32_t *p2m = &r[(0x64048 + lane * 4) / 4];
+    *m2p = (1u << 15);
+    for (int us = 0; us < 1000 && (*m2p & (1u << 15)); us += 10) IODelay(10);
+    *p2m = *p2m | (1u << 31) | (1u << 15);
+}
+static int nvXeC10Read(volatile uint32_t *r, int lane, uint16_t addr)
+{
+    volatile uint32_t *m2p = &r[(0x64040 + lane * 4) / 4];
+    volatile uint32_t *p2m = &r[(0x64048 + lane * 4) / 4];
+    for (int tries = 0; tries < 3; tries++) {
+        int us = 0;
+        for (; us < 1000 && (*m2p & (1u << 31)); us += 10) IODelay(10);
+        if (*m2p & (1u << 31)) { nvXeC10BusReset(r, lane); continue; }
+        *m2p = (1u << 31) | (3u << 27) | (addr & 0xfffu);
+        uint32_t st = 0;
+        for (us = 0; us < 2000; us += 10) {
+            st = *p2m;
+            if (st & (1u << 31)) break;
+            IODelay(10);
+        }
+        if (!(st & (1u << 31)) || (st & (1u << 15)) || (((st >> 27) & 0xfu) != 4u)) {
+            nvXeC10BusReset(r, lane);
+            continue;
+        }
+        const int val = (int)((st >> 16) & 0xffu);
+        *p2m = st | (1u << 31) | (1u << 15);
+        nvXeC10BusReset(r, lane);
+        return val;
+    }
+    return -1;
+}
+static int nvXeC10WriteCommitted(volatile uint32_t *r, int lane, uint16_t addr, uint8_t data)
+{
+    volatile uint32_t *m2p = &r[(0x64040 + lane * 4) / 4];
+    volatile uint32_t *p2m = &r[(0x64048 + lane * 4) / 4];
+    for (int tries = 0; tries < 3; tries++) {
+        int us = 0;
+        for (; us < 1000 && (*m2p & (1u << 31)); us += 10) IODelay(10);
+        if (*m2p & (1u << 31)) { nvXeC10BusReset(r, lane); continue; }
+        *m2p = (1u << 31) | (2u << 27) | ((uint32_t)data << 16) | (addr & 0xfffu);
+        for (us = 0; us < 1000 && (*m2p & (1u << 31)); us += 10) IODelay(10);
+        if (*m2p & (1u << 31)) { nvXeC10BusReset(r, lane); continue; }
+        uint32_t st = 0;
+        for (us = 0; us < 2000; us += 10) {
+            st = *p2m;
+            if (st & (1u << 31)) break;
+            IODelay(10);
+        }
+        if (!(st & (1u << 31)) || (st & (1u << 15)) || (((st >> 27) & 0xfu) != 5u)) {
+            nvXeC10BusReset(r, lane);
+            continue;
+        }
+        *p2m = st | (1u << 31) | (1u << 15);
+        nvXeC10BusReset(r, lane);
+        return 0;
+    }
+    return -1;
+}
+static int nvaccel_c10_vdr_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return ENOENT;
+    volatile uint32_t *r = (volatile uint32_t *)gXeMmio->getVirtualAddress();
+    if (!(r[0x70008 / 4] & 0x80000000u)) {
+        static const char off[] = "pipeA_off";
+        return SYSCTL_OUT(req, off, sizeof off);
+    }
+    if (!OSCompareAndSwap(0, 1, &gC10Busy)) return EBUSY;
+    char buf[768];
+    int pos = 0;
+    auto app = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (pos >= (int)sizeof buf - 1) return;
+        va_list ap; va_start(ap, fmt);
+        int n = vsnprintf(buf + pos, sizeof buf - (size_t)pos, fmt, ap);
+        va_end(ap);
+        if (n > 0) pos = (pos + n < (int)sizeof buf) ? (pos + n) : (int)sizeof buf - 1;
+    };
+    for (int lane = 0; lane < 2; lane++) {
+        volatile uint32_t *tmr = &r[(0x640d8 + lane * 4) / 4];
+        *tmr = (*tmr & ~0xffffffu) | 0xa000u;
+    }
+    int ctrl0 = nvXeC10Read(r, 0, 0xC70);
+    if (ctrl0 >= 0 && !(ctrl0 & 0x04)) (void)nvXeC10WriteCommitted(r, 0, 0xC70, (uint8_t)(ctrl0 | 0x04));
+    app("L0: pll=");
+    for (int i = 0; i < 20; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 0, (uint16_t)(0xC00 + i)));
+    app(" cmn0=%02x cmn3=%02x tx0=%02x tx1=%02x ctrl1=%02x cw=%02x ovrd=%02x",
+        nvXeC10Read(r, 0, 0xC20), nvXeC10Read(r, 0, 0xC23),
+        nvXeC10Read(r, 0, 0xC30), nvXeC10Read(r, 0, 0xC31),
+        ctrl0, nvXeC10Read(r, 0, 0xD02), nvXeC10Read(r, 0, 0xD71));
+    app(" tx1o=");
+    for (int i = 0; i < 4; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 0, (uint16_t)(0xD80 + i)));
+    app(" tx2o=");
+    for (int i = 0; i < 4; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 0, (uint16_t)(0xD90 + i)));
+    app(" tx1c2=%02x tx2c2=%02x", nvXeC10Read(r, 0, 0x402), nvXeC10Read(r, 0, 0x602));
+
+    int ctrl1 = nvXeC10Read(r, 1, 0xC70);
+    if (ctrl1 >= 0 && !(ctrl1 & 0x04)) (void)nvXeC10WriteCommitted(r, 1, 0xC70, (uint8_t)(ctrl1 | 0x04));
+    app(" | L1: ctrl1=%02x cw=%02x ovrd=%02x tx1o=", ctrl1, nvXeC10Read(r, 1, 0xD02), nvXeC10Read(r, 1, 0xD71));
+    for (int i = 0; i < 4; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 1, (uint16_t)(0xD80 + i)));
+    app(" tx2o=");
+    for (int i = 0; i < 4; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 1, (uint16_t)(0xD90 + i)));
+    app(" tx1c2=%02x tx2c2=%02x", nvXeC10Read(r, 1, 0x402), nvXeC10Read(r, 1, 0x602));
+
+    volatile uint64_t *gtt = (volatile uint64_t *)((volatile uint8_t *)r + 0x800000);
+    const uint32_t surf = r[0x7019c / 4] & ~0xfffu;
+    const uint32_t stride = (r[0x70188 / 4] & 0x7ffu) * 64u;
+    const uint32_t h = ((r[0x70190 / 4] >> 16) & 0xfffu) + 1u;
+    const uint32_t first = surf >> 12;
+    const uint32_t pages = (stride * h + 4095u) >> 12;
+    const uint32_t maxPtes = 0x800000u / 8u;
+    if (pages > 0 && first + pages <= maxPtes) {
+        const uint64_t pte0 = gtt[first];
+        const uint64_t pte1 = pages > 1 ? gtt[first + 1] : 0;
+        const uint64_t pteLast = gtt[first + pages - 1];
+        app(" | GGTT: surf=0x%08x stride=%u h=%u pages=%u pte0=0x%016llx pte1=0x%016llx pteLast=0x%016llx",
+            surf, stride, h, pages,
+            (unsigned long long)pte0, (unsigned long long)pte1, (unsigned long long)pteLast);
+    } else {
+        app(" | GGTT: surf=0x%08x stride=%u h=%u pages=%u out_of_range", surf, stride, h, pages);
+    }
+    gC10Busy = 0;
+    buf[pos] = '\0';
+    return SYSCTL_OUT(req, buf, (size_t)pos + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_c10_vdr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvaccel_c10_vdr_sysctl, "A", "read-only Display 14 C10 PHY VDR and GOP GGTT PTE snapshot");
+
 static void nvXeVblSysctls(void)
 {
     sysctl_register_oid(&sysctl__debug_xegfx_iop_vblsync);   sysctl_register_oid(&sysctl__debug_xegfx_iop_copy_us);
@@ -1833,6 +1966,7 @@ static void nvXeVblSysctls(void)
     sysctl_register_oid(&sysctl__debug_xegfx_iop_vbl_pipe);  sysctl_register_oid(&sysctl__debug_xegfx_iop_vbl_hit);
     sysctl_register_oid(&sysctl__debug_xegfx_iop_vbl_miss);
     sysctl_register_oid(&sysctl__debug_xegfx_mmio_addr);     sysctl_register_oid(&sysctl__debug_xegfx_mmio_win); sysctl_register_oid(&sysctl__debug_xegfx_fb_pat); sysctl_register_oid(&sysctl__debug_xegfx_dpcd_addr); sysctl_register_oid(&sysctl__debug_xegfx_dpcd);
+    sysctl_register_oid(&sysctl__debug_xegfx_c10_vdr);
 }
 static uint64_t nvXeUs(uint64_t t0) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return ns / 1000; }
 // Waits (at most 25 ms) until the transcoder showing an h-line mode is in vblank. Read-only: TRANSCONF, TRANS_VTOTAL

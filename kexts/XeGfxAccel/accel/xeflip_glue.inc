@@ -15,6 +15,8 @@ static const int kXfScaleBufs = 3;
 static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipPipeline = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
 static volatile int gXfShuttingDown = 0;
 static int gXfShutdownCount = 0;
+static volatile int gXfRestoreOnWake = 0;
+static struct thread_call *gXfWakeCall = nullptr;
 struct NVXeFlipAsync {
     bool started;
     bool active;
@@ -606,10 +608,14 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
 }
 static void nvXeFlipShutdown(bool permanent)
 {
-    if (permanent) __atomic_store_n(&gXfShuttingDown, 1, __ATOMIC_RELEASE);
+    if (permanent) {
+        __atomic_store_n(&gXfShuttingDown, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gXfRestoreOnWake, 0, __ATOMIC_RELEASE);
+    }
     gXeFlip = 0;
     nvXeFlipAsyncDrain();
     if (gXfIdleCall) thread_call_cancel(gXfIdleCall);
+    if (gXfWakeCall) thread_call_cancel(gXfWakeCall);
     IOLock *l = gXfLock;
     if (l) {
         IOLockLock(l);
@@ -620,6 +626,34 @@ static void nvXeFlipShutdown(bool permanent)
         IOLockUnlock(l);
     }
     OSIncrementAtomic(&gXfShutdownCount);
+}
+static void nvXeFlipPrepareSleep(void)
+{
+    const int was = gXeFlip ? 1 : 0;
+    __atomic_store_n(&gXfRestoreOnWake, was, __ATOMIC_RELEASE);
+    ALOG("xeflip: system will sleep -- disarming xeflip safely (restore=%d)", was);
+    nvXeFlipShutdown(false);
+}
+static void nvXeFlipWakeWork(thread_call_param_t, thread_call_param_t)
+{
+    if (__atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_exchange_n(&gXfRestoreOnWake, 0, __ATOMIC_ACQ_REL)) return;
+    nvXeFlipAsyncDrain();
+    if (!xfHasUsableSlots()) xfPlaceNow();
+    gXeFlip = 1;
+    ALOG("xeflip: system wake -- re-armed xeflip (ggtt: %s)", gXfGgtt);
+}
+static void nvXeFlipScheduleWake(void)
+{
+    if (__atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gXfRestoreOnWake, __ATOMIC_ACQUIRE))
+        return;
+    if (!gXfWakeCall) gXfWakeCall = thread_call_allocate(nvXeFlipWakeWork, nullptr);
+    if (!gXfWakeCall) return;
+    uint64_t dl = 0;
+    clock_interval_to_deadline(1000, kMillisecondScale, &dl);
+    thread_call_enter_delayed(gXfWakeCall, dl);
+    ALOG("xeflip: system wake -- scheduled xeflip re-arm in 1000 ms");
 }
 #define XEFLIP_TRY(a, fb, head, s, pipe) nvXeFlip((a), (fb), (head), (s), (pipe))
 // </xeflip>
