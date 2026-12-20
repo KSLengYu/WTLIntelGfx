@@ -112,11 +112,14 @@ static int    gAgdcClientAck = 0;
 #endif
 static SInt64 gAgdcClientSet = 0;
 #ifdef NMX_XEGFX
-// <wtl> Switch for the extra 0x711 answers below (xegfxagdc_fbcapex=1 or debug.xegfx_agdc_fbcapex=1); off, the replies are
-// the plane-scaler one alone. The masks show which types WindowServer asked for (bit t = type t) and which we served. </wtl>
 static int    gAgdcFbcapex = 0;
 static int    gAgdcFbcapexAsked = 0, gAgdcFbcapexServed = 0;
 static int    gAgdcBpc = 10;
+static bool agdcExtDpDesktopEnabled(void)
+{
+    char v[16] = {};
+    return PE_parse_boot_argn("xegfxextdp", v, sizeof v) && strcmp(v, "desktop") == 0;
+}
 #endif
 // Slot-table rescans done while answering 0x980 (see nvdaAgdcRescanForReply).
 static SInt64 gAgdcRescans = 0;
@@ -168,7 +171,12 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     if (bit) OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5Asked);
     if (r == NVK5_R_LINK) {
 #ifdef NMX_XEGFX
-        if (gAgdcBpc >= 10 && out) ((struct NVAGDCLinkConfig *)out)->timing.bitsPerColorComponent = 0x0004;
+        if (out) {
+            if (idx == 0 && gAgdcBpc >= 10)
+                ((struct NVAGDCLinkConfig *)out)->timing.bitsPerColorComponent = 0x0004;
+            else if (idx >= 1)
+                ((struct NVAGDCLinkConfig *)out)->timing.bitsPerColorComponent = 0x0002;
+        }
 #endif
         OSAddAtomic64(1, &gAgdcK5Link); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask); return kIOReturnSuccess;
     }
@@ -214,7 +222,7 @@ static bool xegfxFbcapexAnswer(unsigned long *in, unsigned long inSize, unsigned
     if (!in || !out || !outSize || inSize != sizeof(NVAGDCFBExtCap) || *outSize != sizeof(NVAGDCFBExtCap)) return false;
     const uint32_t idx = ((const NVAGDCFBExtCap *)in)->fbIndex, type = ((const NVAGDCFBExtCap *)in)->type;
     if (type < 32) OSBitOrAtomic(1u << type, (volatile UInt32 *)&gAgdcFbcapexAsked);
-    if (!gAgdcK5 || !gAgdcFbcapex || idx != 0 || (type != 1 && type != 2 && type != 4 && type != 8)) return false;
+    if (!gAgdcK5 || !gAgdcFbcapex || idx >= (gAgdcNFB ? gAgdcNFB : 1u) || (type != 1 && type != 2 && type != 4 && type != 8)) return false;
     NVAGDCFBExtCap *c = (NVAGDCFBExtCap *)out; nvk5_zero(c, sizeof *c);   // in may be out: idx and type are read already
     c->fbIndex = idx; c->type = type; c->count = 1;
     uint8_t *e = c->entry[0];
@@ -313,7 +321,11 @@ static void nvdaAgdcScan(IOService *pci)
 {
     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
+#ifdef NMX_XEGFX
+    OSDictionary *m = IOService::serviceMatching(agdcExtDpDesktopEnabled() ? "IOFramebuffer" : AGDC_FB_CLASS);
+#else
     OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
+#endif
     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
     if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
     OSObject *o;
@@ -350,6 +362,7 @@ static void nvdaAgdcScan(IOService *pci)
 #ifdef NMX_XEGFX
 #include <IOKit/IODeviceTreeSupport.h>
 static IONotifier *gAgdcFbNote = nullptr;
+static IONotifier *gAgdcExtNote = nullptr;
 static bool gAgdcAutoMode = false;
 static int gAgdcAutoRetries = 0;
 static bool agdcAutoBootGuardTripped(void)
@@ -373,7 +386,7 @@ static bool agdcAutoEnabled(void)
 }
 static bool agdcFbPublished(void *, void *, IOService *, IONotifier *)
 {
-    if (gAgdcWant == 1 && !gAgdc && gAgdcCall) {
+    if (gAgdcWant == 1 && gAgdcCall && (!gAgdc || (agdcExtDpDesktopEnabled() && gAgdcNFB < 2))) {
         thread_call_enter(gAgdcCall);
     }
     return true;
@@ -419,6 +432,10 @@ static void nvdaAgdcWorkBody(void)
         if (!d->start(pci)) { gAgdcState = -5; FBLOG("AGDC: AppleGraphicsDeviceControl::start failed (vendor calls so far %lld)", gAgdcCmds); d->detach(pci); d->release(); nvdaAgdcDropFB(); return; }
         gAgdc = d; gAgdcState = 1;
         FBLOG("AGDC: UP on %s — %u framebuffer slot(s), maxFramebuffers %d; vendor calls %lld, refused %lld (last %#x)", pci->getName(), gAgdcNFB, gAgdcMaxFBOut, gAgdcCmds, gAgdcUnsupported, gAgdcLastRefused);
+#ifdef NMX_XEGFX
+    } else if (gAgdcWant == 1 && gAgdc && gAgdcNFB < 2 && agdcExtDpDesktopEnabled() && gAgdc->fPci) {
+        nvdaAgdcScan(gAgdc->fPci);
+#endif
     } else if (gAgdcWant == 0 && gAgdc) {
         NVDADeviceControl *d = gAgdc; gAgdc = nullptr;
         bool ok = d->terminate(kIOServiceRequired | kIOServiceSynchronous); d->release(); nvdaAgdcDropFB(); gAgdcState = 2;
@@ -531,6 +548,12 @@ bool NVDAGDCLoader::start(IOService *provider)
             gAgdcFbNote = IOService::addMatchingNotification(gIOPublishNotification, m, &agdcFbPublished, nullptr, nullptr, 0);
             m->release();
         }
+        if (agdcExtDpDesktopEnabled()) {
+            if (OSDictionary *em = IOService::serviceMatching("XeGfxIntelExtFramebuffer")) {
+                gAgdcExtNote = IOService::addMatchingNotification(gIOPublishNotification, em, &agdcFbPublished, nullptr, nullptr, 0);
+                em->release();
+            }
+        }
         if (gAgdcCall) thread_call_enter(gAgdcCall);
         FBLOG("xegfx=1 auto-boot: AGDC + K5 armed automatically");
         return true;
@@ -544,6 +567,7 @@ void NVDAGDCLoader::stop(IOService *provider)
 #ifdef NMX_XEGFX
     gAgdcAutoMode = false;
     if (gAgdcFbNote) { gAgdcFbNote->remove(); gAgdcFbNote = nullptr; }
+    if (gAgdcExtNote) { gAgdcExtNote->remove(); gAgdcExtNote = nullptr; }
 #endif
     if (gAgdcCall) {
         thread_call_cancel(gAgdcCall); int spins = 0;

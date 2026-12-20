@@ -6,7 +6,7 @@ kext = sys.argv[1]
 decl = set(plistlib.load(open(kext + "/Contents/Info.plist", "rb"))["OSBundleLibraries"]) - {"com.apple.kpi.private"}
 exe = kext + "/Contents/MacOS/" + plistlib.load(open(kext + "/Contents/Info.plist", "rb"))["CFBundleExecutable"]
 und = {l.split()[-1] for l in subprocess.run(["nm", "-u", exe], capture_output=True, text=True).stdout.split("\n") if l.strip()}
-out = subprocess.run(["kmutil", "libraries", "-p", kext, "--undef-symbols"], capture_output=True, text=True).stdout
+out = subprocess.run(["kmutil", "libraries", "--arch", "x86_64", "-p", kext, "--undef-symbols"], capture_output=True, text=True).stdout
 ok, cur = set(), None
 for line in out.splitlines():
     m = re.match(r"^\s+(_\S+) in (multiple:|/\S+: (\S+) \()", line)

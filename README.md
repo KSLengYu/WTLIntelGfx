@@ -4,7 +4,7 @@
 
 Fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`137618a`) for Arrow Lake-HX Intel Xe-LPG iGPU (`8086:7D67`) on Lenovo Legion 5 Pro 2025 (internal Samsung OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`, `1920x1200` HiDPI, macOS `26.7.3` `25G342`).
 
-Experimental build under ongoing optimization, tested on one machine; source and scripts only. Some desktop and media paths are still rough around the edges. Hybrid dGPU / dual-display work is out of scope for this repository.
+Experimental build under ongoing optimization, tested on one machine; source and scripts only. Some desktop and media paths are still rough around the edges. Pure Intel iGPU external DisplayPort on Display 14 is supported behind `xegfxextdp=desktop`; hybrid dGPU work is out of scope for this repository.
 
 ## Credits
 
@@ -16,6 +16,11 @@ Experimental build under ongoing optimization, tested on one machine; source and
 
 ## Changes in this fork
 
+- **v0.6** (pure Intel iGPU external DisplayPort):
+  - Display 14 (`XELPDP`) external DP on Pipe C (`xkpi/src/i915/xg_display_extdp.c`, `shim/include/xg_extdp{,_core}.h`, `shim/src/xnu/xg_extdp_xnu.cpp`, `shim/src/xnu/xg_kext.cpp`, `tools/xegfx-extdp.c`, `tools/test_extdp_core.c`): TC/C20/TBT/Pipe C bring-up behind `xegfxextdp=probe|arm|desktop` (optional `xegfxextport=<0..3>`, `xegfxextmode=<idx>`), 36 MiB scanout buffer, I2C-over-DP-AUX for DDC/CI, and Pipe C DP audio (36 B ELD v2). `xegfxextdp=probe` performs 0 MMIO writes and 0 PCODE calls.
+  - **XeGfxExtFB 0.1.0** (`kexts/XeGfxExtFB/`, `build/build_xegfxextfb.sh`): standalone `IOFramebuffer` for Pipe C (`IOFBDependentIndex=1`, no `IONDRVSupport` dependency, `-xegfxextfboff` disables), `IOFramebufferI2CInterface` power-state gating, 120 s NVRAM boot guard (`xegfxextfb-starts`), lock-free `pmSleepWakeHandler`, and `sleepTap` / `familyDidWake` restoring `kIOFBNotifyDidWake`, `DidPowerOn`, and `pagingState` after S3.
+  - **XeGfxIntelFB 0.10.25**, **XeGfxAGDC 0.1.2**, and **XeGfxAccel 0.9.20**: under `xegfxextdp=desktop`, `XeGfxIntelFB` waits up to 4000 ms for `XeGfxExtFB` and sets `xegfx-intelfb-vram-ready` so `XeGfxAGDC` registers both heads before `WindowServer` opens them (`idx >= 1` returns 8 bpc); `XeGfxAccel` registers head 4 (Pipe A) and head 1 (Pipe C) with `xf_place_avoid` keeping dual `xeflip` GGTT slots non-overlapping.
+  - S3 sleep/wake auto-restore (`xeintelfbsleep=1`): suspends Pipe C, guards MMIO while asleep, rewrites 9216 scanout PTEs at GGTT `0x80fa0000` on wake (`xg_i915_extdp_restore_ggtt`), runs `audio_wake(1)`, and retries `enable()` up to 12 times asynchronously 200 ms after resume.
 - **v0.5** (pure Intel iGPU):
   - **XeGfxIntelFB 0.10.25** (`kexts/XeGfxIntelFB/`): added 60 Hz / 165 Hz / ProMotion LRR mode switching (`measureHwHz100()`), fixed hardware cursor tearing and Shake-to-Locate shrink ghosting with 3 rotating slots flushed via `clflushopt` + `mfence` (`curFlushRange()`), `CUR_CTL -> CUR_POS -> CUR_BASE` write ordering, scanline evasion (`curEvadeUnsafeScanline()`), and `debug.xeintelfb_cur_sync=2`, and gated `xifbIopArmed()` on `xegfx-iop-live`.
   - **XeGfxAccel 0.9.20** (`kexts/XeGfxAccel/accel/`) and **XeGfxAGDC 0.1.2** (`kexts/XeGfxAGDC/`): updated `xeflip` to `0.9.20`, added `'XGDR'` selector `5` (`nvXeSurfWait` blocking surface sync with selector `2` fallback) alongside **XeEncVT** GT1 RC6/`Wa_22016122933` encode fixes, sandbox `_sysconf` handling, and AQP bitrate-drop QP compensation (`6 * log2(old/new)`, high-res min QP `22.0`, idle floor `24.5`), and updated Display 14 `xeflip_core.h` plane scaler (`xf_scaler_phase()` u2.13 + `PS_PHASE_TRIP`, `PLANE_WM`/SAGV scaling, `PIPE_DSL` vblank evasion; default still `0`); under `xegfx=1`, `NVRMAGDC` auto-arms AGDC+K5 and `NVAccel` runs `autoArmWork`/`tryAutoArmNow` while skipping `deliverModeChange()` before `WindowServer` opens the framebuffer (`fbOpened`) to avoid startup crashes, marking `xegfx-iop-live` after the first `performTransaction`.
@@ -34,6 +39,7 @@ Experimental build under ongoing optimization, tested on one machine; source and
 
 Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560x1600`, `dl_hz=164.85`, `debug.nvaccel_xeflip_scaler=0`, `async_worker=1`, `threads=16`):
 
+- **v0.6** (2026-12-20 Display 14 external DP on `16IAX10` + `LG ULTRAGEAR`): TC1 and TC2 both drive Pipe C (`2560x1440@143.973Hz`, `link=540000KHz x4`, `cr=1 eq=1`, `iir=00000000`, `debug.nvaccel_xeflip=1`). `XeGfxIntelFB: extfb handoff: waited 550 ms (started=1 done=0)`; `SPDisplaysDataType` lists internal `1920x1200@165.00Hz` (`unit=0`, `3840x2400px`) and `LG ULTRAGEAR` `2560x1440@144.00Hz` (`unit=1`), persisting across reboot without hard-coded modes. DDC returns `ddc(0x10): ok cur=54 max=100`; Pipe C audio reports `aud: en=1 eld=36B`. Boot guards cleared to `%00` after 120 s. After a 68 s S3 sleep and 4.468 s manual wake: `restored 9216 scanout PTEs at GGTT 0x80fa0000`, `S3 resume enable(tc=0 mode=0 hpd=0x1 attempt=1) -> 0`, `S3 wake sync: Pipe C active (TC1 2560x1440 changed=0)`, `DidWake true + 1 x false (0x0/0x0)`, `iir=00000000`, `aud: en=1 eld=36B`, `ddc(0x10): ok cur=54 max=100`. Host unit test `test_extdp_core`: `ALL PASSED (12/12 test suites)`.
 - **v0.5** (2026-12-18 ACPI S3 with `xeintelfbsleep=1`): Display 14 eDP OLED S3 resume (`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`), `exec=6/6`, 3 S3 cycles with `WindowServer` preserved, `debug.xegfx_mem` `misses=0` (down from `9781` in 5 min), `xegfx_surface_gpu_timeouts=0`.
 - **v0.5** (2026-12-15 shader cache & Sidecar `XeEncVT`): `WindowServer` boot CPU dropped `182.80 s -> 76.41 s` (`spvcache-xe`) -> `42.58 s` (first cold `nvmtl-mesa` build of 620 files); warm caches hold 1,110 files in `nvmtl-mesa` and 395 files / 6.4 MiB (`0` misses) in `spvcache-xe`. Wireless Sidecar on `tier=xe-h264` (`22 Mbps`, `MaxKeyInt=0`) measures ~55 fps (`CGDS_RATE`), `Enc_time 8-10 ms`, `drop_fps=0.00`, `Uplink PLR=0.00%`, `RTT 4-5 ms`.
 - **v0.5** (`XeGfxAccel 0.9.20` `xeflip_pipeline=1`, `XeGfxIntelFB 0.10.25`): `drag_bench` `1920x1200` HiDPI at `ProMotion 165 Hz` (`hw_hz 165.16-165.70 Hz`): opaque `159.8-161.9 FPS`, blur `163.4 FPS` (`98.2%` intervals at `6.06 ms`); `120 Hz` (`hw_hz 120.29 Hz`): opaque `114.3 FPS`; `60 Hz` (`59.90 Hz` measured): opaque `58.0 FPS`, blur `59.4 FPS`.
@@ -47,8 +53,11 @@ Tested on Legion 5 Pro 2025 (`8086:7D67`, `1920x1200` HiDPI = `3840x2400 -> 2560
 
 - `debug.nvaccel_xeflip_scaler=1` cannot run Display 14 plane scaling for `3840x2400 -> 2560x1600 @ 165 Hz` (`1920x1200` HiDPI): panel pixel clock (`2760 x 1632 @ 165 Hz`, unchanged under LRR `4488 @ 60 Hz`) is `743.2 MHz`, so `1.5 x 1.5 = 2.25x` downscale requires `1,672.2 MHz` (`CDCLK >= 836.1 MHz` at 2 PPC) while `CDCLK_CTL` runs at `480.0 MHz` (`2x = 960 MHz`) and Display 14 silicon tops out at `652.8 MHz` (`2x = 1,305.6 MHz`). `xf_scaler_cdclk_ok()` keeps `3840x2400 -> 2560x1600` on the 16-thread CPU SWAR path (~`1.0 ms`/frame), with `xeflip_core.h` retaining `xf_scaler_phase()` (`PS_PHASE_TRIP`), `PLANE_WM`/SAGV watermark scaling, and `PIPE_DSL` vblank evasion for lighter ratios or lower-clock modes (default `0`).
 - Only tested on Lenovo Legion 5 Pro 2025 (`8086:7D67`, Samsung OLED `ATNA60HS01-0`) with `XeGfx 0.0.48` and `XeGfxAGDC 0.1.2`.
-- `XeGfxIntelFB` only drives the internal eDP panel.
-- ACPI S3 sleep/wake requires `xeintelfbsleep=1` and is only verified on the `ATNA60HS01-0` Display 14 non-DSC eDP 1.4 panel; S0ix standby is unsupported.
+- `XeGfxIntelFB` only drives the internal eDP panel; external DisplayPort on Pipe C uses `XeGfxExtFB` (`xegfxextdp=desktop`, default 8 bpc; internal 10 bpc is unaffected).
+- `xegfxextmode` only accepts an EDID mode index, not a `WxH@Hz` string.
+- Display-only sleep (without full system S3) does not power down Pipe C over DPMS.
+- On `16IAX10`, `pmset schedule wake` RTC alarms do not wake the laptop from S3; wake with power button, keyboard, or lid.
+- ACPI S3 sleep/wake requires `xeintelfbsleep=1` and is only verified on the `ATNA60HS01-0` Display 14 non-DSC eDP 1.4 panel and `LG ULTRAGEAR` on TC1; S0ix standby is unsupported.
 - `Safari` (`com.apple.WebKit.GPU`) HEVC playback still falls back to `VCPHEVC`: `WebKit.GPU` enforces `flags=0x2000(library-validation)` so it cannot load `XeMTLDriver.bundle`, and VideoToolbox resolves `FigRegistry` in the client process (scanning `/System/Library/Video/Plug-Ins` only) and forwards `DecoderID=com.apple.videotoolbox.videodecoder.hevc.vcp` to `VTDecoderXPCService` even though `XeDecVT` is registered inside `VTDecoderXPCService`.
 - Cold-start CLI processes calling `VTDecompressionSessionCreate` before loading Metal fall back to software decoding on the first call (~887-900 ms) because `FigRegistryCopyFilteredItemList` runs before Metal device initialization registers `XeDecVT`; the second and later calls in the same process (~0.4 ms) use `XeDecVT`.
 - HDR output is not supported (DPCD `0x340`-`0x357` is used only for SDR nit brightness on the internal OLED panel).
@@ -60,6 +69,7 @@ Mixed, by folder (see [NOTICE](NOTICE) for the full table):
 - `kexts/XeGfxIntelFB/`, `shim/`, `kext/`, `harness/`, `tools/`, `docs/`, `userland/` scripts, and `build/`: BSD 2-Clause (`LICENSE`).
 - `plugin/` (except `plugin/xedecvt/` and `plugin/xeencvt/`), `kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`, and `kexts/NMIntelFB/`: PolyForm Noncommercial 1.0.0 (`licenses/PolyForm-Noncommercial-1.0.0.md`).
 - `plugin/xedecvt/` and `plugin/xeencvt/` (authored by `KSLengYu`): dual-licensed `MIT OR BSD-2-Clause` (`licenses/MIT.txt`).
+- `kexts/XeGfxExtFB/`, `shim/include/xg_extdp*.h`, `shim/src/xnu/xg_extdp_xnu.cpp`, `xkpi/src/i915/xg_display_extdp.c`, `tools/xegfx-extdp.c`, and `tools/test_extdp_core.c`: MIT (`licenses/MIT.txt`).
 - `translator/`: LGPL-3.0 (`translator/LICENSE`).
 - Source and build scripts only; no prebuilt `.kext` or Mach-O binaries are included.
 

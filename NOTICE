@@ -23,6 +23,12 @@ XeGfx carries every part of the Intel driver, and not all of it is under
 BSD-2. Each folder keeps the licence of the code it came from:
 
   shim/, harness/, tools/, kext/, docs/      BSD 2-Clause (LICENSE)
+  shim/include/xg_extdp*.h,                  MIT (licenses/MIT.txt)
+  shim/src/xnu/xg_extdp_xnu.cpp,
+  xkpi/src/i915/xg_display_extdp.c,
+  kexts/XeGfxExtFB/,
+  tools/xegfx-extdp.c,
+  tools/test_extdp_core.c
   kexts/XeGfxIntelFB/                        BSD 2-Clause, written for XeGfx
   xkpi/                                      per file, see xkpi/NOTICE.md
                                              (MIT, BSD-2, PolyForm Noncommercial
@@ -49,5 +55,5 @@ keep the notices. translator/ is a fork of steelbrain's metal2vulkan.
 XeGfxAccel compiles against headers from NVIDIA's open-gpu-kernel-modules
 (MIT, licenses/NVIDIA-open-gpu-kernel-modules-COPYING.txt), fetched
 separately like drm-kmod. Mesa's licence is in licenses/Mesa-license.rst.
-The MIT licence text for plugin/xedecvt/ and plugin/xeencvt/ (dual-licensed
-MIT OR BSD-2-Clause) is in licenses/MIT.txt.
+The MIT licence text for plugin/xedecvt/, plugin/xeencvt/ (dual-licensed
+MIT OR BSD-2-Clause), kexts/XeGfxExtFB/, and xg_extdp* is in licenses/MIT.txt.

@@ -4,7 +4,7 @@
 
 面向 Arrow Lake-HX Intel Xe 核显（`8086:7D67`）的纯核显 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（`137618a`）分支，在 Lenovo Legion 5 Pro 2025（内置三星 OLED `ATNA60HS01-0` `2560x1600 @ 165 Hz`、运行 `1920x1200` HiDPI、macOS `26.7.3` `25G342`）上实测。
 
-本仓库目前为实验版本，部分使用体验尚不完善，实机仅在单台设备验证。`v0.5` 起已移除双屏/混合双显相关脚本与 `LegionHybrid` 代码（另建独立仓库维护），本仓库只保留纯 Intel Xe 核显部分，仅含源码与构建脚本。
+本仓库目前为实验版本，部分使用体验尚不完善，实机仅在单台设备验证。`v0.5` 起已移除双显/独显混合相关脚本与 `LegionHybrid` 代码（另建独立仓库维护）；`v0.6` 起新增纯 Intel Xe 核显 Display 14 外接 DP 支持（`xegfxextdp=desktop`），仅含源码与构建脚本。
 
 ## 致谢与来源
 
@@ -15,6 +15,12 @@
 - `zdienos`（[xegfx-thinkbook14plus-mtl#7](https://github.com/samwu07/xegfx-thinkbook14plus-mtl/issues/7)）：三星 OLED eDP DPCD AUX 亮度调光测试记录，用于实现 `auxbl`。
 
 ## 本分支改动
+
+- **v0.6 外接 DP**（Display 14 Pipe C，纯核显）：
+  - 核心与工具（`xkpi/src/i915/xg_display_extdp.c`、`shim/include/xg_extdp{,_core}.h`、`shim/src/xnu/xg_extdp_xnu.cpp`、`shim/src/xnu/xg_kext.cpp`、`tools/xegfx-extdp.c`、`tools/test_extdp_core.c`）：新增 `xegfxextdp=probe|arm|desktop`（可选 `xegfxextport=<0..3>`、`xegfxextmode=<idx>`）、TC/C20/TBT/Pipe C 点亮、36 MiB 扫描缓冲、I2C-over-DP-AUX（DDC/CI）与 Pipe C 音频（36 B ELD v2）；`probe` 模式 0 次 MMIO 写、0 次 PCODE 调用。
+  - **XeGfxExtFB 0.1.0**（`kexts/XeGfxExtFB/`、`build/build_xegfxextfb.sh`）：Pipe C 独立 `IOFramebuffer`（`IOFBDependentIndex=1`，不依赖 `IONDRVSupport`，`-xegfxextfboff` 可禁用），带 `IOFramebufferI2CInterface` 电源门控、120 s NVRAM 开机守卫（`xegfxextfb-starts`）、无锁 `pmSleepWakeHandler` 以及 `sleepTap` / `familyDidWake` 唤醒恢复（补发 `kIOFBNotifyDidWake`、`DidPowerOn` 并恢复 `pagingState`）。
+  - 双屏联动（`XeGfxIntelFB 0.10.25`、`XeGfxAGDC 0.1.2`、`XeGfxAccel 0.9.20`）：`xegfxextdp=desktop` 下 `XeGfxIntelFB` 等待 `XeGfxExtFB` 启动（最多 4000 ms）并置 `xegfx-intelfb-vram-ready`，让 `XeGfxAGDC` 在 `WindowServer` 打开前注册双屏（`idx >= 1` 返回 8 bpc）；`XeGfxAccel` 注册 head 4（Pipe A）与 head 1（Pipe C），双 `xeflip` 通过 `xf_place_avoid` 避让 GGTT 槽位。
+  - S3 休眠唤醒（`xeintelfbsleep=1`）：睡前关闭 Pipe C 并屏蔽睡眠期 MMIO；唤醒后重写 GGTT `0x80fa0000` 处 9216 页扫描 PTE（`xg_i915_extdp_restore_ggtt`），调用 `audio_wake(1)` 并在 200 ms 后异步重建（最多重试 12 次）。
 
 - **XeGfxIntelFB 0.10.25**（`kexts/XeGfxIntelFB/`）：
   - 将 `bootvram` 移植到 `0.10`（追加 stolen-memory 显存范围、补齐 `IOFBDependentID`/`IOFBDependentIndex`/EDID `NVRMTiming`），绕开 OLED 不兼容的 PWM 背光类（搭配 `XeGfxAGDC 0.1.2`）。
@@ -38,6 +44,7 @@
 
 测试机：Lenovo Legion 5 Pro 2025（`8086:7D67`，内屏 `1920x1200` HiDPI = `3840x2400 -> 2560x1600`，`debug.nvaccel_xeflip_scaler=0`，`async_worker=1`，`threads=16`）：
 
+- **v0.6**（2026-12-20 `16IAX10` + `LG ULTRAGEAR` 外接 DP）：TC1 与 TC2 均可驱动 Pipe C（`2560x1440@143.973Hz`、`link=540000KHz x4`、`cr=1 eq=1`、`iir=00000000`、`debug.nvaccel_xeflip=1`）。`XeGfxIntelFB: extfb handoff: waited 550 ms (started=1 done=0)`；`SPDisplaysDataType` 同时列出内屏 `1920x1200@165.00Hz`（`unit=0`，`3840x2400px`）与 `LG ULTRAGEAR` `2560x1440@144.00Hz`（`unit=1`），未写死分辨率，重启后自动恢复。`ddc(0x10): ok cur=54 max=100`，`aud: en=1 eld=36B`，120 s 后 3 个 NVRAM 守卫变量均清为 `%00`。68 s S3 睡眠、手动按键 4.468 s 唤醒后：`restored 9216 scanout PTEs at GGTT 0x80fa0000`、`S3 resume enable(tc=0 mode=0 hpd=0x1 attempt=1) -> 0`、`S3 wake sync: Pipe C active (TC1 2560x1440 changed=0)`、`DidWake true + 1 x false (0x0/0x0)`、`iir=00000000`、`aud: en=1 eld=36B`、`ddc(0x10): ok cur=54 max=100`。主机单元测试 `test_extdp_core`：`ALL PASSED (12/12 test suites)`。
 - **v0.5**（2026-12-18 `xeintelfbsleep=1` ACPI S3）：Display 14 eDP OLED 冷恢复完成（`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`），`exec=6/6`，连续 3 轮 S3 `WindowServer` 存活，`debug.xegfx_mem` `misses=0`（修复前 5 分钟 `9781`），`xegfx_surface_gpu_timeouts=0`。
 - **v0.5**（2026-12-15 缓存与无线随航）：`WindowServer` 开机 CPU 耗时从 `182.80 s` 降到 `76.41 s`（`spvcache-xe`）再到 `42.58 s`（首轮 `nvmtl-mesa` 编译 620 个文件）；热缓存含 `nvmtl-mesa` 1,110 个文件与 `spvcache-xe` 395 个文件 / 6.4 MiB（`0` 次未命中）。无线随航 `tier=xe-h264`（`22 Mbps`、`MaxKeyInt=0`）`CGDS_RATE` 约 `55 fps`，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
 - **v0.5**（`XeGfxAccel 0.9.20` `xeflip_pipeline=1`、`XeGfxIntelFB 0.10.25`）：`drag_bench` `1920x1200` HiDPI 下 `ProMotion 165 Hz`（`hw_hz 165.16-165.70 Hz`）不透明 `159.8-161.9 FPS`、毛玻璃 `163.4 FPS`（`98.2%` 帧间隔稳定 `6.06 ms`）；`120 Hz`（`hw_hz 120.29 Hz`）不透明 `114.3 FPS`；`60 Hz`（1 秒实测 `59.90 Hz`）不透明 `58.0 FPS`、毛玻璃 `59.4 FPS`。
@@ -50,7 +57,11 @@
 
 - `debug.nvaccel_xeflip_scaler=1` 无法在 `3840x2400 -> 2560x1600 @ 165 Hz`（`1920x1200` HiDPI）上启用 Display 14 硬件平面缩放：面板像素时钟为 `743.2 MHz`（`2760 x 1632 @ 165 Hz`，LRR 降频到 `60 Hz` 时仅拉长 `VTOTAL=4488`、像素时钟不变），`1.5 x 1.5 = 2.25x` 缩减需要 `1,672.2 MHz` 吞吐（2 PPC 下要求 `CDCLK >= 836.1 MHz`），超出当前 `CDCLK_CTL` `480.0 MHz`（`2x = 960 MHz`）及 Display 14 硬件上限 `652.8 MHz`（`2x = 1,305.6 MHz`）。因此 `xf_scaler_cdclk_ok()` 会将该分辨率留在 16 线程 CPU SWAR 路径（约 `1.0 ms`/帧）；`xeflip_core.h` 中的 `xf_scaler_phase()`（`PS_PHASE_TRIP`）、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` 避让保留给更小缩放比或低时钟场景，默认仍为 `0`。
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
-- `XeGfxIntelFB` 仅驱动内置 eDP 面板，不处理双显机器的外接显卡输出；ACPI S3 睡眠唤醒需加 `xeintelfbsleep=1` 且仅在 `ATNA60HS01-0` Display 14 无 DSC eDP 1.4 面板实测，不支持 S0ix 待机。
+- `XeGfxIntelFB` 仅驱动内置 eDP 面板；核显外接 DP 由 `XeGfxExtFB` 驱动（`xegfxextdp=desktop`，默认 8 bpc，内屏 10 bpc 不受影响）。
+- `xegfxextmode` 只接受 EDID 模式下标，不解析 `WxH@Hz` 字符串。
+- 单独息屏（非系统 S3 睡眠）不会对 Pipe C 执行 DPMS 断电。
+- 这台 `16IAX10` 固件不响应 `pmset schedule wake` RTC 定时唤醒，S3 需按电源键、敲键盘或开盖唤醒。
+- ACPI S3 睡眠唤醒需加 `xeintelfbsleep=1`，目前仅在 `ATNA60HS01-0` Display 14 无 DSC eDP 1.4 面板与 TC1 所接 `LG ULTRAGEAR` 实测，不支持 S0ix 待机。
 - Safari（`com.apple.WebKit.GPU`）播放 HEVC 仍走 `VCPHEVC` 软解：`WebKit.GPU` 启用了 `library-validation`，无法加载 `/Library/GPUBundles/XeMTLDriver.bundle`；VideoToolbox 在客户端进程内的 `FigRegistry`（只扫描 `/System/Library/Video/Plug-Ins`）选型后把 `DecoderID` 指定为 `com.apple.videotoolbox.videodecoder.hevc.vcp` 发往 `VTDecoderXPCService`，导致服务侧已注册的 `XeDecVT` 不会被选中。
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 - 不支持 HDR 输出（DPCD `0x340`-`0x357` 仅用于内置 OLED 的 SDR 亮度调节）。
@@ -62,6 +73,7 @@
 - `kexts/XeGfxIntelFB/`、`shim/`、`kext/`、`harness/`、`tools/`、`docs/`、`userland/` 脚本与 `build/`：BSD 2-Clause（`LICENSE`）。
 - `plugin/`（不含 `plugin/xedecvt/` 与 `plugin/xeencvt/`）、`kexts/XeGfxAccel/`、`kexts/XeGfxAGDC/` 与 `kexts/NMIntelFB/`：PolyForm Noncommercial 1.0.0（`licenses/PolyForm-Noncommercial-1.0.0.md`）。
 - `plugin/xedecvt/` 与 `plugin/xeencvt/`（`KSLengYu` 编写）：`MIT OR BSD-2-Clause` 双协议（`licenses/MIT.txt`）。
+- `kexts/XeGfxExtFB/`、`shim/include/xg_extdp*.h`、`shim/src/xnu/xg_extdp_xnu.cpp`、`xkpi/src/i915/xg_display_extdp.c`、`tools/xegfx-extdp.c` 与 `tools/test_extdp_core.c`：MIT（`licenses/MIT.txt`）。
 - `translator/`：LGPL-3.0（`translator/LICENSE`）。
 - 仓库仅含源码与构建脚本，不附带编译好的 `.kext` 或 Mach-O 二进制文件。
 

@@ -7,6 +7,7 @@
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <string.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
@@ -1157,6 +1158,28 @@ public:
         }
         if (xifbBlGet() >= 0) xifbBlAttachHandler(this);   // <auxbl> before the display starts and searches under its framebuffer
         bool vram = OSDynamicCast(IOPCIDevice, provider) && xifbAddConsoleRange(provider);
+        if (vram) {
+            provider->setProperty("xegfx-intelfb-vram-ready", kOSBooleanTrue);
+            int xe = 0, xeOff = 0, safe = 0, extOff = 0;
+            char extMode[16] = {};
+            if (PE_parse_boot_argn("xegfx", &xe, sizeof xe) && xe == 1 &&
+                !PE_parse_boot_argn("-xegfxoff", &xeOff, sizeof xeOff) &&
+                !PE_parse_boot_argn("-x", &safe, sizeof safe) &&
+                !PE_parse_boot_argn("-xegfxextfboff", &extOff, sizeof extOff) &&
+                PE_parse_boot_argn("xegfxextdp", extMode, sizeof extMode) &&
+                strcmp(extMode, "desktop") == 0) {
+                uint32_t waitedMs = 0;
+                bool extStarted = false, extDone = false;
+                for (uint32_t i = 0; i < 160; i++) {
+                    extStarted = (provider->getProperty("xegfx-extfb-started") == kOSBooleanTrue);
+                    extDone = (provider->getProperty("xegfx-extdp-done") == kOSBooleanTrue);
+                    if (extStarted || extDone) break;
+                    IOSleep(25);
+                    waitedMs += 25;
+                }
+                XIFBLOG("extfb handoff: waited %u ms (started=%d done=%d)", waitedMs, extStarted ? 1 : 0, extDone ? 1 : 0);
+            }
+        }
         bool ok = IONDRVFramebuffer::start(provider);
         // the name is still the class name here; it becomes ".Display_boot" when the boot NDRV opens it
         XIFBLOG("IONDRVFramebuffer start %s, name %s", ok ? "ok" : "FAILED", getName());

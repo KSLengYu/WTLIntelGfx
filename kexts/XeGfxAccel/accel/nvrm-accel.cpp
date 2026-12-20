@@ -515,6 +515,13 @@ public:
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fBootNote = nullptr;   // NMX_XEGFX: Apple's boot framebuffer on the iGPU
+    IONotifier *fExtNote = nullptr;    // NMX_XEGFX: Pipe C external DP framebuffer
+    struct thread_call *fLateRegCall = nullptr;
+    static void lateRegWork(void *p0, void *) {
+        NVAccel *me = (NVAccel *)p0;
+        if (me && me == gAccel && gNvAccelArmed)
+            me->registerFramebuffer(1);
+    }
     static NVAccel *gAccel;
     IOService *fFB = nullptr;
     IOService *volatile fFBs[kNvMaxFB] = {};
@@ -529,13 +536,15 @@ public:
         OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
         if (num) idx = num->unsigned32BitValue();
 #ifdef NMX_XEGFX
-        // the Intel panel is head 4 here, the slot the NVIDIA build gives another GPU's panel (the copy path); a boot
-        // framebuffer on any other device is not ours
-        if (me->fPCI && newService->getProvider() != me->fPCI) {
+        // Internal OLED is head 4 (Pipe A); external DP (XeGfxIntelExtFramebuffer) is head 1 (Pipe C).
+        IOService *prov = newService->getProvider();
+        for (int hops = 0; prov && !prov->metaCast("IOPCIDevice") && hops < 4; hops++)
+            prov = prov->getProvider();
+        if (me->fPCI && prov != me->fPCI) {
             ALOG("%s is on another device -- not ours", newService->getName());
             return true;
         }
-        idx = 4;
+        idx = newService->metaCast("XeGfxIntelExtFramebuffer") ? 1u : 4u;
 #endif
         const char *what = "kept";
         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
@@ -567,9 +576,16 @@ public:
 #endif
         unsigned before = me->fDM ? me->fDM->getFramebufferCount() : 0xFFFFFFFFu;
         ALOG("%s published -- display machine framebuffer count = %u (index %u %s)", newService->getName(), before, idx, what);
-        if (gNvAccelArmed)
+        if (gNvAccelArmed) {
+#ifdef NMX_XEGFX
+            if (idx == 1 && me->fLateRegCall) {
+                ALOG("  index 1 (XeGfxExtFB) published AFTER arm -- scheduling registerFramebuffer(1)");
+                thread_call_enter(me->fLateRegCall);
+            } else
+#endif
             ALOG("  index %u published AFTER the arm: it gets a pipe only when debug.xegfx_accelfb=3 is written again, "
                  "and WindowServer composites it only after a WindowServer restart", idx);
+        }
         else
             ALOG("  to register it:  sudo sysctl -w debug.xegfx_accelfb=1   (2 = re-run the family's own sweep)");
         return true;
@@ -714,6 +730,13 @@ public:
     }
     unsigned registerPendingLocked(const char *why) {
         unsigned added = 0;
+#ifdef NMX_XEGFX
+        static const unsigned kOrder[2] = { 4u, 1u };
+        for (unsigned oi = 0; oi < 2u; oi++) {
+            unsigned i = kOrder[oi];
+            IOService *fb = fFBs[i];
+            if (!fb) continue;
+#else
         for (unsigned i = 0; i < kNvMaxFB; i++) {
             IOService *fb = fFBs[i];
             if (!fb) {
@@ -726,6 +749,7 @@ public:
                          "this walk", why, i, gNvHeadsPublished);
                 break;
             }
+#endif
             if (fFBRegistered & (1u << i)) continue;
             if (i == 4 && !gNvIgpu) break;   // the Intel panel waits for debug.xegfx_igpu=1
             unsigned b = fDM->getFramebufferCount();
@@ -1094,6 +1118,11 @@ public:
                 fBootNote = addMatchingNotification(gIOFirstPublishNotification, bm, &NVAccel::fbPublished, this, nullptr, 0);
                 bm->release();
             }
+            fLateRegCall = thread_call_allocate(&NVAccel::lateRegWork, this);
+            if (OSDictionary *em = serviceMatching("XeGfxIntelExtFramebuffer")) {
+                fExtNote = addMatchingNotification(gIOFirstPublishNotification, em, &NVAccel::fbPublished, this, nullptr, 0);
+                em->release();
+            }
             if (xegfxAutoEnabled()) {
                 fAutoArmCall = thread_call_allocate(&NVAccel::autoArmWork, this);
                 if (fAutoArmCall) {
@@ -1213,6 +1242,12 @@ public:
         stopTemperature();
 #ifdef NMX_XEGFX
         if (fPmNote) { fPmNote->remove(); fPmNote = nullptr; }
+        if (fExtNote) { fExtNote->remove(); fExtNote = nullptr; }
+        if (fLateRegCall) {
+            thread_call_cancel(fLateRegCall);
+            while (!thread_call_free(fLateRegCall)) { thread_call_cancel(fLateRegCall); IOSleep(5); }
+            fLateRegCall = nullptr;
+        }
         if (fAutoArmCall) {
             fAutoArmStop = 1;
             thread_call_cancel(fAutoArmCall);
@@ -1377,6 +1412,12 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     m->fBytes   = r.actualSize;
 #ifdef NMX_XEGFX
     m->fKva     = r.kva;
+    if (r.handle) {
+        if (IOMemoryDescriptor *smd = OSDynamicCast(IOMemoryDescriptor, (OSObject *)r.handle)) {
+            smd->retain();
+            m->fScanoutMd = smd;
+        }
+    }
 #endif
     *(volatile unsigned long long *)((unsigned char *)m + 0xc8) = r.phys;
     ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u, res %p) -> vidmem %p over the LIVE SCANOUT "
@@ -1423,6 +1464,7 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
 #ifdef NMX_XEGFX
     // system memory: the buffer itself, never a device range over the made-up phys; the scanout is the real aperture
     if (m->fScanout) {
+        if (m->fScanoutMd) { m->fScanoutMd->retain(); fApDesc = m->fScanoutMd; return fApDesc; }
         IODeviceMemory *sd = IODeviceMemory::withRange((IOPhysicalAddress)m->fPhys, (IOPhysicalLength)m->fBytes);
         if (sd) fApDesc = sd;
         return fApDesc;
@@ -1517,6 +1559,7 @@ void NVVidMemory::deallocPhysical()
 {
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
+        if (fScanoutMd) { fScanoutMd->release(); fScanoutMd = nullptr; }
         fPhys = 0; fBytes = 0; fScanout = false;
         *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = 0;
         return;
@@ -1562,6 +1605,7 @@ void NVVidMemory::free()
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
     }
+    if (fScanoutMd) { fScanoutMd->release(); fScanoutMd = nullptr; }
     releaseParked();
     IOAccelVidMemory::free();
 }
@@ -1999,7 +2043,26 @@ static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
     gIopVblWaitUs = (int)nvXeUs(t0);
     return true;
 }
-// Pure-integer 64-bit SWAR anti-aliased downscaler (zero FPU/SSE): fused single-pass 3:2 area-box filter
+static bool nvXeWaitVblankPipe(IOPCIDevice *pci, int pipeIdx, unsigned h)
+{
+    if (pipeIdx < 0 || pipeIdx >= 4) return nvXeWaitVblank(pci, h);
+    if (!pci) return false;
+    if (!gXeMmio) gXeMmio = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!gXeMmio || gXeMmio->getLength() < 0x80000) return false;
+    volatile uint32_t *r = (volatile uint32_t *)gXeMmio->getVirtualAddress();
+    if (!(r[(0x70008 + pipeIdx * 0x1000) / 4] & 0x80000000u)) return false;
+    volatile uint32_t *dsl = &r[(0x70000 + pipeIdx * 0x1000) / 4];
+    const uint64_t t0 = mach_absolute_time();
+    for (;;) {
+        const unsigned line = *dsl & 0xfffffu;
+        if (line >= h) break;
+        const uint64_t us = nvXeUs(t0);
+        if (us > 25000) { gIopVblWaitUs = (int)us; return false; }
+        if (h - line > h / 3) IOSleep(1); else IODelay(5);
+    }
+    gIopVblWaitUs = (int)nvXeUs(t0);
+    return true;
+}
 // with optional 64-bit GPR non-temporal stores (movntiq) and persistent multi-thread slice pool.
 static inline unsigned nvXePack32(uint64_t rb, unsigned g)
 {
@@ -2503,7 +2566,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     const bool doScale = (w != q.width || h != q.height);
 #ifdef NMX_XEGFX
-    if (doScale && (head != 4 || q.pitch < 4u * q.width))
+    if (doScale && ((head != 4 && head != 1) || q.pitch < 4u * q.width))
 #else
     if (doScale)
 #endif
@@ -2516,17 +2579,25 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
 #ifdef NMX_XEGFX
-    if (doScale && head == 4) {
-        if (gIopVblSync) OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, q.height) ? &gCntIopVblHit : &gCntIopVblMiss);
+    int vblPipe = 0;
+    if (head == 1) {
+        vblPipe = 2;
+        if (OSNumber *pn = OSDynamicCast(OSNumber, fb->getProperty("XeGfxExtPipe"))) {
+            unsigned pv = pn->unsigned32BitValue();
+            if (pv >= 1u && pv < 4u) vblPipe = (int)pv;
+        }
+    }
+    if (doScale && (head == 4 || head == 1)) {
+        if (gIopVblSync) OSAddAtomic64(1, nvXeWaitVblankPipe(a->fPCI, vblPipe, q.height) ? &gCntIopVblHit : &gCntIopVblMiss);
         const uint64_t t0 = mach_absolute_time();
         if (gIopClflush) nvXeIopClflush(src, (size_t)h * pitch);
         nvXeScaleDispatch((unsigned int *)d, q.width, q.height, dpr, (const unsigned int *)src, w, h, spr, -1, 1, is10, is10);
         __asm__ __volatile__("sfence" ::: "memory");
         gIopCopyUs = (int)nvXeUs(t0);
         if (gIopCopyUs > gIopCopyUsMax) gIopCopyUsMax = gIopCopyUs;
-    } else if (head == 4 && gIopVblSync) {
+    } else if ((head == 4 || head == 1) && gIopVblSync) {
         nvXeIopCapture(d, dpr, w, h, 2);
-        OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, h) ? &gCntIopVblHit : &gCntIopVblMiss);
+        OSAddAtomic64(1, nvXeWaitVblankPipe(a->fPCI, vblPipe, h) ? &gCntIopVblHit : &gCntIopVblMiss);
         nvXeIopCapture(d, dpr, w, h, 3);   // anything written into the panel during the vblank (a kernel cursor) shows here
         const uint64_t t0 = mach_absolute_time();
         if (gIopClflush) nvXeIopClflush(src, (size_t)h * pitch);
@@ -2539,6 +2610,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         } else if (pitch == q.pitch) memcpy((void *)d, (const void *)src, (size_t)h * pitch);
         else for (unsigned y = 0; y < h; y++)
             memcpy((void *)(d + (unsigned long)y * dpr), (const void *)(src + (unsigned long)y * spr), (size_t)words * 4);
+        __asm__ __volatile__("sfence" ::: "memory");
         gIopCopyUs = (int)nvXeUs(t0);
         nvXeIopCapture(d, dpr, w, h, 1);
         nvXeIopCapLater(d, dpr, src, spr, w, h);
@@ -2552,7 +2624,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         else      { for (unsigned x = 0; x < words; x++) dp[x] = sp[x]; }
     }
 #ifdef NMX_XEGFX
-    if (head == 4) nvXeFlipHome();   // <xeflip> the frame just copied is in the boot framebuffer: show that again
+    if (head == 4 || head == 1) nvXeFlipHome(head);   // <xeflip> the frame just copied is in the boot framebuffer: show that again
 #endif
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);

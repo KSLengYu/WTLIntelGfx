@@ -26,6 +26,7 @@
 #include "xg_fd.h"
 #include "xg_vmap.h"
 #include "xg_fbreloc.h"
+#include "xg_extdp.h"
 
 extern "C" {
 void xg_start_stage(int stage);
@@ -268,12 +269,26 @@ xg_set_auto_state(uint32_t st)
 	gpu->release();
 }
 
+static void
+xg_mark_extdp_done(void)
+{
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return;
+	gpu->setProperty("xegfx-extdp-done", kOSBooleanTrue);
+	gpu->release();
+}
+
 static bool
 xg_igpu_fb_ready(void)
 {
 	IOPCIDevice *gpu = xg_find_igpu();
 	if (!gpu)
 		return false;
+	if (gpu->getProperty("xegfx-intelfb-vram-ready") == kOSBooleanTrue) {
+		gpu->release();
+		return true;
+	}
 	bool ready = false;
 	if (OSIterator *it = gpu->getChildIterator(gIOServicePlane)) {
 		while (OSObject *o = it->getNextObject()) {
@@ -322,6 +337,8 @@ xg_auto_boot_worker(thread_call_param_t, thread_call_param_t)
 	}
 	IOLockUnlock(gStageLock);
 	gAutoBootActive = 0;
+	if (gStage < 4)
+		xg_mark_extdp_done();
 	if (gStage == 7) {
 		xg_set_auto_state(2);
 		IOLog("XeGfx: xegfx=1 auto-boot reached stage 7\n");
@@ -343,6 +360,7 @@ XeGfxResident::start(IOService *provider)
 	    !PE_parse_boot_argn("-x", &safeMode, sizeof safeMode)) {
 		if (xg_auto_tripped()) {
 			xg_set_auto_state(3);
+			xg_mark_extdp_done();
 			IOLog("XeGfx: xegfx=1 auto-boot guard tripped (xegfx-auto-starts >= 2); staying idle\n");
 		} else if (gAutoBootCall) {
 			xg_set_auto_state(1);
@@ -409,6 +427,7 @@ XeGfxResident::setPowerState(unsigned long state, IOService *whatDevice)
 		if (gpu)
 			gpu->release();
 		IOLog("XeGfx: S3 suspend start vid=0x%04x cmd=0x%04x inflight=%d\n", vid, cmd, inflight);
+		xg_extdp_on_suspend();
 		int rc = xg_i915_pm_suspend();
 		gPmDidSuspend = true;
 		IOLog("XeGfx: S3 suspend done rc=%d inflight=%d\n", rc, inflight);
@@ -424,6 +443,8 @@ XeGfxResident::setPowerState(unsigned long state, IOService *whatDevice)
 		gpu->setBusMasterEnable(true);
 	}
 	int rc = xg_i915_pm_resume();
+	if (rc == 0)
+		xg_extdp_on_resume();
 	struct xg_i915_state st;
 	int stRc = xg_i915_state(&st);
 	static struct xg_i915_exec ex;
@@ -905,6 +926,8 @@ xg_run_stage(int s)
 				if (gPmJoined && gPipeLit)
 					(void)xg_i915_display_s3_snapshot(gBootSurf, xg_boot_fb_size);
 			}
+			if (rc == 1)
+				xg_extdp_on_stage4();
 		}
 	}
 	if (s == 5)
@@ -1340,6 +1363,7 @@ _start(kmod_info_t *ki, void *)
 	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3", sizeof(xg_env));
 	for (auto *o : gOids)
 		sysctl_register_oid(o);
+	xg_extdp_init();
 	IOService::publishResource("XeGfxArm");
 	return KERN_SUCCESS;
 }
@@ -1351,6 +1375,7 @@ _stop(kmod_info_t *, void *)
 		return KERN_FAILURE;	/* no teardown yet */
 	for (auto *o : gOids)
 		sysctl_unregister_oid(o);
+	xg_extdp_fini();
 	thread_call_free(gWdogCall);
 	thread_call_cancel(gHoldCall);
 	thread_call_free(gHoldCall);

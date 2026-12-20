@@ -134,6 +134,29 @@ static inline int xf_slot_of(const struct xf *x, xf_u32 addr)
 	return -1;
 }
 
+/* validate an explicit pipe index p (0..3) and read its native geometry */
+static int xf_pipe_for(volatile xf_u8 *bar, int p, xf_u32 *pw_out, xf_u32 *ph_out, xf_u32 *pitch_out)
+{
+	if (!bar || p < 0 || p >= 4)
+		return XF_NO_PIPE;
+	xf_u32 ctl = xf_rd(bar, XF_PLANE_CTL(p));
+	xf_u32 srcs = xf_rd(bar, XF_PIPE_SRCSZ(p));
+	xf_u32 pw = ((srcs >> 16) & 0xffffu) + 1u;
+	xf_u32 ph = (srcs & 0xffffu) + 1u;
+	xf_u32 stride = (xf_rd(bar, XF_PLANE_STRIDE(p)) & 0x7ffu) * 64u;
+	if (!(xf_rd(bar, XF_TRANSCONF(p)) & 0x80000000u) || !(ctl & 0x80000000u))
+		return XF_NO_PIPE;
+	xf_u32 fmt = (ctl >> 23) & 0x1fu;
+	if ((fmt != 8u && fmt != 4u) || ((ctl >> 10) & 0x7u) != 0)
+		return XF_PLANE_FMT;
+	if (pw < 640u || ph < 480u || stride < 4u * pw)
+		return XF_NO_PIPE;
+	if (pw_out) *pw_out = pw;
+	if (ph_out) *ph_out = ph;
+	if (pitch_out) *pitch_out = stride;
+	return p;
+}
+
 /* find an enabled pipe with linear XRGB8888 primary plane and read its native geometry */
 static int xf_pipe_native(volatile xf_u8 *bar, xf_u32 *pw_out, xf_u32 *ph_out, xf_u32 *pitch_out)
 {
@@ -583,7 +606,8 @@ static int xf_home(struct xf *x)
 #define XF_PLACE_MID		0xb8000000u
 #define XF_PLACE_MAX		((XF_PLACE_HI - XF_PLACE_LO) / XF_SLOT_STRIDE)
 #define XF_MAP_CHUNKS		64
-static int xf_place(struct xf *x, char map[XF_MAP_CHUNKS + 1], int *cand_out, int *free_out)
+static int xf_place_avoid(struct xf *x, const xf_u32 *avoid_bases, int navoid,
+			  char map[XF_MAP_CHUNKS + 1], int *cand_out, int *free_out)
 {
 	volatile xf_u64 *g = xf_gtt(x->bar);
 	xf_u64 val[8];
@@ -594,7 +618,17 @@ static int xf_place(struct xf *x, char map[XF_MAP_CHUNKS + 1], int *cand_out, in
 	if (x->boot && x->front != x->boot)
 		return -1;
 	for (k = 0; k < (int)XF_PLACE_MAX; k++) {
-		xf_u32 first = (XF_PLACE_LO + (xf_u32)k * XF_SLOT_STRIDE) >> 12, j;
+		xf_u32 base = XF_PLACE_LO + (xf_u32)k * XF_SLOT_STRIDE;
+		xf_u32 first = base >> 12, j;
+		int skip = 0;
+		for (i = 0; i < navoid; i++)
+			if (avoid_bases[i] && avoid_bases[i] == base)
+				skip = 1;
+		if (skip) {
+			kind[k] = 0;
+			cval[k] = 0;
+			continue;
+		}
 		xf_u64 v = g[first];
 		int uniform = 1, real = xf_pte_real(v);
 		for (j = 1; j < XF_SLOT_PAGES; j++) {
@@ -693,6 +727,11 @@ static int xf_place(struct xf *x, char map[XF_MAP_CHUNKS + 1], int *cand_out, in
 	if (free_out)
 		*free_out = nfree;
 	return placed;
+}
+
+static int xf_place(struct xf *x, char map[XF_MAP_CHUNKS + 1], int *cand_out, int *free_out)
+{
+	return xf_place_avoid(x, 0, 0, map, cand_out, free_out);
 }
 
 /* forget every slot's surface (the glue releases them); the ranges stay ours */
