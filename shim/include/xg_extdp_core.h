@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: MIT */
 /*
  * Pure-C Display 14 (MTL/ARL, XELPDP) external DisplayPort bring-up core.
  *

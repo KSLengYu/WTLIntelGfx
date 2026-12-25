@@ -1,7 +1,8 @@
+// Copyright (c) 2026 KSLengYu
 // SPDX-License-Identifier: MIT
 /*
  * XeGfxIntelExtFramebuffer: standalone non-IONDRV IOFramebuffer for Display 14
- * external DisplayPort output on Pipe B via XeGfxExtDisplay nub.
+ * external DisplayPort output on Pipe B/C via XeGfxExtDisplay nub.
  *
  * Class name intentionally contains "Intel" so CoreDisplay identifies the GPU
  * vendor and pairs it with XeGfxAGDC / XeGfxAccel for IOPresentment.

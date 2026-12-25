@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: MIT */
 /*
  * Host register-model unit test for xg_extdp_core.h and xeflip_core.h.
  * Tests Display 14 (Arrow Lake XELPDP) TC/C20/TBT/MBUS/Pipe B bring-up,

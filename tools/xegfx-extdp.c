@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: MIT */
 /*
  * xegfx-extdp: userspace control CLI for XeGfx Display 14 external DP.
  *

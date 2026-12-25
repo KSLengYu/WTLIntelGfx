@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: MIT */
 /*
  * XeGfx external DP C ABI shared between:
  *   - xkpi/src/i915/xg_display_extdp.c  (i915/MMIO/GGTT side)

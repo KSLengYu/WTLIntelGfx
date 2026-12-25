@@ -1,3 +1,4 @@
+// Copyright (c) 2026 KSLengYu
 // SPDX-License-Identifier: MIT
 /*
  * XeGfx Display 14 (MTL/ARL) external DisplayPort kernel bridge.

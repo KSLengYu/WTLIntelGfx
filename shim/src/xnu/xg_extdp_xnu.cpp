@@ -1,3 +1,4 @@
+// Copyright (c) 2026 KSLengYu
 // SPDX-License-Identifier: MIT
 /*
  * XeGfx external DP XNU integration:

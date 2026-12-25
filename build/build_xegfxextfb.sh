@@ -1,5 +1,7 @@
 #!/bin/bash
-# build_xegfxextfb.sh: builds XeGfxExtFB.kext (Pipe B external DP IOFramebuffer)
+# build_xegfxextfb.sh: builds XeGfxExtFB.kext (Pipe B/C external DP IOFramebuffer)
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 SDK=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk}
