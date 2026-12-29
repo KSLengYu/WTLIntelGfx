@@ -3582,11 +3582,12 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvlog("surface %u demoted from GPU-only Tile4 (targeted by GPUPass)", (unsigned)tsid);
         }
     }
-    if (src->_wsCapture) {
+    if (src->_wsCapture || src->_wsScanout) {
         src->_wsCapture = NO;
+        src->_wsScanout = NO;
         if (src->_hostShadow && !src->_gpuOnlyTile4) src->_gpuOnlyTile4 = YES;
     }
-    if (!src->_wsScanout && !src->_hostShadow && !src->_wantTile4 && src->_hostImg)
+    if (!src->_hostShadow && !src->_wantTile4 && src->_hostImg)
         src->_wantTile4 = YES;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count

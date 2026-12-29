@@ -2397,6 +2397,9 @@ static const VkFormat g_xe_ws_bgra_list[4] = {
     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
 };
+static const VkFormat g_xe_ws_f16_list[1] = {
+    VK_FORMAT_R16G16B16A16_SFLOAT,
+};
 static int nvmtl_vk_maybe_apply_xe_fmtlist(VkImageCreateInfo *ici, VkImageFormatListCreateInfo *ws_fl,
                                            VkFormat fmt, uint32_t mtl_type, int a8, int storage,
                                            uint32_t bw, uint32_t bpp, uint32_t *out_vfl)
@@ -2408,7 +2411,21 @@ static int nvmtl_vk_maybe_apply_xe_fmtlist(VkImageCreateInfo *ici, VkImageFormat
         ws_is_ws = (me && !strcmp(me, "WindowServer")) ? 1 : 0;
         ws_fmtlist_on = (nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0')) ? 1 : 0;
     }
-    if (!ws_fmtlist_on || storage || (!ws_is_ws && t_vk_want_pfview) || mtl_type != 2 || a8 || bw > 1 || bpp != 4)
+    if (!ws_fmtlist_on || (!ws_is_ws && t_vk_want_pfview) || mtl_type != 2 || a8 || bw > 1)
+        return 0;
+    if (bpp == 8 && fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        const VkFormat *vtbl = NULL;
+        const uint32_t vtbln = nvmtl_vk_view_group(8, &vtbl);
+        uint32_t vmask = 0;
+        for (uint32_t vi = 0; vi < vtbln; vi++)
+            if (vtbl[vi] == g_xe_ws_f16_list[0]) { vmask |= (1u << vi); break; }
+        *ws_fl = (VkImageFormatListCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, ici->pNext, 1, g_xe_ws_f16_list };
+        ici->pNext = ws_fl;
+        if (storage) ici->flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (out_vfl) *out_vfl = vmask;
+        return 1;
+    }
+    if (storage || bpp != 4)
         return 0;
     if (fmt != VK_FORMAT_B8G8R8A8_UNORM && fmt != VK_FORMAT_B8G8R8A8_SRGB &&
         fmt != VK_FORMAT_R8G8B8A8_UNORM && fmt != VK_FORMAT_R8G8B8A8_SRGB)
@@ -2704,7 +2721,7 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
     for (size_t i = 5; i < nw; ) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
         if (!wc || i + wc > nw) { free(heap); return 0; }
-        if (op == 71 && wc == 4 && w[i + 2] == 34 && w[i + 3] == 2 && w[i + 1] < bound) heap[w[i + 1]] = 1;
+        if (op == 71 && wc == 4 && w[i + 2] == 34 && w[i + 3] >= 2 && w[i + 1] < bound) heap[w[i + 1]] = 1;
         i += wc;
     }
     int ok = 1;
@@ -2767,7 +2784,7 @@ typedef struct {
     size_t slot_off[NVMTL_SCACHE_SLOTS];
 } nvmtl_setcache_entry;
 typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
-                 uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
+                 uint8_t dirty[2]; uint8_t hi_tex[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
                  uint64_t chg[2][4]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
@@ -3361,6 +3378,10 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
     }
     sl->kind = kind; sl->h = h; sl->off = off;
+    if (binding >= NVMTL_NBUF && binding < NVMTL_NBUF + NVMTL_NTEX && kind == NVMTL_SLOT_TEX && h) {
+        uint8_t ti = (uint8_t)(binding - NVMTL_NBUF + 1);
+        if (ti > t->hi_tex[set]) t->hi_tex[set] = ti;
+    }
     return 0;
 }
 
@@ -3571,18 +3592,22 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     }
     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
     nvmtl_bindtable *t = c->table;
+    const uint64_t dummy_addr = nvmtl_vk_buffer_address(&g_dummyBuf);
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : nvmtl_vk_buffer_address(&g_dummyBuf);
+        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy_addr;
     }
     uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
+    const unsigned nt = t ? t->hi_tex[which] : 0;
+    for (unsigned i = 0; i < nt; ++i) {
         const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
         addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
     }
+    if (nt < NVMTL_NTEX)
+        memset(&addresses[2 * NVMTL_NBUF + nt], 0, (NVMTL_NTEX - nt) * sizeof(uint64_t));
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -3760,6 +3785,10 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
+            else if (NVMTL_COPY_HAS(copym, i)) {
+                cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 };
+                continue;
+            }
             else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
                 VkDescriptorBufferInfo *dstb = &bi[nbi++];
                 *dstb = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = dstb;
@@ -3916,16 +3945,18 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
             return e->set;
         }
     }
+    const int can_copy = live || was;
     uint64_t m[4];
     for (int k = 0; k < 4; k++) m[k] = pm[k] | (live ? t->lastw[which][k] : 0);
     if (live && t->last_hi[which] > hi) hi = t->last_hi[which];
     VkDescriptorSet from = VK_NULL_HANDLE; uint64_t cm[4] = { 0, 0, 0, 0 };
-    if (live && nvmtl_dirty_only_on()) {
+    if (can_copy && nvmtl_dirty_only_on()) {
         from = t->last[which];
-        for (int k = 0; k < 4; k++) cm[k] = t->lastw[which][k];
+        for (int k = 0; k < 4; k++) cm[k] = t->lastw[which][k] & m[k];
         for (uint32_t j = 0; j < NVMTL_NSTEX && NVMTL_STEX_BASE + j < 256; j++) {
             const uint32_t i = NVMTL_STEX_BASE + j;
-            if (j < t->last_hi[which]) cm[i >> 6] |= 1ull << (i & 63); else cm[i >> 6] &= ~(1ull << (i & 63));
+            if (j < t->last_hi[which] && j < hi) cm[i >> 6] |= 1ull << (i & 63);
+            else cm[i >> 6] &= ~(1ull << (i & 63));
         }
         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
     }
@@ -3974,7 +4005,7 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
     if (!b || !b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b ? b->size : 0); return -1; }
     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
     if (!r) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
-              if (sl->size != b->size || sl->address != a) t->dirty[set] = 1;
+              if (sl->size != b->size || sl->address != a) { t->dirty[set] = 1; t->chg[set][index >> 6] |= 1ull << (index & 63); }
               sl->size = b->size; sl->address = a; }
     return r;
 }

@@ -149,7 +149,9 @@ static dispatch_semaphore_t nvmtl_ws_scaled_sem(void) {
 static os_unfair_lock g_ws_unscaled_lk = OS_UNFAIR_LOCK_INIT;
 static NVMTLTexture *g_ws_unscaled_scanout;
 static _Atomic uint32_t g_ws_panel_pw, g_ws_panel_ph;
+static _Atomic uint32_t g_ws_live_scan_w, g_ws_live_scan_h;
 static _Atomic uint32_t g_ws_scanout_sids[16];
+static _Atomic uint32_t g_ws_scanout_w[16], g_ws_scanout_h[16];
 static _Atomic uint32_t g_ws_panel_ok[16];
 static _Atomic uint32_t g_ws_scanout_pos;
 
@@ -185,7 +187,7 @@ static int nvmtl_ws_gpu_scale_on(void) {
     }
     return atomic_load_explicit(&live, memory_order_relaxed);
 }
-static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st) {
+static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32_t sh) {
     if (!sid || !(st & 0x2u)) return;
     const uint32_t pw = (uint32_t)((st >> 32) & 0xffffu);
     const uint32_t ph = (uint32_t)((st >> 48) & 0xffffu);
@@ -197,14 +199,41 @@ static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st) {
         atomic_store_explicit(&g_ws_panel_pw, 0u, memory_order_release);
         atomic_store_explicit(&g_ws_panel_ph, 0u, memory_order_release);
     }
+    if (sw >= 640u && sh >= 480u) {
+        atomic_store_explicit(&g_ws_live_scan_w, sw, memory_order_release);
+        atomic_store_explicit(&g_ws_live_scan_h, sh, memory_order_release);
+        for (unsigned i = 0; i < 16; i++) {
+            const uint32_t esid = atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire);
+            if (!esid || esid == sid) continue;
+            const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
+            const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
+            if (ew != sw || eh != sh) {
+                atomic_store_explicit(&g_ws_scanout_sids[i], 0u, memory_order_release);
+                atomic_store_explicit(&g_ws_panel_ok[i], 0u, memory_order_release);
+                atomic_store_explicit(&g_ws_scanout_w[i], 0u, memory_order_release);
+                atomic_store_explicit(&g_ws_scanout_h[i], 0u, memory_order_release);
+            }
+        }
+        if (panelOk && sw == pw && sh == ph) {
+            os_unfair_lock_lock(&g_ws_unscaled_lk);
+            g_ws_unscaled_scanout = nil;
+            os_unfair_lock_unlock(&g_ws_unscaled_lk);
+        }
+    }
     for (unsigned i = 0; i < 16; i++) {
         if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_relaxed) == sid) {
             atomic_store_explicit(&g_ws_panel_ok[i], panelOk, memory_order_release);
+            if (sw >= 640u && sh >= 480u) {
+                atomic_store_explicit(&g_ws_scanout_w[i], sw, memory_order_release);
+                atomic_store_explicit(&g_ws_scanout_h[i], sh, memory_order_release);
+            }
             return;
         }
     }
     const uint32_t idx = atomic_fetch_add_explicit(&g_ws_scanout_pos, 1u, memory_order_relaxed) & 15u;
     atomic_store_explicit(&g_ws_panel_ok[idx], panelOk, memory_order_release);
+    atomic_store_explicit(&g_ws_scanout_w[idx], sw, memory_order_release);
+    atomic_store_explicit(&g_ws_scanout_h[idx], sh, memory_order_release);
     atomic_store_explicit(&g_ws_scanout_sids[idx], sid, memory_order_release);
 }
 static BOOL nvmtl_ws_can_tile4_scanout(uint32_t sid, uint32_t w, uint32_t h) {
@@ -217,9 +246,16 @@ static BOOL nvmtl_ws_can_tile4_scanout(uint32_t sid, uint32_t w, uint32_t h) {
     const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
     const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
     if (pw < 640u || ph < 480u || (w == pw && h == ph)) return NO;
+    const uint32_t lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
+    const uint32_t lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
+    if (lw == pw && lh == ph) return NO;
+    if (lw >= 640u && lh >= 480u && (w != lw || h != lh)) return NO;
     for (unsigned i = 0; i < 16; i++) {
-        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid)
-            return atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != 0u;
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) {
+            const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
+            const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
+            return (ew == 0u || (ew == w && eh == h)) && atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != 0u;
+        }
     }
     return NO;
 }
@@ -227,6 +263,17 @@ static BOOL nvmtl_ws_is_scanout(uint32_t sid) {
     if (!sid) return NO;
     for (unsigned i = 0; i < 16; i++)
         if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) return YES;
+    return NO;
+}
+static BOOL nvmtl_ws_is_scanout_size(uint32_t sid, uint32_t w, uint32_t h) {
+    if (!sid) return NO;
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) {
+            const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
+            const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
+            return ew == 0u || (ew == w && eh == h);
+        }
+    }
     return NO;
 }
 static int nvmtl_ws_defer_scale_on(void) {
@@ -464,7 +511,34 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             const uint32_t compSid = (cb->_wsScaledSrcSid && cb->_wsScaledSrcSid == sid) ? cb->_wsScaledCompSid : 0u;
             const uint64_t st64 = nvmtl_ws_mark_ex(sid, YES, compSid);
             const uint32_t st = (uint32_t)st64;
-            if (isIntel && !(st & 0x80000000u) && (st & 0x2u)) { nvmtl_ws_note_scanout(sid, st64); anyScanout = YES; }
+            if (isIntel && !(st & 0x80000000u) && (st & 0x2u)) {
+                uint32_t sw = 0, sh = 0;
+                for (NVMTLSubmissionPart *part in cb->_parts) {
+                    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                    for (NVMTLTexture *t in part->surfaces) {
+                        NVMTLTexture *r = t->_parent ?: t;
+                        if (r->_surf && (uint32_t)IOSurfaceGetID(r->_surf) == sid) {
+                            sw = r->_i.w; sh = r->_i.h; break;
+                        }
+                    }
+                    if (sw && sh) break;
+                }
+                nvmtl_ws_note_scanout(sid, st64, sw, sh);
+                anyScanout = YES;
+                for (NVMTLSubmissionPart *part in cb->_parts) {
+                    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                    for (NVMTLTexture *t in part->surfaces) {
+                        NVMTLTexture *r = t->_parent ?: t;
+                        if (r->_surf && (uint32_t)IOSurfaceGetID(r->_surf) == sid &&
+                            r->_gpuOnlyTile4 && !nvmtl_ws_can_tile4_scanout(sid, r->_i.w, r->_i.h)) {
+                            r->_wsScanout = YES;
+                            r->_gpuOnlyTile4 = NO;
+                            r->_wantTile4 = NO;
+                            nvlog("surface %u demoted from GPU-only Tile4 (live kernel scanout st=0x%x)", (unsigned)sid, (unsigned)st);
+                        }
+                    }
+                }
+            }
             else if (nvmtl_ws_is_scanout(sid)) anyScanout = YES;
             if (isIntel && !(st & 0x80000000u) && !(st & 0x2u) && [nonTileIds containsObject:n])
                 offscreen = YES;
@@ -703,14 +777,23 @@ static int nvmtl_skip_empty_on(void) {
         if (nvmtl_ws_gpu_scale_on()) {
             const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
             const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
-            if (pw >= 640u && ph >= 480u) {
+            const uint32_t lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
+            const uint32_t lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
+            if (pw >= 640u && ph >= 480u && lw == pw && lh == ph) {
+                if (g_ws_unscaled_scanout) {
+                    os_unfair_lock_lock(&g_ws_unscaled_lk);
+                    g_ws_unscaled_scanout = nil;
+                    os_unfair_lock_unlock(&g_ws_unscaled_lk);
+                }
+            } else if (pw >= 640u && ph >= 480u) {
                 NVMTLTexture *found = nil;
                 for (NVMTLTexture *s in _surfDirty) {
                     NVMTLTexture *r = s->_parent ? s->_parent : s;
                     if (!r->_surf) continue;
                     const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
-                    if (!r->_wsScanout && !nvmtl_ws_is_scanout(sid)) continue;
+                    if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
                     if (r->_i.w == pw && r->_i.h == ph) continue;
+                    if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
                     const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
                     if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
                 }
@@ -721,8 +804,9 @@ static int nvmtl_skip_empty_on(void) {
                         NVMTLTexture *r = s->_parent ? s->_parent : s;
                         if (!r->_surf) continue;
                         const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
-                        if (!r->_wsScanout && !nvmtl_ws_is_scanout(sid)) continue;
+                        if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
                         if (r->_i.w == pw && r->_i.h == ph) continue;
+                        if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
                         const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
                         if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
                     }
@@ -748,8 +832,9 @@ static int nvmtl_skip_empty_on(void) {
                     if (!found && pendingScan && pendingScan->_surf) {
                         const uint32_t psid = (uint32_t)IOSurfaceGetID(pendingScan->_surf);
                         const uint32_t ppf = (uint32_t)IOSurfaceGetPixelFormat(pendingScan->_surf);
-                        if ((pendingScan->_wsScanout || nvmtl_ws_is_scanout(psid)) &&
+                        if ((pendingScan->_wsScanout || nvmtl_ws_is_scanout_size(psid, pendingScan->_i.w, pendingScan->_i.h)) &&
                             (pendingScan->_i.w != pw || pendingScan->_i.h != ph) &&
+                            (lw < 640u || (pendingScan->_i.w == lw && pendingScan->_i.h == lh)) &&
                             (ppf == 0x42475241u || ppf == 0x6c313072u)) {
                             found = pendingScan;
                             if (!_resources) _resources = [NVMTLResSet new];

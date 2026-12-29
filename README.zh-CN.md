@@ -16,6 +16,9 @@
 
 ## 本分支改动
 
+- **v0.8**（原生 `2560x1600 @ 165 Hz` 流畅度）：
+  - Mesa ANV（`userland/patches/mesa-xegfx.patch`）：macOS 下对 `slab_parent` 做一次持久化映射，子块跳过 `drmNmxMmap`/`drmNmxMunmap` 与多余 `clflushopt`；新增 `ANV_XE_RESIDENT_MEM`（默认开启，`=0` 关闭）、`xe_unbound_*` 链表及释放前按队列等待 `xe_last_syncobj`；`anv_i915_device_check_status` 按 `100 ms` 节流（`ANV_XE_CHECK_STATUS_MS=0` 关闭）；并同步了未映射纯 GPU BO 走 `PAT 0` `writeback_incoherent` 的改动（`ANV_XE_FORCE_SNOOP=1` 覆盖）。
+  - `XeMTLDriver`（`plugin/NVMTLEventSync.m`、`plugin/NVMTLObjects.m`、`plugin/nvmtl_vk.c`）：`g_ws_scanout_sids` 记录实时扫描分辨率 `(w, h)` 并淘汰旧 SID，原生 `2560x1600` 下不再误触发 `nvmtl_vk_cmd_compute_scale_to_host`（`fmt=9999` 计数 `0`）；`GPUPass` 输入清除 `_wsScanout` 并保留内核实时 `st & 0x2u` 降级保护；为 `VK_FORMAT_R16G16B16A16_SFLOAT` 补上单元素格式列表防止 64-bit storage 禁用 `CCS_E`；`nvmtl_spirv_bmask` 过滤 `DescriptorSet >= 2`，`was` 与 `STORAGE_BUFFER` 槽位走 `VkCopyDescriptorSet` 增量拷贝，`nvmtl_address_snapshot` 提升 `dummy_addr` 并按 `hi_tex` 截断扫描。
 - **v0.7**（核显 HiDPI 与台前调度流畅度）：
   - `XeGfx`（`xkpi/src/i915/xg_i915_exec.c`、`shim/src/xnu/xg_kext.cpp`、`xkpi/src/i915/i915_request.c`、`xkpi/src/i915/xg_display_{s3,extdp}.c`、`shim/include/xg_{extdp,i915}.h`、`shim/src/xnu/xg_extdp_xnu.cpp`）：新增只读 `debug.xegfx_slpc`（GuC SLPC waitboost 与 GT 频率）、i915 预留翻页 GGTT 槽位，以及 S3/extDP 唤醒同步调整。
   - `XeGfxAccel`、`XeGfxIntelFB`、`XeGfxExtFB`（`kexts/XeGfxAccel/accel/`、`kexts/XeGfxIntelFB/intelfb.cpp`、`kexts/XeGfxExtFB/extfb.cpp`）：新增 `debug.nvaccel_xeflip_gpu_scale`（默认 `1`，翻转 GPU 计算降采样的伴随 `IOSurface`）与 `debug.nvaccel_xeflip_panel_park`（停放内屏 Pipe A `xeflip`，保持 Pipe C 输出）。
@@ -48,6 +51,7 @@
 
 测试机：Lenovo Legion 5 Pro 2025（`8086:7D67`，内屏 `1920x1200` HiDPI = `3840x2400 -> 2560x1600`，`debug.nvaccel_xeflip_scaler=0`，`async_worker=1`，`threads=16`）：
 
+- **v0.8**（2026-12-29 原生 `2560x1600 @ 165 Hz`，`hw_hz=16504`，`SLPC=1850 MHz`，`fmt=9999=0`，`async_drop=0`，`gpu_timeouts=0`，`0` 新 `.ips` 崩溃）：`vk_sub_bench` `N=300 devlocal` `sub med 137 -> 14 us`、`N=600 userptr` `390 -> 20 us`。`DOCK_MAG_OPEN`（系统设置）`83.6 -> 155.3 FPS`，`DOCK_MAG_AGY_OPEN` `132.9 -> 156.0 FPS`，`DOCK_MAG_IDLE` `151.9 FPS`（稳态 `16-17/100ms`），`DRAG_MAIN`（系统设置）`90.0 -> 153.7 FPS`，`ZOOM_AGY_R2` `87.5 -> 122.0 FPS`（后段 `16-17/100ms`），`ZOOM_SETTINGS_R2` `62.5 -> 90.5 FPS`，`ZOOM_LEGION_R2` `53.3 -> 77.2 FPS`，`REV_RESTORE` 300 ms 动画期内 `16-17/100ms`，`DRAG_AGY` `110.9 FPS`。
 - **v0.7**（2026-12-29 `1680x1050` HiDPI = `3360x2100 -> 2560x1600`，`165 Hz`，`SLPC=1850 MHz`，`rtd3_state=3`）：`DOCK_MAG`（250 Hz，350 步 x 4 ms）打开应用时 `162.2 FPS`，空闲时 `154.8 FPS`（`zeroBins=0`、`d_maps=0`）。`ZOOM_AGY` 从 `15 FPS`（`qgpu_max 52.3-81 ms`，worker `sys 374.6 ms` / `6.81 ms/CB`）升到 `55.4-68.5 FPS`（`zeroBins=0`、`qgpu_max 20.05 ms`、`d_mp=28/17/0`，worker `sys 135.43 ms` / `0.71 ms/CB`，单帧 GPU `17.2 ms`）。`ZOOM_LEGION` `18 -> 44.2 FPS`（`qgpu_max 7.11 ms`）；`ZOOM_SETTINGS` `59.7 FPS`（`qgpu_max 12.93 ms`）；`REV_HIDE` `qgpu_max 69.6 -> 15.74 ms`；`REV_RESTORE` `60.8 FPS`（`qgpu_max 20.32 ms`）。
 - **v0.6**（2026-12-20 `16IAX10` + `LG ULTRAGEAR` 外接 DP）：TC1 与 TC2 均可驱动 Pipe C（`2560x1440@143.973Hz`、`link=540000KHz x4`、`cr=1 eq=1`、`iir=00000000`、`debug.nvaccel_xeflip=1`）。`XeGfxIntelFB: extfb handoff: waited 550 ms (started=1 done=0)`；`SPDisplaysDataType` 同时列出内屏 `1920x1200@165.00Hz`（`unit=0`，`3840x2400px`）与 `LG ULTRAGEAR` `2560x1440@144.00Hz`（`unit=1`），未写死分辨率，重启后自动恢复。`ddc(0x10): ok cur=54 max=100`，`aud: en=1 eld=36B`，120 s 后 3 个 NVRAM 守卫变量均清为 `%00`。68 s S3 睡眠、手动按键 4.468 s 唤醒后：`restored 9216 scanout PTEs at GGTT 0x80fa0000`、`S3 resume enable(tc=0 mode=0 hpd=0x1 attempt=1) -> 0`、`S3 wake sync: Pipe C active (TC1 2560x1440 changed=0)`、`DidWake true + 1 x false (0x0/0x0)`、`iir=00000000`、`aud: en=1 eld=36B`、`ddc(0x10): ok cur=54 max=100`。主机单元测试 `test_extdp_core`：`ALL PASSED (12/12 test suites)`。
 - **v0.5**（2026-12-18 `xeintelfbsleep=1` ACPI S3）：Display 14 eDP OLED 冷恢复完成（`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`），`exec=6/6`，连续 3 轮 S3 `WindowServer` 存活，`debug.xegfx_mem` `misses=0`（修复前 5 分钟 `9781`），`xegfx_surface_gpu_timeouts=0`。
@@ -60,6 +64,7 @@
 
 ## 已知限制
 
+- 原生 `2560x1600 @ 165 Hz`（`v0.8`）下，`DRAG_AGY`（`110.9 FPS`）与双窗口台前调度缩放（`ZOOM_SETTINGS_R2` `90.5 FPS`、`ZOOM_LEGION_R2` `77.2 FPS`）仍低于 `165 FPS`；HiDPI 流畅度后续继续优化。
 - `debug.nvaccel_xeflip_scaler=1` 无法在 `3840x2400 -> 2560x1600 @ 165 Hz`（`1920x1200` HiDPI）上启用 Display 14 硬件平面缩放：面板像素时钟为 `743.2 MHz`（`2760 x 1632 @ 165 Hz`，LRR 降频到 `60 Hz` 时仅拉长 `VTOTAL=4488`、像素时钟不变），`1.5 x 1.5 = 2.25x` 缩减需要 `1,672.2 MHz` 吞吐（2 PPC 下要求 `CDCLK >= 836.1 MHz`），超出当前 `CDCLK_CTL` `480.0 MHz`（`2x = 960 MHz`）及 Display 14 硬件上限 `652.8 MHz`（`2x = 1,305.6 MHz`）。因此 `xf_scaler_cdclk_ok()` 会将该分辨率留在 16 线程 CPU SWAR 路径（约 `1.0 ms`/帧）；`xeflip_core.h` 中的 `xf_scaler_phase()`（`PS_PHASE_TRIP`）、`PLANE_WM`/SAGV 水位与 `PIPE_DSL` 避让保留给更小缩放比或低时钟场景，默认仍为 `0`。
 - 仅在 Lenovo Legion 5 Pro 2025（`8086:7D67`，三星 OLED `ATNA60HS01-0`）搭配 `XeGfx 0.0.48` 与 `XeGfxAGDC 0.1.2` 验证。
 - `XeGfxIntelFB` 仅驱动内置 eDP 面板；核显外接 DP 由 `XeGfxExtFB` 驱动（`xegfxextdp=desktop`，默认 8 bpc，内屏 10 bpc 不受影响）。
