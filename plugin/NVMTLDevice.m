@@ -662,12 +662,20 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
 }
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <limits.h>
 static bool nvmtl_app_wants_dgpu(const char *me)
 {
     if (!me || !*me) return false;
     FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
     if (!f) return false;
-    char line[256];
+    char exe[PATH_MAX];
+    uint32_t sz = sizeof exe;
+    bool have_exe = (_NSGetExecutablePath(exe, &sz) == 0);
+    char real[PATH_MAX];
+    const char *real_exe = (have_exe && realpath(exe, real)) ? real : NULL;
+    char line[PATH_MAX];
     bool match = false;
     while (fgets(line, sizeof line, f)) {
         char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
@@ -677,13 +685,36 @@ static bool nvmtl_app_wants_dgpu(const char *me)
         size_t len = strlen(s);
         while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
         if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
+        while (len > 1 && s[len - 1] == '/') s[--len] = 0;
+        if (have_exe && len > 4 && strcasecmp(s + len - 4, ".app") == 0) {
+            if (s[0] == '/') {
+                if ((strncasecmp(exe, s, len) == 0 && exe[len] == '/') ||
+                    (real_exe && strncasecmp(real_exe, s, len) == 0 && real_exe[len] == '/')) {
+                    match = true;
+                    break;
+                }
+                char sreal[PATH_MAX];
+                if (real_exe && realpath(s, sreal)) {
+                    size_t rlen = strlen(sreal);
+                    if (strncasecmp(real_exe, sreal, rlen) == 0 && real_exe[rlen] == '/') {
+                        match = true;
+                        break;
+                    }
+                }
+            } else {
+                char needle[PATH_MAX];
+                int nw = snprintf(needle, sizeof needle, "/%s/", s);
+                if (nw > 0 && (size_t)nw < sizeof needle &&
+                    (strcasestr(exe, needle) != NULL || (real_exe && strcasestr(real_exe, needle) != NULL))) {
+                    match = true;
+                    break;
+                }
+            }
+        }
     }
     fclose(f);
     return match;
 }
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <limits.h>
 static bool nvmtl_main_binary_links_opengl(void)
 {
     const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
@@ -701,6 +732,12 @@ static bool nvmtl_main_binary_links_opengl(void)
         }
     }
     return false;
+}
+static bool nvmtl_process_uses_opengl(void)
+{
+    if (nvmtl_main_binary_links_opengl()) return true;
+    return dlopen("/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer", RTLD_NOLOAD) != NULL ||
+           dlopen("/System/Library/Frameworks/OpenGL.framework/Resources/GLEngine.bundle/GLEngine", RTLD_NOLOAD) != NULL;
 }
 static bool nvmtl_is_system_apple_binary(const char *me)
 {
@@ -735,12 +772,17 @@ static bool nvmtl_has_nvaccel(void)
 }
 static bool nvmtl_hybrid_state(bool *out_nv_headless)
 {
-    int nx = 1, hv = 0;
-    size_t nn = sizeof nx, hn = sizeof hv;
-    if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0 &&
-        sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0) {
-        if (out_nv_headless) *out_nv_headless = (hv != 0);
-        return true;
+    int nx = 1, hv = 0, active_dpy = -1;
+    size_t nn = sizeof nx, hn = sizeof hv, na = sizeof active_dpy;
+    if (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0) {
+        if (sysctlbyname("debug.nvrmfb_active_displays", &active_dpy, &na, NULL, 0) == 0) {
+            if (out_nv_headless) *out_nv_headless = (active_dpy <= 0);
+            return true;
+        }
+        if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0) {
+            if (out_nv_headless) *out_nv_headless = (hv != 0);
+            return true;
+        }
     }
     // App Sandboxes block sysctlbyname("debug.*") with EPERM; fall back to live IOKit service presence.
     io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
@@ -770,22 +812,15 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
     bool nv_headless = false;
     if (!nvmtl_hybrid_state(&nv_headless)) return true;
     const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
-    const bool uses_gl = nvmtl_main_binary_links_opengl();
+    const bool uses_gl = nvmtl_process_uses_opengl();
     // AppleMetalOpenGLRenderer (gldChoosePixelFormat) calls _gldCreateDevice on every online display's
     // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
-    // (!nv_headless), expose both GPUs to all user/third-party apps (plus dGPU-listed or OpenGL binaries)
-    // while keeping built-in /System & /usr/libexec daemons offloaded onto Intel iGPU.
-    // Honor explicit nvmtl-dgpu.txt entries even when both displays are online (!nv_headless),
-    // except OpenGL-linked binaries which need both GPUs exposed for AppleMetalOpenGLRenderer.
-    if (wants_dgpu && !uses_gl)
-        return vendor == 0x10de;
-    if (!nv_headless) {
-        if (uses_gl || !nvmtl_is_system_apple_binary(me))
-            return true;
-        return vendor == 0x8086;
-    }
+    // (!nv_headless), expose both GPUs only to OpenGL-using processes (defaulting all other apps to Intel
+    // iGPU like Windows Optimus so unplugging the external display lets the dGPU enter 0W D3cold).
     if (wants_dgpu)
         return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
+    if (!nv_headless && uses_gl)
+        return true;
     return vendor == 0x8086;
 }
 #ifdef XEMTL_BUNDLE

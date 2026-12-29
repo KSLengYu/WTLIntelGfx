@@ -186,10 +186,11 @@ static int nvmtl_ws_gpu_scale_on(void) {
     uint64_t prev = atomic_load_explicit(&checked, memory_order_relaxed);
     if (prev == 0 || now - prev > 250000000ull) {
         if (atomic_compare_exchange_strong(&checked, &prev, now ? now : 1ull)) {
-            int v = 0; size_t n = sizeof(v);
-            const int cur = (sysctlbyname("debug.nvaccel_xeflip_gpu_scale", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
+            int v = 0, xf = 0; size_t n = sizeof(v), nxf = sizeof(xf);
+            const int cur = (sysctlbyname("debug.nvaccel_xeflip", &xf, &nxf, NULL, 0) == 0 && xf != 0 &&
+                             sysctlbyname("debug.nvaccel_xeflip_gpu_scale", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
             if (cur != atomic_exchange(&live, cur))
-                nvlog("WindowServer GPU downscale companion ring: %s (sysctl=%d)", cur ? "ON" : "OFF", v);
+                nvlog("WindowServer GPU downscale companion ring: %s (xeflip=%d gpu_scale=%d)", cur ? "ON" : "OFF", xf, v);
         }
     }
     return atomic_load_explicit(&live, memory_order_relaxed);
