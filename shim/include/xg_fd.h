@@ -57,6 +57,7 @@ void	xg_fd_xnu_node_remove(void *handle);
 unsigned int xg_fd_xnu_udev(int slot);
 int	xg_fd_xnu_pid(void);
 int	xg_fd_xnu_issuser(void);
+unsigned int xg_fd_xnu_euid(void);
 void	xg_fd_xnu_selwakeup_all(void);
 void	xg_fd_xnu_fini(void);
 

@@ -1207,6 +1207,9 @@ SYSCTL_INT(_debug, OID_AUTO, xegfx_waitboost, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_s
     "1 = GuC SLPC waitboost on active fence waits; 0 = unstarted requests only");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_min_mhz_sysctl, "I", "GuC SLPC min GT frequency MHz (0 = default RPe)");
+extern "C" int xg_vm_batch_pages;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_vm_batch, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_batch_pages, 0,
+    "max contiguous pages per OBJT_SWAP batch allocation (1..64; 1 = single-page)");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_slpc_sysctl, "A", "GuC SLPC waitboost and GT frequency telemetry");
 
@@ -1222,6 +1225,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_waitboost,
 	&sysctl__debug_xegfx_min_mhz,
 	&sysctl__debug_xegfx_slpc,
+	&sysctl__debug_xegfx_vm_batch,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

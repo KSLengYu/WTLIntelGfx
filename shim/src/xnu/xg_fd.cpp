@@ -459,6 +459,12 @@ xg_fd_xnu_issuser(void)
 	return (kauth_cred_issuser(kauth_cred_get()));
 }
 
+extern "C" unsigned int
+xg_fd_xnu_euid(void)
+{
+	return ((unsigned int)kauth_getuid());
+}
+
 extern "C" void
 xg_fd_xnu_selwakeup_all(void)
 {

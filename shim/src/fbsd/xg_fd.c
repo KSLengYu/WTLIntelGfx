@@ -459,8 +459,12 @@ fgetown(struct sigio **sigiop)
 int
 priv_check(struct thread *td, int priv)
 {
-	/* every privilege is the superuser's; XNU decides who that is */
-	return (xg_fd_xnu_issuser() ? 0 : EPERM);
+	/* every privilege is the superuser's; allow _windowserver (euid 88) CAP_SYS_NICE for GuC HIGH priority */
+	if (xg_fd_xnu_issuser())
+		return (0);
+	if (priv == PRIV_SCHED_SETPRIORITY && xg_fd_xnu_euid() == 88u)
+		return (0);
+	return (EPERM);
 }
 
 rlim_t

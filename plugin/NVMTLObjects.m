@@ -1000,6 +1000,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
+#define NVMTL_HOSTBUF_REAP_MAX 256u
 static _Atomic uint32_t g_hostbuf_reap_inflight;
 static BOOL nvmtl_hostbuf_reap_enabled(void) {
     static int on = -1;
@@ -1020,7 +1021,7 @@ static dispatch_queue_t nvmtl_hostbuf_reap_queue(void) {
 }
 static BOOL nvmtl_hostbuf_reap_async(nvk_buffer *hb, IOSurfaceRef surf, BOOL surfOwned) {
     if (!nvmtl_hostbuf_reap_enabled() || !hb || !hb->buf) return NO;
-    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= 64u) return NO;
+    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= NVMTL_HOSTBUF_REAP_MAX) return NO;
     nvk_buffer copy = *hb;
     memset(hb, 0, sizeof *hb);
     IOSurfaceRef holdSurf = NULL;
@@ -1045,7 +1046,7 @@ static BOOL nvmtl_imported_buf_reap_async(nvk_buffer *b, nvk_buffer *shadow,
     const BOOL bImp = b && b->buf && b->imported;
     const BOOL sImp = shadow && shadow->buf && shadow->imported;
     if (!bImp && !sImp) return NO;
-    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= 64u) return NO;
+    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= NVMTL_HOSTBUF_REAP_MAX) return NO;
     nvk_buffer bCopy = {0}, sCopy = {0};
     if (bImp) { bCopy = *b; memset(b, 0, sizeof *b); }
     if (sImp) { sCopy = *shadow; memset(shadow, 0, sizeof *shadow); }
@@ -2100,6 +2101,24 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     }
     free(cur); free(nxt);
 }
+static void nvmtl_host_shadow_cpu_mirror(NVMTLTexture *t, MTLRegion region, NSUInteger level, NSUInteger slice,
+                                         const void *bytes, NSUInteger row) {
+    NVMTLTexture *r = t->_parent ? t->_parent : t;
+    if (!r->_hostShadow || r->_gpuOnlyTile4 || !r->_hostBuf.map || !r->_hostRow || !bytes) return;
+    if (level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1) return;
+    const size_t bpp = r->_i.bpp ? r->_i.bpp : 4;
+    if (r->_i.bw > 1 || r->_i.bh > 1 || region.origin.x > r->_i.w || region.size.width > r->_i.w - region.origin.x ||
+        region.origin.y > r->_i.h || region.size.height > r->_i.h - region.origin.y) return;
+    const size_t lineBytes = (size_t)region.size.width * bpp;
+    if (!lineBytes || !region.size.height || row < lineBytes || r->_hostRow < (size_t)r->_i.w * bpp) return;
+    const size_t dstOff = r->_hostOff + (size_t)region.origin.y * r->_hostRow + (size_t)region.origin.x * bpp;
+    const size_t span = (size_t)(region.size.height - 1) * r->_hostRow + lineBytes;
+    if (dstOff > r->_hostBuf.size || span > r->_hostBuf.size - dstOff) return;
+    uint8_t *dst = (uint8_t *)r->_hostBuf.map + dstOff;
+    const uint8_t *src = (const uint8_t *)bytes;
+    for (NSUInteger y = 0; y < region.size.height; y++)
+        memcpy(dst + y * r->_hostRow, src + y * row, lineBytes);
+}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
@@ -2115,7 +2134,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
         nvlog("replaceRegion: upload FAILED");
-    else { nvmtl_snap_mark_full(self); [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level); }
+    else { nvmtl_snap_mark_full(self); nvmtl_host_shadow_cpu_mirror(self, region, level + _baseLevel, _baseSlice, bytes, row); [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level); }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
@@ -2135,7 +2154,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                      (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
     if (rc) nvlog("replaceRegion:slice: upload FAILED");
-    else { nvmtl_snap_mark_full(self); [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
+    else { nvmtl_snap_mark_full(self); if (!vol) nvmtl_host_shadow_cpu_mirror(self, region, level + _baseLevel, slice + _baseSlice, bytes, row); [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
 // texture is sampled through a sampler of another type (Minecraft 26's R8Sint/R32Float buffer textures), every draw
@@ -6146,7 +6165,7 @@ static dispatch_semaphore_t nvmtl_ws_swap_sem(void) {
             && !__atomic_load_n(&r->_nviews, __ATOMIC_ACQUIRE)) {
             nvk_image tile = {0};
             const int a8 = (r->_fmt == MTLPixelFormatA8Unorm);
-            const int wantSt = (r->_stex || (r->_usage & MTLTextureUsageShaderWrite) || (!nvmtl_obj_is_ws() && nvmtl_vk_vendor() == 0x8086 && r->_usage == MTLTextureUsageUnknown)) ? 1 : 0;
+            const int wantSt = (r->_stex || (r->_usage & MTLTextureUsageShaderWrite)) ? 1 : 0;
             const BOOL needCopy = (d.colorAttachments[0].loadAction == MTLLoadActionLoad);
             if (!nvmtl_vk_image_create_typed(r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, a8, 1, wantSt, 2u, 1u, &tile)) {
                 if (!needCopy || !nvmtl_vk_cmd_copy_image(&_c, &r->_i, 0, 0, &tile, 0, 0, tile.w, tile.h)) {
@@ -6156,7 +6175,7 @@ static dispatch_semaphore_t nvmtl_ws_swap_sem(void) {
                     r->_stex = tile.storage != 0;
                     r->_hostImg = NO;
                     r->_hostShadow = YES;
-                    const BOOL keepGpuOnly = !r->_wsCapture && (r->_wsScanout || (r->_i.w >= 512u && r->_i.h >= 256u));
+                    const BOOL keepGpuOnly = nvmtl_obj_is_ws() && !r->_wsCapture && (r->_wsScanout || (r->_i.w >= 512u && r->_i.h >= 256u));
                     r->_gpuOnlyTile4 = keepGpuOnly;
                     r->_wantTile4 = NO;
                     r->_surfSeed = IOSurfaceGetSeed(r->_surf);
@@ -6166,7 +6185,7 @@ static dispatch_semaphore_t nvmtl_ws_swap_sem(void) {
                     if (e->_target != r && (e->_target->_resid & (1ull << 62))) nvmtl_vk_bindless_rewrite((uint32_t)(e->_target->_resid & 0xffffffffu), r->_i.view);
                     nvlog("surface %u %ux%u -> promoted to GPU-only OPTIMAL Tile4 (%s, %s)",
                           (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h,
-                          r->_wsScanout ? "panel-scaled scanout" : "offscreen compositor/flattened",
+                          r->_wsScanout ? "panel-scaled scanout" : (nvmtl_obj_is_ws() ? "offscreen compositor/flattened" : "app IOSurface render target"),
                           keepGpuOnly ? "zero host flush" : "dirty-rect host flush");
                 } else {
                     nvmtl_vk_image_destroy(&tile);

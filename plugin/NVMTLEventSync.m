@@ -1060,13 +1060,11 @@ static int nvmtl_skip_empty_on(void) {
 - (void)nvmtlMaybeAutoSplitPartLarge:(BOOL)large {
     static int splitN = -1, explicitEnv = 0;
     if (splitN < 0) {
-        const char *me = getprogname();
-        const BOOL isWS = me && !strcmp(me, "WindowServer");
         const char *e = getenv("NVMTL_XE_APP_SPLIT");
         if (e && *e) { splitN = atoi(e); explicitEnv = 1; }
-        else splitN = (!isWS && nvmtl_vk_vendor() == 0x8086) ? 6 : 0;
+        else splitN = 0;
         if (splitN < 0) splitN = 0;
-        if (splitN > 0) nvlog("commit: auto-split non-WS Intel CBs every %d encoders (large=2, NVMTL_XE_APP_SPLIT=%s)", splitN, e ? e : "default");
+        if (splitN > 0) nvlog("commit: auto-split CBs every %d encoders (NVMTL_XE_APP_SPLIT=%s)", splitN, e);
     }
     if (!splitN || _committed || _cbError || !_c.cb || _c.in_rp || _stTwins.count) return;
     const NSUInteger need = (!explicitEnv && large) ? 2 : (NSUInteger)splitN;
@@ -1113,15 +1111,11 @@ static int nvmtl_skip_empty_on(void) {
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue) {
-            const char *me = getprogname();
-            const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
-            dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+            dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
             _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", qa);
         }
         order = _queue->_callbackOrderQueue;
-        const char *me = getprogname();
-        const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
-        target = _queue->_completionQueue ?: dispatch_get_global_queue(hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     }
     for (NSUInteger i = 0; i < handlers.count; ++i) {
         dispatch_group_enter(_callbackGroup);
@@ -1226,7 +1220,7 @@ static unsigned nvmtl_gsub_cap(void) {
         const char *e = getenv("NVMTL_GSUB_INFLIGHT");
         const int isIntel = (nvmtl_vk_vendor() == 0x8086);
         const int isIntelWS = (isIntel && getprogname() && !strcmp(getprogname(), "WindowServer"));
-        int v = (e && *e) ? atoi(e) : (isIntelWS ? 8 : (isIntel ? 2 : 16));
+        int v = (e && *e) ? atoi(e) : (isIntelWS ? 8 : (isIntel ? 6 : 16));
         cap = v < 1 ? 1 : v > 32 ? 32 : v;
         nvlog("commit: G-SUB submit-ahead %s, at most %d parts in flight (NVMTL_GSUB_INFLIGHT=%s)",
               nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset");
@@ -1602,9 +1596,7 @@ static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
     if (async) dispatch_once(&once, ^{
-        const char *me = getprogname();
-        const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
-        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         worker = dispatch_queue_create("nvmtl.execution", qa);
     });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }

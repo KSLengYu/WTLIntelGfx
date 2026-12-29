@@ -634,6 +634,8 @@ vm_page_alloc_noobj_contig_domain(int domain, int req, u_long npages, vm_paddr_t
 		if ((req & VM_ALLOC_WAITFAIL) != 0)
 			return (NULL);
 	}
+	if ((req & VM_ALLOC_ZERO) != 0 && r->kva != NULL)
+		memset(r->kva, 0, ptoa(npages));
 	for (i = 0; i < npages; i++) {
 		vm_page_t m = &r->pages[i];
 
@@ -642,7 +644,8 @@ vm_page_alloc_noobj_contig_domain(int domain, int req, u_long npages, vm_paddr_t
 		if ((req & VM_ALLOC_NOFREE) != 0)
 			m->flags |= PG_NOFREE;
 		if ((req & VM_ALLOC_ZERO) != 0) {
-			xg_vm_zero(m);
+			if (r->kva == NULL)
+				xg_vm_zero(m);
 			m->flags |= PG_ZERO;
 		}
 		if (memattr != VM_MEMATTR_DEFAULT)
@@ -942,30 +945,79 @@ vm_page_unwire(vm_page_t m, uint8_t queue)
 		vm_page_free(m);
 }
 
+int xg_vm_batch_pages = 64;
+
 /* a new zero-filled page at pindex; the object is write locked, WAITFAIL may drop it to wait */
 static vm_page_t
 xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
 {
-	vm_page_t m;
+	vm_page_t m = NULL;
+	u_long got_n = 1, k;
+	int bcap = atomic_load_int(&xg_vm_batch_pages);
 
-	m = vm_page_alloc_noobj_contig_domain(0, req & (VM_ALLOC_ZERO | VM_ALLOC_NOFREE), 1, 0,
-	    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
-	if (m == NULL) {
-		if ((req & VM_ALLOC_WAITFAIL) != 0) {
-			VM_OBJECT_WUNLOCK(object);
-			vm_wait(object);
-			VM_OBJECT_WLOCK(object);
-			if (pages != NULL)
-				pctrie_iter_reset(pages);
+	if (bcap > 64)
+		bcap = 64;
+	if (bcap >= 16 && object->type == OBJT_SWAP && (req & VM_ALLOC_NOFREE) == 0 &&
+	    pindex < object->size && object->size - pindex >= 16) {
+		u_long batch = (u_long)MIN((vm_pindex_t)bcap, object->size - pindex);
+		struct pctrie_iter chk;
+		vm_page_t nx;
+
+		vm_page_iter_init(&chk, object);
+		nx = vm_radix_iter_lookup_ge(&chk, pindex);
+		if (nx != NULL && nx->pindex < pindex + batch)
+			batch = (u_long)(nx->pindex - pindex);
+		if (batch >= 16) {
+			u_long try_n = 16;
+
+			while (try_n * 2 <= batch)
+				try_n *= 2;
+			for (; try_n >= 16; try_n >>= 1) {
+				m = vm_page_alloc_noobj_contig_domain(0, VM_ALLOC_ZERO, try_n, 0,
+				    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
+				if (m != NULL) {
+					got_n = try_n;
+					break;
+				}
+			}
 		}
-		return (NULL);
+	}
+	if (m == NULL) {
+		m = vm_page_alloc_noobj_contig_domain(0, req & (VM_ALLOC_ZERO | VM_ALLOC_NOFREE), 1, 0,
+		    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
+		if (m == NULL) {
+			if ((req & VM_ALLOC_WAITFAIL) != 0) {
+				VM_OBJECT_WUNLOCK(object);
+				vm_wait(object);
+				VM_OBJECT_WLOCK(object);
+				if (pages != NULL)
+					pctrie_iter_reset(pages);
+			}
+			return (NULL);
+		}
 	}
 	m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
 	if ((pages != NULL ? vm_page_iter_insert(m, object, pindex, pages) : xg_vm_insert(m, object, pindex)) !=
 	    0) {
 		m->busy_lock = VPB_UNBUSIED;
-		vm_page_free(m);
+		for (k = 0; k < got_n; k++)
+			vm_page_free(&m[k]);
 		return (NULL);
+	}
+	if (got_n > 1) {
+		for (k = 1; k < got_n; k++) {
+			vm_page_t mk = &m[k];
+
+			mk->valid = VM_PAGE_BITS_ALL;
+			mk->busy_lock = VPB_UNBUSIED;
+			if (xg_vm_insert(mk, object, pindex + k) != 0) {
+				for (; k < got_n; k++)
+					vm_page_free(&m[k]);
+				break;
+			}
+		}
+		if (pages != NULL)
+			pctrie_iter_reset(pages);
 	}
 	if ((req & VM_ALLOC_WIRED) != 0)
 		xg_vm_wire(m);

@@ -1304,13 +1304,16 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0 || (!nvmtl_is_windowserver_proc() && nvmtl_vk_vendor() == 0x8086 && d.usage == MTLTextureUsageUnknown);
+    const int pfv = (d.usage & MTLTextureUsagePixelFormatView) != 0;
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
-        if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        if (pfv) nvmtl_vk_set_want_pfview(1);
+        const int msrc = nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i);
+        if (pfv) nvmtl_vk_set_want_pfview(0);
+        if (msrc) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else {
-        const int pfv = (d.usage & MTLTextureUsagePixelFormatView) != 0;
         if (pfv) nvmtl_vk_set_want_pfview(1);
         const int irc = nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i);
         if (pfv) nvmtl_vk_set_want_pfview(0);
@@ -1675,6 +1678,21 @@ static BOOL nvmtl_ws_is_capture_surface(IOSurfaceRef surf, size_t w, size_t h, i
     if (nm) CFRelease(nm);
     return !bad;
 }
+static BOOL nvmtl_app_is_tile4_surface(IOSurfaceRef surf, size_t w, size_t h, int a8, MTLTextureUsage usage) {
+    static int allow = -1;
+    if (allow < 0) {
+        const char *me = getprogname();
+        const char *e = getenv("NVMTL_XE_APP_TILE4");
+        allow = (me && strcmp(me, "WindowServer") != 0 && nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0')) ? 1 : 0;
+    }
+    if (!allow || !surf || a8 || w < 256 || h < 256) return NO;
+    if (usage != MTLTextureUsageUnknown && !(usage & MTLTextureUsageRenderTarget)) return NO;
+    if (access("/Library/GPUBundles/noapptile4", F_OK) == 0) return NO;
+    if (IOSurfaceGetPlaneCount(surf) > 1) return NO;
+    const uint32_t pf = IOSurfaceGetPixelFormat(surf);
+    if (pf != 0x42475241u && pf != 0x52474241u) return NO;
+    return YES;
+}
 static BOOL nvmtl_same_iosurface(IOSurfaceRef a, IOSurfaceRef b, NSUInteger plane) {
     if (a == b) return YES;
     if (!a || !b) return NO;
@@ -1746,6 +1764,9 @@ static BOOL nvmtl_same_iosurface(IOSurfaceRef a, IOSurfaceRef b, NSUInteger plan
         if (nvmtl_ws_is_flattened_surface(surf, w, h, a8)) {
             t->_wantTile4 = YES;
         } else if (nvmtl_ws_is_capture_surface(surf, w, h, a8, d.usage)) {
+            t->_wsCapture = YES;
+            t->_wantTile4 = YES;
+        } else if (!isWS && nvmtl_app_is_tile4_surface(surf, w, h, a8, d.usage)) {
             t->_wsCapture = YES;
             t->_wantTile4 = YES;
         }

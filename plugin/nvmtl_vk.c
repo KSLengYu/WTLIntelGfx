@@ -1284,10 +1284,12 @@ static void bpark_census(const char *what)
           (unsigned long long)atomic_load(&g_bpark_evicted), (unsigned long long)atomic_load(&g_bpark_drained),
           g_bpark_n, (unsigned long long)g_bpark_bytes);
 }
-#define NVMTL_MPARK_N     256u
-#define NVMTL_MPARK_BYTES (640ull << 20)
-#define NVMTL_MPARK_MIN1  (64u << 10)
-#define NVMTL_MPARK_MAX1  (64ull << 20)
+#define NVMTL_MPARK_N         256u
+#define NVMTL_MPARK_BYTES     (640ull << 20)
+#define NVMTL_MPARK_APP_N     64u
+#define NVMTL_MPARK_APP_BYTES (320ull << 20)
+#define NVMTL_MPARK_MIN1      (64u << 10)
+#define NVMTL_MPARK_MAX1      (128ull << 20)
 typedef struct { VkDeviceMemory mem; void *map; size_t size; uint32_t mt; uint8_t dev_addr; } nvmtl_mpark_ent;
 static pthread_mutex_t g_mpark_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_mpark_ent g_mpark[NVMTL_MPARK_N];
@@ -1296,17 +1298,40 @@ static uint64_t g_mpark_bytes;
 static _Atomic uint64_t g_mpark_hits, g_mpark_steals, g_mpark_misses;
 static void mpark_drain(void);
 static int ipark_steal_mem(size_t min_size, size_t max_size, uint32_t mt, VkDeviceMemory *out_mem, size_t *out_size);
+static int mpark_is_ws(void)
+{
+    static int is_ws = -1;
+    if (is_ws < 0) {
+        const char *me = getprogname();
+        is_ws = (me && !strcmp(me, "WindowServer")) ? 1 : 0;
+    }
+    return is_ws;
+}
 static int mpark_on(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *no = getenv("NVMTL_NO_MEMPARK");
-        const char *yes = getenv("NVMTL_MEMPARK");
-        const char *me = getprogname();
-        const int is_ws = me && !strcmp(me, "WindowServer");
-        on = (nvmtl_vk_vendor() == 0x8086 && !(no && no[0] == '1') && (is_ws || (yes && yes[0] == '1'))) ? 1 : 0;
+        on = (nvmtl_vk_vendor() == 0x8086 && !(no && no[0] == '1')) ? 1 : 0;
     }
     return on;
+}
+static unsigned mpark_max_slots(void)
+{
+    return mpark_is_ws() ? NVMTL_MPARK_N : NVMTL_MPARK_APP_N;
+}
+static uint64_t mpark_max_bytes(void)
+{
+    if (mpark_is_ws()) return NVMTL_MPARK_BYTES;
+    static uint64_t app_bytes;
+    if (!app_bytes) {
+        const char *e = getenv("NVMTL_MPARK_APP_MB");
+        long mb = (e && *e) ? strtol(e, NULL, 10) : (long)(NVMTL_MPARK_APP_BYTES >> 20);
+        if (mb < 16) mb = 16;
+        if (mb > 1024) mb = 1024;
+        app_bytes = (uint64_t)mb << 20;
+    }
+    return app_bytes;
 }
 static size_t mpark_bucket_size(size_t need)
 {
@@ -1315,7 +1340,8 @@ static size_t mpark_bucket_size(size_t need)
         512u << 10, 1u << 20, 1536u << 10, 2u << 20,
         3u << 20, 4u << 20, 6u << 20, 8u << 20,
         12u << 20, 16u << 20, 24u << 20, 32u << 20,
-        48u << 20, 64u << 20
+        48u << 20, 64u << 20, 80u << 20, 96u << 20,
+        112u << 20, 128u << 20
     };
     for (unsigned i = 0; i < (unsigned)(sizeof(kB) / sizeof(kB[0])); i++)
         if (kB[i] >= need) return kB[i];
@@ -1361,7 +1387,9 @@ static int mpark_take(size_t min_size, size_t max_size, uint32_t mt, int need_de
 static void mpark_put(VkDeviceMemory mem, void *map, size_t size, uint32_t mt, uint8_t dev_addr)
 {
     if (g_state != 1 || !mem) return;
-    if (!mpark_on() || size < NVMTL_MPARK_MIN1 || size > NVMTL_MPARK_MAX1) {
+    const unsigned max_n = mpark_max_slots();
+    const uint64_t max_b = mpark_max_bytes();
+    if (!mpark_on() || size < NVMTL_MPARK_MIN1 || size > NVMTL_MPARK_MAX1 || size > max_b) {
         if (map && pvkUnmapMemory) pvkUnmapMemory(g_dev, mem);
         pvkFreeMemory(g_dev, mem, NULL);
         return;
@@ -1369,7 +1397,7 @@ static void mpark_put(VkDeviceMemory mem, void *map, size_t size, uint32_t mt, u
     nvmtl_mpark_ent ev[NVMTL_MPARK_N + 1];
     unsigned nev = 0;
     pthread_mutex_lock(&g_mpark_lock);
-    while (g_mpark_n && (g_mpark_n >= NVMTL_MPARK_N || g_mpark_bytes + size > NVMTL_MPARK_BYTES)) {
+    while (g_mpark_n && (g_mpark_n >= max_n || g_mpark_bytes + size > max_b)) {
         ev[nev++] = g_mpark[0];
         g_mpark_bytes -= g_mpark[0].size;
         memmove(&g_mpark[0], &g_mpark[1], (g_mpark_n - 1u) * sizeof(g_mpark[0]));
@@ -2248,6 +2276,9 @@ int nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
 }
+static int nvmtl_vk_maybe_apply_xe_fmtlist(VkImageCreateInfo *ici, VkImageFormatListCreateInfo *ws_fl,
+                                           VkFormat fmt, uint32_t mtl_type, int a8, int storage,
+                                           uint32_t bw, uint32_t bpp, uint32_t *out_vfl);
 static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out)
 {
     if (!w || !h || !layers || (mtl_type != 4 && mtl_type != 8) || (mtl_type == 4 && layers != 1)) return -1;
@@ -2258,6 +2289,8 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
         (VkSampleCountFlagBits)samples, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_vk_image_mutable(&ici, out);
+    VkImageFormatListCreateInfo ws_fl;
+    (void)nvmtl_vk_maybe_apply_xe_fmtlist(&ici, &ws_fl, (VkFormat)vkfmt, mtl_type, 0, 0, 1, out->bpp, &out->vfl);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, &out->alloc, &out->mtype1, "multisample"), "vkAllocateMemory(ms)");
@@ -2414,7 +2447,7 @@ static int nvmtl_vk_maybe_apply_xe_fmtlist(VkImageCreateInfo *ici, VkImageFormat
         ws_is_ws = (me && !strcmp(me, "WindowServer")) ? 1 : 0;
         ws_fmtlist_on = (nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0')) ? 1 : 0;
     }
-    if (!ws_fmtlist_on || (!ws_is_ws && t_vk_want_pfview) || mtl_type != 2 || a8 || bw > 1)
+    if (!ws_fmtlist_on || (!ws_is_ws && t_vk_want_pfview) || (mtl_type != 2 && mtl_type != 4) || a8 || bw > 1)
         return 0;
     if (bpp == 8 && fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
         const VkFormat *vtbl = NULL;
