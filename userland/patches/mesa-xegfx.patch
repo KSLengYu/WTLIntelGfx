@@ -37,7 +37,23 @@
  
  #ifdef HAVE_VALGRIND
  #define VG_NOACCESS_READ(__ptr) ({                       \
-@@ -1747,10 +1749,17 @@
+@@ -1732,6 +1734,15 @@
+                                                          nregions, size,
+                                                          alloc_flags,
+                                                          &actual_size);
++#ifdef __APPLE__
++   if (gem_handle == 0) {
++      anv_device_xe_retire_drain(device, true);
++      gem_handle = device->kmd_backend->gem_create(device, regions,
++                                                   nregions, size,
++                                                   alloc_flags,
++                                                   &actual_size);
++   }
++#endif
+    if (gem_handle == 0)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+@@ -1747,10 +1758,17 @@
        .alloc_flags = alloc_flags,
     };
  
@@ -55,11 +71,10 @@
        if (unlikely(result != VK_SUCCESS)) {
           device->kmd_backend->gem_close(device, &new_bo);
           return result;
-@@ -1842,6 +1851,16 @@
-    if (real != bo) {
+@@ -1843,6 +1861,16 @@
        if (placed_addr)
           return map_placed_addr_slab(device, bo, offset, size, placed_addr, map_out);
-+
+ 
 +#ifdef __APPLE__
 +      if (real->map != NULL) {
 +         uint64_t rel_off = (bo->offset - real->offset) + offset;
@@ -69,21 +84,22 @@
 +         return VK_SUCCESS;
 +      }
 +#endif
- 
++
        offset += (bo->offset - real->offset);
  
-@@ -1872,6 +1891,10 @@
+       const uint64_t page_size = device->physical->page_size;
+@@ -1871,6 +1899,10 @@
+ 
     return VK_SUCCESS;
  }
- 
++
 +#ifdef __APPLE__
 +extern int drmNmxMunmap(void *addr, size_t length);
 +#endif
-+
+ 
  VkResult
  anv_device_unmap_bo(struct anv_device *device,
-                     struct anv_bo *bo,
-@@ -1881,6 +1904,17 @@
+@@ -1881,6 +1913,17 @@
     assert(!bo->from_host_ptr);
  
     struct anv_bo *real = anv_bo_get_real(bo);
@@ -101,7 +117,7 @@
     if (real != bo) {
        const uint64_t page_size = device->physical->page_size;
        uint64_t slab_offset = bo->offset - real->offset;
-@@ -1893,6 +1927,12 @@
+@@ -1893,6 +1936,12 @@
        assert(((uintptr_t)map & (page_size - 1)) == 0);
     }
  
@@ -114,7 +130,7 @@
     if (replace) {
        map = mmap(map, map_size, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-@@ -1902,7 +1942,9 @@
+@@ -1902,7 +1951,9 @@
        }
     } else {
        VG(VALGRIND_FREELIKE_BLOCK(map, 0));
@@ -124,36 +140,229 @@
     }
     return VK_SUCCESS;
  }
-@@ -2223,6 +2265,29 @@
-       vk_free(&device->vk.alloc, bo);
+@@ -2168,9 +2219,164 @@
+    }
+ 
+    return VK_SUCCESS;
++}
++
++#ifdef __APPLE__
++struct anv_xe_retired_bo {
++   struct list_head link;
++   struct anv_bo bo;
++   uint32_t queue_count;
++   uint64_t seq[16];
++};
++
++static inline void
++anv_xe_advance_completed(struct anv_queue *q, uint64_t seq)
++{
++   uint64_t cur = __atomic_load_n(&q->xe_completed_seq, __ATOMIC_RELAXED);
++   while (cur < seq &&
++          !__atomic_compare_exchange_n(&q->xe_completed_seq, &cur, seq,
++                                       false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++      ;
+ }
+ 
++static bool
++anv_xe_queue_seq_done(struct anv_device *device,
++                      struct anv_queue *q,
++                      uint64_t target_seq,
++                      bool block)
++{
++   if (target_seq == 0 || vk_device_is_lost(&device->vk))
++      return true;
++   if (__atomic_load_n(&q->xe_completed_seq, __ATOMIC_ACQUIRE) >= target_seq)
++      return true;
++   uint32_t h = q->xe_sync_ring[(target_seq - 1) & (ANV_XE_SYNC_RING_SIZE - 1)];
++   if (h == 0)
++      return true;
++   struct drm_syncobj_wait wait = {
++      .handles = (uintptr_t)&h,
++      .timeout_nsec = block ? os_time_get_absolute_timeout(2000000000ULL) : 0,
++      .count_handles = 1,
++      .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
++   };
++   int ret = intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
++   if (ret == 0) {
++      anv_xe_advance_completed(q, target_seq);
++      return true;
++   }
++   if (__atomic_load_n(&q->xe_completed_seq, __ATOMIC_ACQUIRE) >= target_seq)
++      return true;
++   if (block && errno != ETIME)
++      return true;
++   return false;
++}
++
+ void
++anv_device_xe_retire_init(struct anv_device *device)
++{
++   simple_mtx_init(&device->xe_retire_mutex, mtx_plain);
++   list_inithead(&device->xe_retire_list);
++   device->xe_retire_count = 0;
++   device->xe_retire_bytes = 0;
++   device->xe_retire_initialized = true;
++}
++
++static void
++anv_device_xe_retire_reap(struct anv_device *device, bool wait_all)
++{
++   if (!device->xe_retire_initialized)
++      return;
++   if (!wait_all && __atomic_load_n(&device->xe_retire_count, __ATOMIC_RELAXED) == 0)
++      return;
++
++   struct list_head ready;
++   list_inithead(&ready);
++   struct anv_xe_retired_bo *forced_wait = NULL;
++
++   simple_mtx_lock(&device->xe_retire_mutex);
++   if (wait_all) {
++      list_for_each_entry_safe(struct anv_xe_retired_bo, ent,
++                               &device->xe_retire_list, link) {
++         list_del(&ent->link);
++         device->xe_retire_count--;
++         device->xe_retire_bytes -= ent->bo.actual_size;
++         list_addtail(&ent->link, &ready);
++      }
++   } else {
++      list_for_each_entry_safe(struct anv_xe_retired_bo, ent,
++                               &device->xe_retire_list, link) {
++         bool done = true;
++         if (device->queues != NULL && !vk_device_is_lost(&device->vk)) {
++            uint32_t qcnt = MIN2(ent->queue_count, device->queue_count);
++            for (uint32_t i = 0; i < qcnt; i++) {
++               if (!anv_xe_queue_seq_done(device, &device->queues[i],
++                                          ent->seq[i], false)) {
++                  done = false;
++                  break;
++               }
++            }
++         }
++         if (!done)
++            break;
++         list_del(&ent->link);
++         device->xe_retire_count--;
++         device->xe_retire_bytes -= ent->bo.actual_size;
++         list_addtail(&ent->link, &ready);
++      }
++      if (!list_is_empty(&device->xe_retire_list) &&
++          (device->xe_retire_count > 128 ||
++           device->xe_retire_bytes > (256ULL << 20))) {
++         forced_wait = list_first_entry(&device->xe_retire_list,
++                                        struct anv_xe_retired_bo, link);
++         list_del(&forced_wait->link);
++         device->xe_retire_count--;
++         device->xe_retire_bytes -= forced_wait->bo.actual_size;
++      }
++   }
++   simple_mtx_unlock(&device->xe_retire_mutex);
++
++   if (forced_wait != NULL) {
++      if (device->queues != NULL && !vk_device_is_lost(&device->vk)) {
++         uint32_t qcnt = MIN2(forced_wait->queue_count, device->queue_count);
++         for (uint32_t i = 0; i < qcnt; i++)
++            anv_xe_queue_seq_done(device, &device->queues[i],
++                                  forced_wait->seq[i], true);
++      }
++      anv_bo_finish(device, &forced_wait->bo);
++      free(forced_wait);
++   }
++
++   list_for_each_entry_safe(struct anv_xe_retired_bo, ent, &ready, link) {
++      list_del(&ent->link);
++      if (wait_all && device->queues != NULL && !vk_device_is_lost(&device->vk)) {
++         uint32_t qcnt = MIN2(ent->queue_count, device->queue_count);
++         for (uint32_t i = 0; i < qcnt; i++)
++            anv_xe_queue_seq_done(device, &device->queues[i],
++                                  ent->seq[i], true);
++      }
++      anv_bo_finish(device, &ent->bo);
++      free(ent);
++   }
++}
++
++void
++anv_device_xe_retire_drain(struct anv_device *device, bool wait_queues)
++{
++   (void)wait_queues;
++   anv_device_xe_retire_reap(device, true);
++}
++
++void
++anv_device_xe_retire_finish(struct anv_device *device)
++{
++   if (!device->xe_retire_initialized)
++      return;
++   anv_device_xe_retire_drain(device, false);
++   simple_mtx_destroy(&device->xe_retire_mutex);
++   device->xe_retire_initialized = false;
++}
++#endif
++
++void
+ anv_device_release_bo(struct anv_device *device,
+                       struct anv_bo *bo)
+ {
+@@ -2224,6 +2430,57 @@
     else
        memset(bo, 0, sizeof(*bo));
-+
+ 
 +#ifdef __APPLE__
 +   if (old_bo.xe_vm_bound &&
 +       device->queues != NULL &&
 +       !vk_device_is_lost(&device->vk)) {
-+      uint32_t handles[16];
-+      uint32_t count = 0;
-+      for (uint32_t i = 0; i < device->queue_count && count < ARRAY_SIZE(handles); i++) {
-+         uint32_t h = device->queues[i].xe_last_syncobj;
-+         if (h != 0)
-+            handles[count++] = h;
++      uint32_t qcnt = MIN2(device->queue_count, 16u);
++      uint64_t seqs[16];
++      bool any_pending = false;
++      for (uint32_t i = 0; i < qcnt; i++) {
++         uint64_t s = __atomic_load_n(&device->queues[i].xe_submit_seq, __ATOMIC_ACQUIRE);
++         seqs[i] = s;
++         if (s > 0 &&
++             __atomic_load_n(&device->queues[i].xe_completed_seq, __ATOMIC_ACQUIRE) < s)
++            any_pending = true;
 +      }
-+      if (count > 0) {
-+         struct drm_syncobj_wait wait = {
-+            .handles = (uintptr_t)handles,
-+            .timeout_nsec = os_time_get_absolute_timeout(2000000000ULL),
-+            .count_handles = count,
-+            .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-+         };
-+         intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
++      simple_mtx_unlock(&cache->mutex);
++
++      if (!any_pending) {
++         anv_bo_finish(device, &old_bo);
++         anv_device_xe_retire_reap(device, false);
++         return;
 +      }
++
++      const bool can_defer = device->xe_retire_initialized &&
++                             !old_bo.from_host_ptr &&
++                             !(old_bo.alloc_flags & (ANV_BO_ALLOC_EXTERNAL |
++                                                     ANV_BO_ALLOC_IMPORTED));
++      if (can_defer) {
++         struct anv_xe_retired_bo *ent = malloc(sizeof(*ent));
++         if (ent != NULL) {
++            ent->bo = old_bo;
++            ent->queue_count = qcnt;
++            memcpy(ent->seq, seqs, qcnt * sizeof(uint64_t));
++            simple_mtx_lock(&device->xe_retire_mutex);
++            list_addtail(&ent->link, &device->xe_retire_list);
++            device->xe_retire_count++;
++            device->xe_retire_bytes += old_bo.actual_size;
++            simple_mtx_unlock(&device->xe_retire_mutex);
++            anv_device_xe_retire_reap(device, false);
++            return;
++         }
++      }
++
++      for (uint32_t i = 0; i < qcnt; i++) {
++         if (seqs[i] > 0)
++            anv_xe_queue_seq_done(device, &device->queues[i], seqs[i], true);
++      }
++      anv_bo_finish(device, &old_bo);
++      return;
 +   }
 +#endif
- 
++
     anv_bo_finish(device, &old_bo);
  
+    /* Don't unlock until we've actually closed the BO.  The whole point of
 --- a/src/intel/vulkan/anv_device.c
 +++ b/src/intel/vulkan/anv_device.c
 @@ -929,7 +929,11 @@
@@ -168,18 +377,40 @@
     if (device->fd == -1) {
        result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
        goto fail_device;
-@@ -981,6 +985,10 @@
+@@ -981,6 +985,11 @@
  
     list_inithead(&device->memory_objects);
     list_inithead(&device->image_private_objects);
 +#ifdef __APPLE__
 +   list_inithead(&device->xe_unbound_memory_objects);
 +   list_inithead(&device->xe_unbound_image_private_objects);
++   anv_device_xe_retire_init(device);
 +#endif
  
     simple_mtx_init(&device->mutex, mtx_plain);
  
-@@ -1469,7 +1477,11 @@
+@@ -1386,6 +1395,10 @@
+  fail_queues:
+    for (uint32_t i = 0; i < device->queue_count; i++)
+       anv_queue_finish(&device->queues[i]);
++#ifdef __APPLE__
++   device->queue_count = 0;
++   anv_device_xe_retire_drain(device, false);
++#endif
+    anv_device_perf_finish(device);
+    anv_device_finish_descriptors_view(device);
+    anv_device_finish_embedded_samplers(device);
+@@ -1451,6 +1464,9 @@
+    anv_bo_pool_finish(&device->batch_bo_pool);
+    anv_slab_bo_deinit(device);
+  fail_cache:
++#ifdef __APPLE__
++   anv_device_xe_retire_finish(device);
++#endif
+    anv_bo_cache_finish(&device->bo_cache);
+  fail_null_vma_init:
+    anv_device_bind_null_va(device,
+@@ -1469,7 +1485,11 @@
     anv_device_destroy_context_or_vm(device);
   fail_fd:
     intel_virtio_unref_fd(device->fd);
@@ -191,7 +422,29 @@
   fail_device:
     vk_device_finish(&device->vk);
   fail_alloc:
-@@ -1620,7 +1632,11 @@
+@@ -1504,6 +1524,11 @@
+    for (uint32_t i = 0; i < device->queue_count; i++)
+       anv_queue_finish(&device->queues[i]);
+    vk_free(&device->vk.alloc, device->queues);
++   device->queues = NULL;
++   device->queue_count = 0;
++#ifdef __APPLE__
++   anv_device_xe_retire_drain(device, false);
++#endif
+ 
+    anv_device_finish_blorp(device);
+ 
+@@ -1596,6 +1621,9 @@
+    anv_bo_pool_finish(&device->batch_bo_pool);
+ 
+    anv_slab_bo_deinit(device);
++#ifdef __APPLE__
++   anv_device_xe_retire_finish(device);
++#endif
+    anv_bo_cache_finish(&device->bo_cache);
+ 
+    anv_device_finish_vma_heaps(device);
+@@ -1620,7 +1648,11 @@
        }
     }
  
@@ -203,7 +456,7 @@
  
     vk_device_finish(&device->vk);
     vk_free(&device->vk.alloc, device);
-@@ -2078,6 +2094,9 @@
+@@ -2078,6 +2110,9 @@
  
     simple_mtx_lock(&device->mutex);
     list_addtail(&mem->link, &device->memory_objects);
@@ -213,7 +466,7 @@
     simple_mtx_unlock(&device->mutex);
  
     ANV_RMV(heap_create, device, mem, false, 0);
-@@ -2179,6 +2198,9 @@
+@@ -2179,6 +2214,9 @@
  
     simple_mtx_lock(&device->mutex);
     list_del(&mem->link);
@@ -223,7 +476,7 @@
     simple_mtx_unlock(&device->mutex);
  
     if (mem->map) {
-@@ -2587,6 +2609,19 @@
+@@ -2587,6 +2625,19 @@
     if (alloc_flags & ANV_BO_ALLOC_IMPORTED)
        return &device->info->pat.cached_coherent;
  
@@ -401,39 +654,59 @@
  }
  
  struct anv_address {
-@@ -1924,6 +1942,9 @@
+@@ -954,6 +972,11 @@
+ VkResult anv_bo_cache_init(struct anv_bo_cache *cache,
+                            struct anv_device *device);
+ void anv_bo_cache_finish(struct anv_bo_cache *cache);
++#ifdef __APPLE__
++void anv_device_xe_retire_init(struct anv_device *device);
++void anv_device_xe_retire_drain(struct anv_device *device, bool wait_queues);
++void anv_device_xe_retire_finish(struct anv_device *device);
++#endif
+ 
+ /* Relocations */
+ struct anv_reloc_list {
+@@ -1924,6 +1947,12 @@
     struct anv_async_submit                  *init_companion_submit;
  
     uint64_t metrics_library_configuration;
 +#ifdef __APPLE__
-+   uint32_t xe_last_syncobj;
++#define ANV_XE_SYNC_RING_SIZE 16
++   uint32_t xe_sync_ring[ANV_XE_SYNC_RING_SIZE];
++   uint64_t xe_submit_seq;
++   uint64_t xe_completed_seq;
 +#endif
  };
  
  struct nir_xfb_info;
-@@ -2652,6 +2673,11 @@
- 
+@@ -2653,6 +2682,11 @@
      /** List of anv_image objects with a private binding for implicit CCS */
      struct list_head                            image_private_objects;
-+
+ 
 +#ifdef __APPLE__
 +    struct list_head                            xe_unbound_memory_objects;
 +    struct list_head                            xe_unbound_image_private_objects;
 +#endif
- 
++
      /** Memory pool for batch buffers */
      struct anv_bo_pool                          batch_bo_pool;
-@@ -2665,6 +2691,9 @@
+     /** Memory pool for utrace timestamp buffers */
+@@ -2665,6 +2699,14 @@
      struct anv_bo_pool                          bvh_bo_pool;
  
      struct anv_bo_cache                         bo_cache;
 +#ifdef __APPLE__
++    simple_mtx_t                                xe_retire_mutex;
++    struct list_head                            xe_retire_list;
++    uint32_t                                    xe_retire_count;
++    uint64_t                                    xe_retire_bytes;
++    bool                                        xe_retire_initialized;
 +    uint64_t                                    xe_last_status_check_ns;
 +#endif
  
      struct anv_state_pool                       general_state_pool;
      struct anv_state_pool                       aux_tt_pool;
-@@ -3549,6 +3578,9 @@
+@@ -3549,6 +3591,9 @@
     struct vk_device_memory                      vk;
  
     struct list_head                             link;
@@ -443,7 +716,7 @@
  
     struct anv_bo *                              bo;
     const struct anv_memory_type *               type;
-@@ -6105,6 +6137,9 @@
+@@ -6105,6 +6150,9 @@
  
     /* Link in the anv_device.image_private_objects list */
     struct list_head link;
@@ -464,33 +737,51 @@
  
  static VkResult
  anv_create_engine(struct anv_device *device,
-@@ -117,6 +119,17 @@
+@@ -117,6 +119,34 @@
        }
     }
  
 +#ifdef __APPLE__
 +   if (device->info->kmd_type == INTEL_KMD_TYPE_I915 &&
 +       anv_xe_resident_mem_enabled()) {
-+      struct drm_syncobj_create sc = {
-+         .flags = DRM_SYNCOBJ_CREATE_SIGNALED,
-+      };
-+      if (intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) == 0)
-+         queue->xe_last_syncobj = sc.handle;
++      bool ok = true;
++      for (uint32_t i = 0; i < ANV_XE_SYNC_RING_SIZE; i++) {
++         struct drm_syncobj_create sc = {
++            .flags = DRM_SYNCOBJ_CREATE_SIGNALED,
++         };
++         if (intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) != 0) {
++            for (uint32_t j = 0; j < i; j++) {
++               struct drm_syncobj_destroy sd = {
++                  .handle = queue->xe_sync_ring[j],
++               };
++               intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
++               queue->xe_sync_ring[j] = 0;
++            }
++            ok = false;
++            break;
++         }
++         queue->xe_sync_ring[i] = sc.handle;
++      }
++      if (ok) {
++         queue->xe_submit_seq = 0;
++         queue->xe_completed_seq = 0;
++      }
 +   }
 +#endif
 +
     return VK_SUCCESS;
  }
  
-@@ -138,6 +151,27 @@
+@@ -138,6 +168,34 @@
     if (queue->companion_sync)
        vk_sync_destroy(&queue->device->vk, queue->companion_sync);
  
 +#ifdef __APPLE__
-+   if (queue->xe_last_syncobj != 0) {
++   if (queue->xe_sync_ring[0] != 0) {
 +      struct anv_device *device = queue->device;
-+      if (!vk_device_is_lost(&device->vk)) {
-+         uint32_t handle = queue->xe_last_syncobj;
++      uint64_t seq = __atomic_load_n(&queue->xe_submit_seq, __ATOMIC_ACQUIRE);
++      if (seq > 0 && !vk_device_is_lost(&device->vk)) {
++         uint32_t handle = queue->xe_sync_ring[(seq - 1) & (ANV_XE_SYNC_RING_SIZE - 1)];
 +         struct drm_syncobj_wait wait = {
 +            .handles = (uintptr_t)&handle,
 +            .timeout_nsec = os_time_get_absolute_timeout(2000000000ULL),
@@ -499,11 +790,17 @@
 +         };
 +         intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
 +      }
-+      struct drm_syncobj_destroy sd = {
-+         .handle = queue->xe_last_syncobj,
-+      };
-+      intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
-+      queue->xe_last_syncobj = 0;
++      for (uint32_t i = 0; i < ANV_XE_SYNC_RING_SIZE; i++) {
++         if (queue->xe_sync_ring[i] != 0) {
++            struct drm_syncobj_destroy sd = {
++               .handle = queue->xe_sync_ring[i],
++            };
++            intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
++            queue->xe_sync_ring[i] = 0;
++         }
++      }
++      queue->xe_submit_seq = 0;
++      queue->xe_completed_seq = 0;
 +   }
 +#endif
 +
@@ -524,7 +821,17 @@
        alloc_flags |= ANV_BO_ALLOC_HOST_CACHED |
 --- a/src/intel/vulkan/i915/anv_batch_chain.c
 +++ b/src/intel/vulkan/i915/anv_batch_chain.c
-@@ -455,6 +455,22 @@
+@@ -28,6 +28,9 @@
+ 
+ #include "perf/intel_perf.h"
+ #include "util/u_debug.h"
++#ifdef __APPLE__
++#include "util/os_time.h"
++#endif
+ 
+ #include "drm-uapi/i915_drm.h"
+ 
+@@ -455,6 +458,22 @@
      * track after binding updates of VK_EXT_descriptor_indexing and due to how
      * sparse resources work.
      */
@@ -547,7 +854,7 @@
     list_for_each_entry(struct anv_device_memory, mem,
                         &device->memory_objects, link) {
        result = anv_execbuf_add_bo(device, execbuf, mem->bo, NULL, 0);
-@@ -469,6 +485,24 @@
+@@ -469,6 +488,24 @@
     /* Add all the private BOs from images because we can't track after binding
      * updates of VK_EXT_descriptor_indexing.
      */
@@ -572,49 +879,78 @@
     list_for_each_entry(struct anv_image, image,
                         &device->image_private_objects, link) {
        struct anv_bo *private_bo =
-@@ -910,6 +944,16 @@
-          goto error;
-    }
- 
-+#ifdef __APPLE__
-+   if (queue->xe_last_syncobj != 0) {
-+      result = anv_execbuf_add_syncobj(device, &execbuf,
-+                                       queue->xe_last_syncobj,
-+                                       I915_EXEC_FENCE_SIGNAL, 0);
+@@ -906,9 +943,41 @@
+                                     queue->sync,
+                                     true /* is_signal */,
+                                     0 /* signal_value */);
 +      if (result != VK_SUCCESS)
 +         goto error;
 +   }
-+#endif
 +
++#ifdef __APPLE__
++   uint64_t xe_next_seq = 0;
++   if (queue->xe_sync_ring[0] != 0) {
++      xe_next_seq = __atomic_load_n(&queue->xe_submit_seq, __ATOMIC_RELAXED) + 1;
++      uint32_t slot = (uint32_t)((xe_next_seq - 1) & (ANV_XE_SYNC_RING_SIZE - 1));
++      uint32_t h = queue->xe_sync_ring[slot];
++      if (xe_next_seq > ANV_XE_SYNC_RING_SIZE) {
++         uint64_t old_seq = xe_next_seq - ANV_XE_SYNC_RING_SIZE;
++         if (__atomic_load_n(&queue->xe_completed_seq, __ATOMIC_ACQUIRE) < old_seq &&
++             !vk_device_is_lost(&device->vk)) {
++            struct drm_syncobj_wait wait = {
++               .handles = (uintptr_t)&h,
++               .timeout_nsec = os_time_get_absolute_timeout(2000000000ULL),
++               .count_handles = 1,
++               .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
++            };
++            intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
++            uint64_t cur = __atomic_load_n(&queue->xe_completed_seq, __ATOMIC_RELAXED);
++            while (cur < old_seq &&
++                   !__atomic_compare_exchange_n(&queue->xe_completed_seq, &cur, old_seq,
++                                                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++               ;
++         }
++      }
++      result = anv_execbuf_add_syncobj(device, &execbuf,
++                                       h,
++                                       I915_EXEC_FENCE_SIGNAL, 0);
+       if (result != VK_SUCCESS)
+          goto error;
+    }
++#endif
+ 
     if (cmd_buffer_count) {
        result = setup_execbuf_for_cmd_buffers(&execbuf, queue, cmd_buffers,
-                                              cmd_buffer_count);
-@@ -987,6 +1031,31 @@
+@@ -987,6 +1056,35 @@
        result = anv_gem_execbuffer(queue, &execbuf.execbuf);
        if (result != VK_SUCCESS)
           anv_i915_debug_submit(&execbuf);
 +#ifdef __APPLE__
-+      else if (anv_xe_resident_mem_enabled()) {
-+         for (uint32_t i = 0; i < execbuf.bo_count; i++)
-+            execbuf.bos[i]->xe_vm_bound = true;
-+         list_for_each_entry_safe(struct anv_device_memory, mem,
-+                                  &device->xe_unbound_memory_objects, xe_unbound_link) {
-+            struct anv_bo *real = anv_bo_get_real(mem->bo);
-+            if (real->xe_vm_bound &&
-+                !(real->alloc_flags & (ANV_BO_ALLOC_IMPLICIT_SYNC |
-+                                       ANV_BO_ALLOC_IMPLICIT_WRITE |
-+                                       ANV_BO_ALLOC_CAPTURE)))
-+               list_delinit(&mem->xe_unbound_link);
-+         }
-+         list_for_each_entry_safe(struct anv_image, image,
-+                                  &device->xe_unbound_image_private_objects, xe_unbound_link) {
-+            struct anv_bo *real = anv_bo_get_real(
-+               image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address.bo);
-+            if (real->xe_vm_bound &&
-+                !(real->alloc_flags & (ANV_BO_ALLOC_IMPLICIT_SYNC |
-+                                       ANV_BO_ALLOC_IMPLICIT_WRITE |
-+                                       ANV_BO_ALLOC_CAPTURE)))
-+               list_delinit(&image->xe_unbound_link);
++      else {
++         if (xe_next_seq != 0)
++            __atomic_store_n(&queue->xe_submit_seq, xe_next_seq, __ATOMIC_RELEASE);
++         if (anv_xe_resident_mem_enabled()) {
++            for (uint32_t i = 0; i < execbuf.bo_count; i++)
++               execbuf.bos[i]->xe_vm_bound = true;
++            list_for_each_entry_safe(struct anv_device_memory, mem,
++                                     &device->xe_unbound_memory_objects, xe_unbound_link) {
++               struct anv_bo *real = anv_bo_get_real(mem->bo);
++               if (real->xe_vm_bound &&
++                   !(real->alloc_flags & (ANV_BO_ALLOC_IMPLICIT_SYNC |
++                                          ANV_BO_ALLOC_IMPLICIT_WRITE |
++                                          ANV_BO_ALLOC_CAPTURE)))
++                  list_delinit(&mem->xe_unbound_link);
++            }
++            list_for_each_entry_safe(struct anv_image, image,
++                                     &device->xe_unbound_image_private_objects, xe_unbound_link) {
++               struct anv_bo *real = anv_bo_get_real(
++                  image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address.bo);
++               if (real->xe_vm_bound &&
++                   !(real->alloc_flags & (ANV_BO_ALLOC_IMPLICIT_SYNC |
++                                          ANV_BO_ALLOC_IMPLICIT_WRITE |
++                                          ANV_BO_ALLOC_CAPTURE)))
++                  list_delinit(&image->xe_unbound_link);
++            }
 +         }
 +      }
 +#endif

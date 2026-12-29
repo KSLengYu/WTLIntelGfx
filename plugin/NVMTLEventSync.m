@@ -123,12 +123,17 @@ static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return (uint32_t)nvm
 typedef struct {
     IOSurfaceRef surf;
     uint32_t sid, srcSid, pw, ph, pixFmt, pitch;
+    uint8_t dirty;
+    uint32_t dx0, dy0, dx1, dy1;
     nvk_buffer buf;
     nvk_image img;
 } nvmtl_ws_comp_slot;
 static os_unfair_lock g_ws_comp_lk = OS_UNFAIR_LOCK_INIT;
 static nvmtl_ws_comp_slot g_ws_comp[NVMTL_WS_COMP_SLOTS];
 static uint32_t g_ws_comp_next;
+static uint32_t g_ws_comp_last_sw, g_ws_comp_last_sh;
+static uint32_t g_ws_comp_seen_sids[8];
+static uint32_t g_ws_comp_seen_pos;
 static uint32_t g_ws_last_scaled_src;
 static uint32_t g_ws_last_scaled_idx;
 static BOOL g_ws_last_scaled_was_swap;
@@ -141,7 +146,7 @@ static dispatch_semaphore_t nvmtl_ws_scaled_sem(void) {
     static dispatch_semaphore_t sem; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_WS_MAX_SCALED");
-        int n = (e && *e) ? atoi(e) : 2;
+        int n = (e && *e) ? atoi(e) : 3;
         if (n > 0) sem = dispatch_semaphore_create(n > 8 ? 8 : n);
     });
     return sem;
@@ -154,6 +159,8 @@ static _Atomic uint32_t g_ws_scanout_sids[16];
 static _Atomic uint32_t g_ws_scanout_w[16], g_ws_scanout_h[16];
 static _Atomic uint32_t g_ws_panel_ok[16];
 static _Atomic uint32_t g_ws_scanout_pos;
+static _Atomic uint32_t g_ws_nonscanout_sids[16];
+static _Atomic uint32_t g_ws_nonscanout_pos;
 
 static int nvmtl_ws_gpu_scale_on(void) {
     static int mode = -2; // -2 uninit, 0 fixed off, 1 fixed on, 2 poll sysctl
@@ -187,8 +194,55 @@ static int nvmtl_ws_gpu_scale_on(void) {
     }
     return atomic_load_explicit(&live, memory_order_relaxed);
 }
+static BOOL nvmtl_ws_is_nonscanout(uint32_t sid) {
+    if (!sid) return NO;
+    for (unsigned i = 0; i < 16; i++)
+        if (atomic_load_explicit(&g_ws_nonscanout_sids[i], memory_order_acquire) == sid) return YES;
+    return NO;
+}
+static void nvmtl_ws_unmark_nonscanout(uint32_t sid) {
+    if (!sid) return;
+    for (unsigned i = 0; i < 16; i++)
+        if (atomic_load_explicit(&g_ws_nonscanout_sids[i], memory_order_acquire) == sid)
+            atomic_store_explicit(&g_ws_nonscanout_sids[i], 0u, memory_order_release);
+}
+static void nvmtl_ws_mark_nonscanout(uint32_t sid) {
+    if (!sid) return;
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) {
+            atomic_store_explicit(&g_ws_scanout_sids[i], 0u, memory_order_release);
+            atomic_store_explicit(&g_ws_panel_ok[i], 0u, memory_order_release);
+            atomic_store_explicit(&g_ws_scanout_w[i], 0u, memory_order_release);
+            atomic_store_explicit(&g_ws_scanout_h[i], 0u, memory_order_release);
+        }
+    }
+    os_unfair_lock_lock(&g_ws_unscaled_lk);
+    if (g_ws_unscaled_scanout && g_ws_unscaled_scanout->_surf &&
+        (uint32_t)IOSurfaceGetID(g_ws_unscaled_scanout->_surf) == sid)
+        g_ws_unscaled_scanout = nil;
+    os_unfair_lock_unlock(&g_ws_unscaled_lk);
+    if (nvmtl_ws_is_nonscanout(sid)) return;
+    for (unsigned i = 0; i < 16; i++) {
+        uint32_t zero = 0u;
+        if (atomic_compare_exchange_strong_explicit(&g_ws_nonscanout_sids[i], &zero, sid,
+                                                    memory_order_release, memory_order_relaxed))
+            return;
+    }
+    const uint32_t idx = atomic_fetch_add_explicit(&g_ws_nonscanout_pos, 1u, memory_order_relaxed) & 15u;
+    atomic_store_explicit(&g_ws_nonscanout_sids[idx], sid, memory_order_release);
+}
 static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32_t sh) {
     if (!sid || !(st & 0x2u)) return;
+    const uint32_t prev_lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
+    const uint32_t prev_lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
+    if (nvmtl_ws_is_nonscanout(sid)) {
+        if (!(sw >= 640u && sh >= 480u && prev_lw >= 640u && prev_lh >= 480u && (sw != prev_lw || sh != prev_lh)))
+            return;
+    }
+    if (sw >= 640u && sh >= 480u && (prev_lw != sw || prev_lh != sh)) {
+        for (unsigned i = 0; i < 16; i++)
+            atomic_store_explicit(&g_ws_nonscanout_sids[i], 0u, memory_order_release);
+    }
     const uint32_t pw = (uint32_t)((st >> 32) & 0xffffu);
     const uint32_t ph = (uint32_t)((st >> 48) & 0xffffu);
     const uint32_t panelOk = (pw >= 640u && ph >= 480u && pw <= 7680u && ph <= 4320u) ? 1u : 0u;
@@ -284,16 +338,60 @@ static int nvmtl_ws_defer_scale_on(void) {
     }
     return on;
 }
+static int nvmtl_ws_scale_dirty_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_XE_SCALE_DIRTY");
+        on = !(e && e[0] == '0') ? 1 : 0;
+    }
+    return on;
+}
+static void nvmtl_ws_comp_mark_dirty_locked(BOOL full, uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1) {
+    for (unsigned i = 0; i < NVMTL_WS_COMP_SLOTS; i++) {
+        nvmtl_ws_comp_slot *s = &g_ws_comp[i];
+        if (full || s->dirty == 2) {
+            s->dirty = 2;
+            s->dx0 = s->dy0 = s->dx1 = s->dy1 = 0;
+        } else if (s->dirty == 0) {
+            s->dirty = 1;
+            s->dx0 = px0; s->dy0 = py0; s->dx1 = px1; s->dy1 = py1;
+        } else {
+            if (px0 < s->dx0) s->dx0 = px0;
+            if (py0 < s->dy0) s->dy0 = py0;
+            if (px1 > s->dx1) s->dx1 = px1;
+            if (py1 > s->dy1) s->dy1 = py1;
+        }
+    }
+}
 static void nvmtl_ws_comp_free_slot(nvmtl_ws_comp_slot *sl) {
     if (sl->img.img) nvmtl_vk_image_destroy(&sl->img);
     if (sl->buf.buf) nvmtl_vk_buffer_destroy(&sl->buf);
     if (sl->surf) CFRelease(sl->surf);
     memset(sl, 0, sizeof(*sl));
 }
-static nvmtl_ws_comp_slot *nvmtl_ws_comp_acquire(uint32_t srcSid, uint32_t pw, uint32_t ph, uint32_t pixFmt, uint32_t vkfmt, BOOL isSwap, uint32_t *outSid, BOOL *outSameFrame) {
+static nvmtl_ws_comp_slot *nvmtl_ws_comp_acquire(uint32_t srcSid, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph,
+                                                 uint32_t pixFmt, uint32_t vkfmt, BOOL isSwap,
+                                                 BOOL cbFull, uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1,
+                                                 uint32_t *outSid, BOOL *outSameFrame,
+                                                 uint32_t *outRx0, uint32_t *outRy0, uint32_t *outRx1, uint32_t *outRy1) {
     const uint32_t pitch = (pw * 4u + 63u) & ~63u;
     const size_t alloc = (size_t)pitch * ph;
     os_unfair_lock_lock(&g_ws_comp_lk);
+    BOOL seenSid = NO;
+    for (unsigned i = 0; i < 8; i++) {
+        if (g_ws_comp_seen_sids[i] == srcSid && srcSid != 0u) { seenSid = YES; break; }
+    }
+    if (sw != g_ws_comp_last_sw || sh != g_ws_comp_last_sh || !seenSid) {
+        g_ws_comp_last_sw = sw;
+        g_ws_comp_last_sh = sh;
+        if (!seenSid && srcSid != 0u) {
+            g_ws_comp_seen_sids[g_ws_comp_seen_pos & 7u] = srcSid;
+            g_ws_comp_seen_pos++;
+        }
+        cbFull = YES;
+    }
+    if (!nvmtl_ws_scale_dirty_on() || px1 <= px0 || py1 <= py0) cbFull = YES;
+    nvmtl_ws_comp_mark_dirty_locked(cbFull, px0, py0, px1, py1);
     BOOL sameFrame = NO;
     if (isSwap && !g_ws_last_scaled_was_swap && g_ws_last_scaled_src == srcSid) {
         for (unsigned i = 0; i < 16; i++) {
@@ -341,7 +439,21 @@ static nvmtl_ws_comp_slot *nvmtl_ws_comp_acquire(uint32_t srcSid, uint32_t pw, u
         sl->surf = s; sl->sid = (uint32_t)IOSurfaceGetID(s);
         sl->pw = pw; sl->ph = ph; sl->pixFmt = pixFmt; sl->pitch = pitch;
         sl->buf = buf; sl->img = img;
+        sl->dirty = 2;
     }
+    uint32_t rx0 = 0, ry0 = 0, rx1 = pw, ry1 = ph;
+    if (sl->dirty == 1 && sl->dx1 > sl->dx0 && sl->dy1 > sl->dy0 && sl->dx1 <= pw && sl->dy1 <= ph) {
+        rx0 = sl->dx0 & ~3u;
+        ry0 = sl->dy0;
+        rx1 = sl->dx1;
+        ry1 = sl->dy1;
+    }
+    sl->dirty = 0;
+    sl->dx0 = sl->dy0 = sl->dx1 = sl->dy1 = 0;
+    if (outRx0) *outRx0 = rx0;
+    if (outRy0) *outRy0 = ry0;
+    if (outRx1) *outRx1 = rx1;
+    if (outRy1) *outRy1 = ry1;
     sl->srcSid = srcSid;
     *outSid = sl->sid;
     nvmtl_ws_comp_slot *ret = sl;
@@ -511,7 +623,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             const uint32_t compSid = (cb->_wsScaledSrcSid && cb->_wsScaledSrcSid == sid) ? cb->_wsScaledCompSid : 0u;
             const uint64_t st64 = nvmtl_ws_mark_ex(sid, YES, compSid);
             const uint32_t st = (uint32_t)st64;
-            if (isIntel && !(st & 0x80000000u) && (st & 0x2u)) {
+            if (isIntel && !(st & 0x80000000u) && (st & 0x2u) && !nvmtl_ws_is_nonscanout(sid)) {
                 uint32_t sw = 0, sh = 0;
                 for (NVMTLSubmissionPart *part in cb->_parts) {
                     if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
@@ -791,6 +903,7 @@ static int nvmtl_skip_empty_on(void) {
                     NVMTLTexture *r = s->_parent ? s->_parent : s;
                     if (!r->_surf) continue;
                     const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+                    if (nvmtl_ws_is_nonscanout(sid)) continue;
                     if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
                     if (r->_i.w == pw && r->_i.h == ph) continue;
                     if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
@@ -804,6 +917,7 @@ static int nvmtl_skip_empty_on(void) {
                         NVMTLTexture *r = s->_parent ? s->_parent : s;
                         if (!r->_surf) continue;
                         const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+                        if (nvmtl_ws_is_nonscanout(sid)) continue;
                         if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
                         if (r->_i.w == pw && r->_i.h == ph) continue;
                         if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
@@ -819,7 +933,7 @@ static int nvmtl_skip_empty_on(void) {
                     }
                 } else {
                     NVMTLTexture *pendingScan = nil;
-                    if (!found && !_surfDirty.count) {
+                    if (!found && _wsDisplaySwap && !_surfDirty.count && nvmtl_ws_defer_scale_on()) {
                         os_unfair_lock_lock(&g_ws_unscaled_lk);
                         pendingScan = g_ws_unscaled_scanout;
                         g_ws_unscaled_scanout = nil;
@@ -846,15 +960,48 @@ static int nvmtl_skip_empty_on(void) {
                     if (found) {
                         const uint32_t sid = (uint32_t)IOSurfaceGetID(found->_surf);
                         const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(found->_surf);
+                        BOOL cbFull = YES;
+                        uint32_t px0 = 0, py0 = 0, px1 = pw, py1 = ph;
+                        if (nvmtl_ws_scale_dirty_on() && found->_hostShadow && !_shadowMulti &&
+                            _shadowTex == found && _shadowDirty == 1 && found->_i.w > 0 && found->_i.h > 0) {
+                            int32_t sx0 = _shadowDx0 - 2; if (sx0 < 0) sx0 = 0;
+                            int32_t sy0 = _shadowDy0 - 2; if (sy0 < 0) sy0 = 0;
+                            int32_t sx1 = _shadowDx1 + 2; if (sx1 > (int32_t)found->_i.w) sx1 = (int32_t)found->_i.w;
+                            int32_t sy1 = _shadowDy1 + 2; if (sy1 > (int32_t)found->_i.h) sy1 = (int32_t)found->_i.h;
+                            if (sx1 > sx0 && sy1 > sy0) {
+                                uint32_t tx0 = (uint32_t)(((uint64_t)sx0 * pw) / found->_i.w);
+                                uint32_t ty0 = (uint32_t)(((uint64_t)sy0 * ph) / found->_i.h);
+                                uint32_t tx1 = (uint32_t)((((uint64_t)sx1 * pw) + found->_i.w - 1u) / found->_i.w) + 1u;
+                                uint32_t ty1 = (uint32_t)((((uint64_t)sy1 * ph) + found->_i.h - 1u) / found->_i.h) + 1u;
+                                if (tx0 > 0) tx0--;
+                                if (ty0 > 0) ty0--;
+                                tx0 &= ~3u;
+                                if (tx1 > pw) tx1 = pw;
+                                if (ty1 > ph) ty1 = ph;
+                                if (tx1 > tx0 && ty1 > ty0 && !(tx0 == 0 && ty0 == 0 && tx1 == pw && ty1 == ph)) {
+                                    cbFull = NO;
+                                    px0 = tx0; py0 = ty0; px1 = tx1; py1 = ty1;
+                                }
+                            }
+                        }
                         uint32_t compSid = 0;
                         BOOL sameFrame = NO;
-                        nvmtl_ws_comp_slot *compSlot = nvmtl_ws_comp_acquire(sid, pw, ph, pf, found->_i.fmt, _wsDisplaySwap, &compSid, &sameFrame);
-                        if (compSlot &&
-                            (nvmtl_vk_cmd_compute_scale_to_host(&_c, &found->_i, &compSlot->buf, pw, ph, compSlot->pitch, pf) == 0 ||
-                             nvmtl_vk_cmd_blit_scale_to_host(&_c, &found->_i, &compSlot->img) == 0)) {
-                            _wsScaledSrcSid = sid;
-                            _wsScaledCompSid = compSid;
-                            _wsScaledSameFrame = sameFrame;
+                        uint32_t rx0 = 0, ry0 = 0, rx1 = pw, ry1 = ph;
+                        nvmtl_ws_comp_slot *compSlot = nvmtl_ws_comp_acquire(
+                            sid, found->_i.w, found->_i.h, pw, ph, pf, found->_i.fmt, _wsDisplaySwap,
+                            cbFull, px0, py0, px1, py1, &compSid, &sameFrame, &rx0, &ry0, &rx1, &ry1);
+                        if (compSlot) {
+                            if (nvmtl_vk_cmd_compute_scale_rect_to_host(&_c, &found->_i, &compSlot->buf, pw, ph, compSlot->pitch, pf, rx0, ry0, rx1, ry1) == 0 ||
+                                nvmtl_vk_cmd_blit_scale_to_host(&_c, &found->_i, &compSlot->img) == 0) {
+                                _wsScaledSrcSid = sid;
+                                _wsScaledCompSid = compSid;
+                                _wsScaledSameFrame = sameFrame;
+                            } else {
+                                os_unfair_lock_lock(&g_ws_comp_lk);
+                                compSlot->dirty = 2;
+                                compSlot->dx0 = compSlot->dy0 = compSlot->dx1 = compSlot->dy1 = 0;
+                                os_unfair_lock_unlock(&g_ws_comp_lk);
+                            }
                         }
                     }
                 }
@@ -870,6 +1017,8 @@ static int nvmtl_skip_empty_on(void) {
         }
     }
     _shadowTex = nil; _shadowDirty = 0; _shadowMulti = NO;
+    for (uint8_t k = 0; k < _roTile4PendN; k++) { _roTile4Pend[k] = nil; _roTile4PendSeed[k] = 0; }
+    _roTile4PendN = 0;
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));

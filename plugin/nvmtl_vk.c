@@ -1284,9 +1284,9 @@ static void bpark_census(const char *what)
           (unsigned long long)atomic_load(&g_bpark_evicted), (unsigned long long)atomic_load(&g_bpark_drained),
           g_bpark_n, (unsigned long long)g_bpark_bytes);
 }
-#define NVMTL_MPARK_N     64u
+#define NVMTL_MPARK_N     128u
 #define NVMTL_MPARK_BYTES (384ull << 20)
-#define NVMTL_MPARK_MIN1  (512u << 10)
+#define NVMTL_MPARK_MIN1  (64u << 10)
 #define NVMTL_MPARK_MAX1  (64ull << 20)
 typedef struct { VkDeviceMemory mem; void *map; size_t size; uint32_t mt; uint8_t dev_addr; } nvmtl_mpark_ent;
 static pthread_mutex_t g_mpark_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1311,6 +1311,7 @@ static int mpark_on(void)
 static size_t mpark_bucket_size(size_t need)
 {
     static const size_t kB[] = {
+        64u << 10, 128u << 10, 256u << 10, 384u << 10,
         512u << 10, 1u << 20, 1536u << 10, 2u << 20, 3u << 20,
         4u << 20, 6u << 20, 8u << 20, 12u << 20,
         16u << 20, 24u << 20, 32u << 20, 48u << 20, 64u << 20
@@ -2425,7 +2426,7 @@ static int nvmtl_vk_maybe_apply_xe_fmtlist(VkImageCreateInfo *ici, VkImageFormat
         if (out_vfl) *out_vfl = vmask;
         return 1;
     }
-    if (storage || bpp != 4)
+    if ((!ws_is_ws && storage) || bpp != 4)
         return 0;
     if (fmt != VK_FORMAT_B8G8R8A8_UNORM && fmt != VK_FORMAT_B8G8R8A8_SRGB &&
         fmt != VK_FORMAT_R8G8B8A8_UNORM && fmt != VK_FORMAT_R8G8B8A8_SRGB)
@@ -4190,6 +4191,17 @@ static void nvmtl_self_tex_barrier(nvk_cmdbuf *c)
     // A draw that samples its own pass's attachment must see the earlier draws.
     if (!c->self_tex || !c->in_rp || !c->self_tex_dirty || !(nvmtl_fbfetch_on() || nvmtl_fbloop_on() || c->in_fbl_rp)) return;
     nvmtl_vk_cmd_feedback_barrier(c);
+}
+int nvmtl_vk_pipeline_uses_frag_tex(const nvk_pipeline *p, uint64_t mask_lo, int has_hi)
+{
+    _Static_assert(NVMTL_NBUF == 32, "frag tex binding offset assumption");
+    if (!p || (!mask_lo && !has_hi)) return 0;
+    const uint64_t *pm = p->bmask_ok ? p->bmask : p->gmask_ok ? p->gmask[NVMTL_SET_FRAGMENT] : NULL;
+    if (!pm) return 1;
+    const uint64_t used_lo = (pm[0] >> 32) | ((pm[1] & 0xffffffffull) << 32);
+    if (mask_lo & used_lo) return 1;
+    if (has_hi && ((pm[1] >> 32) || (pm[2] & 0xffffffffull))) return 1;
+    return 0;
 }
 static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask);
 static VkDescriptorSet nvmtl_fetch_set(nvk_cmdbuf *c, uint32_t mask)
@@ -9023,6 +9035,21 @@ int nvmtl_vk_cmd_copy_image(nvk_cmdbuf *c, nvk_image *src, uint32_t sx, uint32_t
 {
     return nvmtl_vk_cmd_copy_image_sub(c, src, 0, 0, sx, sy, dst, 0, 0, dx, dy, w, h);
 }
+int nvmtl_vk_cmd_copy_image_for_sample(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst)
+{
+    if (!c || !c->cb || c->in_rp || !src || !src->img || !dst || !dst->img ||
+        src->w != dst->w || src->h != dst->h)
+        return -1;
+    if (nvmtl_vk_cmd_copy_image(c, src, 0, 0, dst, 0, 0, dst->w, dst->h) != 0)
+        return -1;
+    img_to(c, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    img_to(c, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    return 0;
+}
 
 static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d : 1; }
 int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
@@ -9207,7 +9234,7 @@ static int nvmtl_ws_scale_init_locked(void)
     };
     VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
     VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b };
-    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };
+    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 48 };
     VkShaderModule mod = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -9239,7 +9266,7 @@ static int nvmtl_ws_scale_init_locked(void)
     g_ws_scale_layout = layout;
     g_ws_scale_pool = pool;
     g_ws_scale_pipeline = pipe;
-    nvlog("vk: WindowServer compute downscale pipeline ready (8x8 2px/thread uvec2 linear Tile4->host)");
+    nvlog("vk: WindowServer compute downscale pipeline ready (8x8 4px/thread uvec4 linear Tile4->host, dirty-rect)");
     return 0;
 fail:
     if (mod) pvkDestroyShaderModule(g_dev, mod, NULL);
@@ -9252,15 +9279,19 @@ fail:
     return -1;
 }
 
-int nvmtl_vk_cmd_compute_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer *dst_buf,
-                                       uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch_bytes, uint32_t pix_fmt)
+int nvmtl_vk_cmd_compute_scale_rect_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer *dst_buf,
+                                            uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch_bytes, uint32_t pix_fmt,
+                                            uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1)
 {
     static int disabled = -1;
     if (disabled < 0) { const char *e = getenv("NVMTL_NO_COMPUTE_SCALE"); disabled = (e && e[0] == '1') ? 1 : 0; }
     if (disabled || !c || !c->cb || !src || !src->img || !src->view || !dst_buf || !dst_buf->buf ||
         !dst_w || !dst_h || (dst_pitch_bytes & 3u) || dst_pitch_bytes < dst_w * 4u ||
-        dst_buf->size < (size_t)dst_pitch_bytes * dst_h)
+        dst_buf->size < (size_t)dst_pitch_bytes * dst_h ||
+        rx0 >= rx1 || rx1 > dst_w || ry0 >= ry1 || ry1 > dst_h)
         return -1;
+    rx0 &= ~3u;
+    if (rx0 >= rx1) return -1;
     uint32_t mode = 0;
     if (pix_fmt == 0x42475241u && src->fmt == VK_FORMAT_B8G8R8A8_UNORM) mode = 0u;
     else if (pix_fmt == 0x6c313072u && src->fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) mode = 1u;
@@ -9291,18 +9322,18 @@ int nvmtl_vk_cmd_compute_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer
         }
         if (c->pt_pool) {
             pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n);
-            c->pt_w[c->pt_n] = dst_w; c->pt_h[c->pt_n] = dst_h; c->pt_f[c->pt_n] = 9999u;
+            c->pt_w[c->pt_n] = rx1 - rx0; c->pt_h[c->pt_n] = ry1 - ry0; c->pt_f[c->pt_n] = 9999u;
             memset(c->pt_fs[c->pt_n], 0, sizeof c->pt_fs[c->pt_n]);
             timed = 1;
         }
     }
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ws_scale_pipeline);
     pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ws_scale_layout, 0, 1, &g_ws_scale_sets[slot], 0, NULL);
-    struct { uint64_t dst; uint32_t dst_w, dst_h, stride_u32, mode; float inv_w, inv_h; } pc = {
-        dst_addr, dst_w, dst_h, dst_pitch_bytes >> 2, mode, 1.0f / (float)dst_w, 1.0f / (float)dst_h
+    struct { uint64_t dst; uint32_t dst_w, dst_h, stride_u32, mode; float inv_w, inv_h; uint32_t rx0, ry0, rx1, ry1; } pc = {
+        dst_addr, dst_w, dst_h, dst_pitch_bytes >> 2, mode, 1.0f / (float)dst_w, 1.0f / (float)dst_h, rx0, ry0, rx1, ry1
     };
     pvkCmdPushConstants(c->cb, g_ws_scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    pvkCmdDispatch(c->cb, (dst_w + 15u) / 16u, (dst_h + 7u) / 8u, 1u);
+    pvkCmdDispatch(c->cb, ((rx1 - rx0) + 31u) / 32u, ((ry1 - ry0) + 7u) / 8u, 1u);
     if (timed) {
         pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1);
         c->pt_n++; g_pt_left--;
@@ -9313,6 +9344,11 @@ int nvmtl_vk_cmd_compute_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer
                           VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                           0, 1, &mb, 0, NULL, 0, NULL);
     return 0;
+}
+int nvmtl_vk_cmd_compute_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer *dst_buf,
+                                       uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch_bytes, uint32_t pix_fmt)
+{
+    return nvmtl_vk_cmd_compute_scale_rect_to_host(c, src, dst_buf, dst_w, dst_h, dst_pitch_bytes, pix_fmt, 0u, 0u, dst_w, dst_h);
 }
 
 #define NVMTL_BUFFER_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \

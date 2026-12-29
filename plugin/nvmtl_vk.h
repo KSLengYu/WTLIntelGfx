@@ -111,6 +111,7 @@ int nvmtl_lazysnap_on(void);
 int nvmtl_optsurf_on(void);
 int nvmtl_fbloop_on(void);
 int nvmtl_xe_fbloop_cap(void);
+int nvmtl_vk_pipeline_uses_frag_tex(const nvk_pipeline *p, uint64_t mask_lo, int has_hi);
 void nvmtl_vk_cmd_feedback_barrier(nvk_cmdbuf *c);
 int nvmtl_vk_cmd_flush_host_shadow(nvk_cmdbuf *c, nvk_image *img, nvk_image *dst_lin, nvk_buffer *hb, size_t off, uint32_t row_bytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int  nvmtl_vk_init(void);
@@ -405,7 +406,11 @@ int nvmtl_vk_cmd_blit_scale_rect_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_imag
                                          uint32_t sx0, uint32_t sy0, uint32_t sx1, uint32_t sy1,
                                          uint32_t dx0, uint32_t dy0, uint32_t dx1, uint32_t dy1);
 int nvmtl_vk_cmd_blit_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst_lin);
+int nvmtl_vk_cmd_compute_scale_rect_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer *dst_buf,
+                                            uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch_bytes, uint32_t pix_fmt,
+                                            uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1);
 int nvmtl_vk_cmd_compute_scale_to_host(nvk_cmdbuf *c, nvk_image *src, nvk_buffer *dst_buf,
                                        uint32_t dst_w, uint32_t dst_h, uint32_t dst_pitch_bytes, uint32_t pix_fmt);
+int nvmtl_vk_cmd_copy_image_for_sample(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst);
 void nvmtl_vk_set_want_pfview(int on);
 int nvmtl_vk_accel_surface_wait(void);
