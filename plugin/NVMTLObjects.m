@@ -1720,7 +1720,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
     if (!_parent) {
-        if (!_surf && !_vramOn && !_hostImg && !_hostShadow && !_subHeap && !_backBuf)
+        if (!_vramOn && !_hostImg && !_subHeap && !_backBuf && (!_surf || _hostShadow))
             nvmtl_vk_image_retire(&_i);
         else
             nvmtl_vk_image_destroy(&_i);
@@ -1913,7 +1913,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (isWS < 0) isWS = getprogname() && !strcmp(getprogname(), "WindowServer");
     if (r->_hostImg) {   // the GPU wrote the surface's pages themselves; WindowServer skips IOSurfaceLock completely to avoid AB-BA deadlock with performTransaction/nvSurfWaitReady
         uint32_t seed = 0;
-        if (!isWS && !nvmtl_noseed() && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
+        if (!dirtied && !isWS && !nvmtl_noseed() && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
             IOSurfaceUnlock(r->_surf, kIOSurfaceLockAvoidSync, &seed);
         r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
         return YES;
@@ -1922,7 +1922,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         if (r->_gpuOnlyTile4 || isWS) { r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES; return YES; }
         @synchronized (nvmtl_surface_sync(r)) {
             uint32_t seed = 0;
-            if (!nvmtl_noseed() && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
+            if (!dirtied && !nvmtl_noseed() && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
                 IOSurfaceUnlock(r->_surf, kIOSurfaceLockAvoidSync, &seed);
             r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
         }
@@ -4162,6 +4162,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_snap_mark_full(_target);
             nvmtl_cb_shadow_mark(_cb, _target, 2, 0, 0, 0, 0);
         }
+    }
+    if (_resolve && (_begun || !_refused)) {
+        nvmtl_cb_shadow_mark(_cb, _resolve, 2, 0, 0, 0, 0);
     }
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
     nvmtl_ws_ro_tile4_flush_pending(_cb);

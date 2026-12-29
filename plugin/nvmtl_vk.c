@@ -2268,8 +2268,14 @@ int nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bp
 {
     return nvmtl_vk_image_create_ms_full(w, h, vkfmt, bpp, samples, 4, 1, out);
 }
+static _Thread_local int t_vk_want_pfview;
+static int ipark_take_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                         uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
+                         uint32_t samples, uint8_t is_depth, uint32_t aspect, nvk_image *out);
 int nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out)
 {
+    if (ipark_take_ex(w, h, vkfmt, bpp, 0, 1, 0, mtl_type, layers, samples, 0, 0, out) == 0)
+        return 0;
     nvk_image pending = {0};
     int result = nvmtl_vk_image_create_ms_lifetime_body(w, h, vkfmt, bpp, samples, mtl_type, layers, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
@@ -2298,14 +2304,18 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
         { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers } };
     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(ms)");
+    out->ipark_ok = 1;
+    out->ipark_a8 = 0;
+    out->ipark_pfv = (uint8_t)(t_vk_want_pfview != 0);
+    out->ipark_depth = 0;
+    out->ipark_aspect = 0;
     nvlog("image_create: %ux%u %u-sample colour target", w, h, samples);
     return 0;
 }
-static _Thread_local int t_vk_want_pfview;
 static void nvmtl_vk_image_clear_att_views(nvk_image *i);
 #define NVMTL_IMGPARK_N     64u
-#define NVMTL_IMGPARK_BYTES (256ull << 20)
-#define NVMTL_IMGPARK_MAX1  (64ull << 20)
+#define NVMTL_IMGPARK_BYTES (384ull << 20)
+#define NVMTL_IMGPARK_MAX1  (128ull << 20)
 static pthread_mutex_t g_ipark_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_image g_ipark[NVMTL_IMGPARK_N];
 static unsigned g_ipark_n;
@@ -2382,24 +2392,28 @@ static void ipark_drain(void)
     for (unsigned k = 0; k < nout; k++) ipark_free_ex(&out[k], 0);
     mpark_drain();
 }
-static int ipark_take(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
-                      uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int ipark_take_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                         uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
+                         uint32_t samples, uint8_t is_depth, uint32_t aspect, nvk_image *out)
 {
     if (g_state != 1 || !ipark_on()) return -1;
     const uint32_t eff_mips = mips ? mips : 1u;
+    const uint32_t eff_samples = samples > 1 ? samples : 1u;
     uint32_t bw = 0, bh = 0, bb = 0;
-    const int is_blk = nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb);
-    const uint32_t eff_bpp = is_blk ? bb : (bpp ? bpp : 4u);
-    const uint32_t eff_st = (!is_blk && storage && !a8 && nvmtl_vk_format_is_storage(vkfmt)) ? 1u : 0u;
-    const uint8_t want_a8 = (uint8_t)(a8 != 0);
-    const uint8_t want_pfv = (uint8_t)(t_vk_want_pfview != 0);
+    const int is_blk = is_depth ? 0 : nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb);
+    const uint32_t eff_bpp = is_depth ? 4u : (is_blk ? bb : (bpp ? bpp : 4u));
+    const uint32_t eff_st = (!is_depth && !is_blk && storage && !a8 && nvmtl_vk_format_is_storage(vkfmt)) ? 1u : 0u;
+    const uint8_t want_a8 = is_depth ? 0u : (uint8_t)(a8 != 0);
+    const uint8_t want_pfv = is_depth ? 0u : (uint8_t)(t_vk_want_pfview != 0);
     int hit = -1;
     nvk_image got;
     pthread_mutex_lock(&g_ipark_lock);
     for (unsigned k = g_ipark_n; k-- > 0;) {
         const nvk_image *e = &g_ipark[k];
+        const uint32_t e_samples = e->samples > 1 ? e->samples : 1u;
         if (!e->sysmem && e->w == w && e->h == h && e->fmt == vkfmt && e->bpp == eff_bpp &&
             e->mips == eff_mips && e->storage == eff_st && e->mtl_type == mtl_type && e->layers == layers &&
+            e_samples == eff_samples && e->ipark_depth == is_depth && e->ipark_aspect == aspect &&
             e->ipark_a8 == want_a8 && e->ipark_pfv == want_pfv) {
             hit = (int)k;
             got = *e;
@@ -2416,6 +2430,11 @@ static int ipark_take(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int 
     *out = got;
     g_img_made++;
     return 0;
+}
+static int ipark_take(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                      uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+{
+    return ipark_take_ex(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, 1u, 0u, 0u, out);
 }
 static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
@@ -2574,7 +2593,7 @@ int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmt
 // answers kIOReturnBadArgument: not taken, and WindowServer keeps waiting for its composites itself. Without these marks
 // WindowServer waited for every composite to finish: 41 % of its main thread, ~30 frames/s (2026-11-03 14:22).
 static io_connect_t g_xgdr_mark;
-static uint64_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending, uint32_t companionID)
+static io_connect_t nvmtl_xgdr_connect(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -2590,21 +2609,26 @@ static uint64_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending, uint32_t co
         if (kr != KERN_SUCCESS) { g_xgdr_mark = 0; nvlog("WindowServer marks: 'XGDR' connection refused (%#x)", kr); }
         else nvlog("WindowServer marks: on the accelerator's 'XGDR' connection (no NVK escape in this Vulkan driver)");
     });
-    if (!g_xgdr_mark) return 0x80000002u;
+    return g_xgdr_mark;
+}
+static uint64_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending, uint32_t companionID)
+{
+    io_connect_t conn = nvmtl_xgdr_connect();
+    if (!conn) return 0x80000002u;
     static int s_no3;
     uint64_t out = 0x80000002u;
     uint32_t n = 1;
     kern_return_t kr = kIOReturnBadArgument;
     if (companionID && !__atomic_load_n(&s_no3, __ATOMIC_RELAXED)) {
         uint64_t in3[3] = { surfaceID, pending ? 1u : 0u, companionID };
-        kr = IOConnectCallScalarMethod(g_xgdr_mark, 1, in3, 3, &out, &n);
+        kr = IOConnectCallScalarMethod(conn, 1, in3, 3, &out, &n);
         if (kr == kIOReturnBadArgument)
             __atomic_store_n(&s_no3, 1, __ATOMIC_RELAXED);
     }
     if (kr != KERN_SUCCESS || n != 1) {
         uint64_t in2[2] = { surfaceID, pending ? 1u : 0u };
         out = 0x80000002u; n = 1;
-        kr = IOConnectCallScalarMethod(g_xgdr_mark, 1, in2, 2, &out, &n);
+        kr = IOConnectCallScalarMethod(conn, 1, in2, 2, &out, &n);
     }
     if (kr != KERN_SUCCESS || n != 1) {
         static unsigned logged;
@@ -2612,6 +2636,34 @@ static uint64_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending, uint32_t co
         return 0x80000002u;
     }
     return out;
+}
+uint32_t nvmtl_vk_app_surf_mark(uint32_t surfaceID, int pending)
+{
+    io_connect_t conn = nvmtl_xgdr_connect();
+    if (!conn) return 0x80000002u;
+    uint64_t in2[2] = { surfaceID, pending ? 1u : 0u };
+    uint64_t out = 0x80000002u;
+    uint32_t n = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, 6, in2, 2, &out, &n);
+    return (kr == KERN_SUCCESS && n == 1) ? (uint32_t)out : 0x80000002u;
+}
+uint32_t nvmtl_vk_app_surf_wait(const uint32_t *sids, uint32_t count)
+{
+    if (!sids || !count) return 0;
+    io_connect_t conn = nvmtl_xgdr_connect();
+    if (!conn) return 0;
+    uint32_t worst = 0;
+    for (uint32_t off = 0; off < count; off += 16u) {
+        uint32_t chunk = count - off;
+        if (chunk > 16u) chunk = 16u;
+        uint64_t in[16];
+        for (uint32_t k = 0; k < chunk; k++) in[k] = sids[off + k];
+        uint64_t out = 0;
+        uint32_t n = 1;
+        kern_return_t kr = IOConnectCallScalarMethod(conn, 7, in, chunk, &out, &n);
+        if (kr == KERN_SUCCESS && n == 1 && (uint32_t)out > worst) worst = (uint32_t)out;
+    }
+    return worst;
 }
 // WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape: 0 = the kernel took it
 uint64_t nvmtl_vk_surface_gpu_mark_ex(uint32_t surfaceID, int pending, uint32_t companionID)
@@ -4392,6 +4444,13 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
 int nvmtl_vk_depth_create_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type,
                                uint32_t layers, uint32_t mips, nvk_image *out)
 {
+    uint32_t eff_layers = layers ? layers : 1u;
+    const uint32_t eff_mips = mips ? mips : 1u;
+    if (mtl_type == 5 && eff_layers != 6) eff_layers = 6;
+    const uint32_t eff_samples = samples > 1 ? samples : 1u;
+    const uint32_t eff_mtl_type = (mtl_type == 3 || mtl_type == 5 || mtl_type == 6 || mtl_type == 8) ? mtl_type : (samples > 1 ? 4u : 2u);
+    if (ipark_take_ex(w, h, vkfmt, 4u, 0, eff_mips, 0, eff_mtl_type, eff_layers, eff_samples, 1u, aspect, out) == 0)
+        return 0;
     nvk_image pending = {0};
     int result = nvmtl_vk_depth_create_full_lifetime_body(w, h, vkfmt, aspect, samples, mtl_type, layers, mips, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
@@ -4421,6 +4480,11 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, vt,
         (VkFormat)vkfmt, { 0 }, { (VkImageAspectFlags)aspect, 0, mips, 0, layers } };
     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(depth)");
+    out->ipark_ok = 1;
+    out->ipark_a8 = 0;
+    out->ipark_pfv = 0;
+    out->ipark_depth = 1;
+    out->ipark_aspect = aspect;
     return 0;
 }
 
@@ -7498,8 +7562,7 @@ void nvmtl_vk_image_retire(nvk_image *i)
 {
     if (g_state != 1 || !i || !i->img) return;
     if (!ipark_on() || !i->ipark_ok || i->placed || i->sysmem || !i->mem || !i->view ||
-        !i->alloc || i->alloc > NVMTL_IMGPARK_MAX1 || i->samples > 1 ||
-        (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        !i->alloc || i->alloc > NVMTL_IMGPARK_MAX1) {
         nvmtl_vk_image_destroy(i);
         return;
     }

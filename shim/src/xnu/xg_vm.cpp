@@ -270,15 +270,20 @@ xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, u
 		md->release();
 		return nullptr;
 	}
-	for (unsigned int i = 0; i < npages; i++) {
+	for (unsigned int i = 0; i < npages; ) {
 		IOByteCount seg = 0;
-
-		pa[i] = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &seg, kIOMemoryMapperNone);
-		if (pa[i] == 0 || (pa[i] & PAGE_MASK) != 0) {
+		addr64_t p0 = md->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &seg, kIOMemoryMapperNone);
+		if (p0 == 0 || (p0 & PAGE_MASK) != 0 || seg < PAGE_SIZE) {
 			md->complete();
 			md->release();
 			return nullptr;
 		}
+		unsigned int run = (unsigned int)(seg >> PAGE_SHIFT);
+		if (run == 0) run = 1;
+		if (run > npages - i) run = npages - i;
+		for (unsigned int k = 0; k < run; k++)
+			pa[i + k] = (unsigned long long)p0 + (unsigned long long)k * PAGE_SIZE;
+		i += run;
 	}
 	if ((xm = (xg_vm_xmem_t)IOMallocZero(sizeof(*xm))) == nullptr) {
 		md->complete();

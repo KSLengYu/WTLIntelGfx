@@ -259,6 +259,9 @@ OSDefineMetaClassAndStructors(IOAccelNVRMCarrier, IOService)
 #ifdef NMX_XEGFX
 static IOReturn nvXeWsMark(IOExternalMethodArguments *a);   // <wsmark> selector 1 below
 static IOReturn nvXeSurfWait(IOExternalMethodArguments *a); // selector 5 below (fallback sel 2 w/ 0 outputs)
+static IOReturn nvXeAppSurfMark(IOExternalMethodArguments *a, pid_t pid, bool isWs, bool *markedFlag); // selector 6
+static IOReturn nvXeAppSurfWait(IOExternalMethodArguments *a); // selector 7
+static void nvAppSurfClearPid(pid_t pid);
 static void nvAccelUpdateWsDrm(bool open);
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
 // user clients. libdrm sends its ioctls here with the minor of its read-only fd, XeGfx checks the caller opened it.
@@ -267,6 +270,7 @@ class IOAccelXeGfxDRMClient : public IOUserClient {
     IOLock   *fLock   = nullptr;
     pid_t     fPid    = 0;
     bool      fIsWindowServer = false;
+    bool      fMarkedAppSurf = false;
     int      *fMinors = nullptr;
     uint32_t  fCount  = 0;
     uint32_t  fCap    = 0;
@@ -339,6 +343,10 @@ public:
             fIsWindowServer = false;
             nvAccelUpdateWsDrm(false);
         }
+        if (fMarkedAppSurf) {
+            fMarkedAppSurf = false;
+            nvAppSurfClearPid(fPid);
+        }
         closeAllMinors();
         IOUserClient::stop(provider);
     }
@@ -346,6 +354,10 @@ public:
         if (fIsWindowServer) {
             fIsWindowServer = false;
             nvAccelUpdateWsDrm(false);
+        }
+        if (fMarkedAppSurf) {
+            fMarkedAppSurf = false;
+            nvAppSurfClearPid(fPid);
         }
         closeAllMinors();
         if (fMinors) { IOFree(fMinors, fCap * sizeof(int)); fMinors = nullptr; fCap = 0; }
@@ -357,6 +369,10 @@ public:
             fIsWindowServer = false;
             nvAccelUpdateWsDrm(false);
         }
+        if (fMarkedAppSurf) {
+            fMarkedAppSurf = false;
+            nvAppSurfClearPid(fPid);
+        }
         closeAllMinors();
         terminate();
         return kIOReturnSuccess;
@@ -365,6 +381,8 @@ public:
                             OSObject *, void *) APPLE_KEXT_OVERRIDE {
         if (sel == 1) return nvXeWsMark(a);   // <wsmark>
         if (sel == 5 || (sel == 2 && a && a->scalarOutputCount == 0)) return nvXeSurfWait(a);
+        if (sel == 6) return nvXeAppSurfMark(a, fPid, fIsWindowServer, &fMarkedAppSurf);
+        if (sel == 7) return nvXeAppSurfWait(a);
         IOService *res = resident();
         if (!res) return kIOReturnNotAttached;
         if (sel == 0) {
@@ -3190,6 +3208,135 @@ static bool nvSurfWaitReady(unsigned int id)
 }
 SYSCTL_INT(_debug, OID_AUTO, xegfx_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as xegfx_surface_gpu_on)");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "0 = WindowServer waits for its own composites again (the plugin re-asks every second)");
+#ifdef NMX_XEGFX
+#define NV_APP_SURF_MAX 64u
+struct NVAppSurfPending { unsigned int id; pid_t pid; unsigned int holds; unsigned int seq; };
+static NVAppSurfPending gAppSurfPend[NV_APP_SURF_MAX];
+static unsigned int gAppSurfSeq;
+static IOLock *gAppSurfLock;
+static int gAppSurfSyncOn = 1;
+static int gAppSurfWaitMs = 40;
+static volatile SInt32 gAppSurfActive = 0;
+static SInt64 gCntAppSurfMarks, gCntAppSurfWaits, gCntAppSurfTimeouts;
+static int gAppSurfWaitMaxUs;
+static IOLock *nvAppSurfLock()
+{
+    if (!gAppSurfLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gAppSurfLock)) IOLockFree(l);
+    }
+    return gAppSurfLock;
+}
+static unsigned nvAppSurfMark(unsigned int id, pid_t pid, bool pending)
+{
+    if (!gAppSurfSyncOn) return 0x80000002u /* NVRM_SS_OFF */;
+    if (!id) return 0;
+    IOLock *l = nvAppSurfLock();
+    if (!l) return 0x80000002u /* NVRM_SS_OFF */;
+    IOLockLock(l);
+    if (pending) {
+        unsigned match = NV_APP_SURF_MAX, empty = NV_APP_SURF_MAX, oldest = 0;
+        for (unsigned i = 0; i < NV_APP_SURF_MAX; i++) {
+            if (gAppSurfPend[i].id == id && gAppSurfPend[i].pid == pid) { match = i; break; }
+            if (empty == NV_APP_SURF_MAX && !gAppSurfPend[i].id) empty = i;
+            if (gAppSurfPend[i].seq < gAppSurfPend[oldest].seq) oldest = i;
+        }
+        if (match < NV_APP_SURF_MAX) {
+            gAppSurfPend[match].holds++;
+            gAppSurfPend[match].seq = ++gAppSurfSeq;
+        } else if (empty < NV_APP_SURF_MAX) {
+            gAppSurfPend[empty].id = id;
+            gAppSurfPend[empty].pid = pid;
+            gAppSurfPend[empty].holds = 1;
+            gAppSurfPend[empty].seq = ++gAppSurfSeq;
+            OSIncrementAtomic(&gAppSurfActive);
+        } else {
+            gAppSurfPend[oldest].id = id;
+            gAppSurfPend[oldest].pid = pid;
+            gAppSurfPend[oldest].holds = 1;
+            gAppSurfPend[oldest].seq = ++gAppSurfSeq;
+        }
+    } else {
+        for (unsigned i = 0; i < NV_APP_SURF_MAX; i++) {
+            if (gAppSurfPend[i].id == id && gAppSurfPend[i].pid == pid) {
+                if (gAppSurfPend[i].holds > 1) {
+                    gAppSurfPend[i].holds--;
+                } else {
+                    gAppSurfPend[i].id = 0;
+                    gAppSurfPend[i].pid = 0;
+                    gAppSurfPend[i].holds = 0;
+                    gAppSurfPend[i].seq = 0;
+                    OSDecrementAtomic(&gAppSurfActive);
+                    IOLockWakeup(l, gAppSurfPend, false);
+                }
+                break;
+            }
+        }
+    }
+    IOLockUnlock(l);
+    OSAddAtomic64(1, &gCntAppSurfMarks);
+    return 0;
+}
+static void nvAppSurfClearPid(pid_t pid)
+{
+    if (!pid || !gAppSurfLock || gAppSurfActive <= 0) return;
+    IOLock *l = gAppSurfLock;
+    SInt32 cleared = 0;
+    IOLockLock(l);
+    for (unsigned i = 0; i < NV_APP_SURF_MAX; i++) {
+        if (gAppSurfPend[i].id && gAppSurfPend[i].pid == pid) {
+            gAppSurfPend[i].id = 0;
+            gAppSurfPend[i].pid = 0;
+            gAppSurfPend[i].holds = 0;
+            gAppSurfPend[i].seq = 0;
+            cleared++;
+        }
+    }
+    if (cleared > 0) {
+        OSAddAtomic(-cleared, &gAppSurfActive);
+        IOLockWakeup(l, gAppSurfPend, false);
+    }
+    IOLockUnlock(l);
+}
+static unsigned nvAppSurfWaitBatch(const uint64_t *sids, uint32_t count)
+{
+    if (!gAppSurfSyncOn || !count || !gAppSurfLock || gAppSurfActive <= 0) return 0;
+    if (count > 16u) count = 16u;
+    const unsigned waitMs = gAppSurfWaitMs < 5 ? 5u : (gAppSurfWaitMs > 200 ? 200u : (unsigned)gAppSurfWaitMs);
+    uint64_t start = mach_absolute_time(), deadline = 0;
+    clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+    bool waited = false, timedOut = false;
+    IOLock *l = gAppSurfLock;
+    IOLockLock(l);
+    for (;;) {
+        bool busy = false;
+        for (unsigned j = 0; j < NV_APP_SURF_MAX && !busy; j++) {
+            const unsigned int pidSid = gAppSurfPend[j].id;
+            if (!pidSid) continue;
+            for (uint32_t k = 0; k < count; k++) {
+                if (sids[k] && (unsigned int)sids[k] == pidSid) { busy = true; break; }
+            }
+        }
+        if (!busy) break;
+        if (mach_absolute_time() >= deadline) { timedOut = true; break; }
+        waited = true;
+        IOLockSleepDeadline(l, gAppSurfPend, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(l);
+    if (waited) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        if ((int)(ns / 1000) > gAppSurfWaitMaxUs) gAppSurfWaitMaxUs = (int)(ns / 1000);
+        OSAddAtomic64(1, timedOut ? &gCntAppSurfTimeouts : &gCntAppSurfWaits);
+    }
+    return waited ? (timedOut ? 2u : 1u) : 0u;
+}
+SYSCTL_INT(_debug, OID_AUTO, xegfx_app_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &gAppSurfSyncOn, 0, "1 = cross-process app IOSurface sync via XGDR sel 6/7");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_app_surf_wait_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gAppSurfWaitMs, 0, "app IOSurface consumer wait timeout, ms (5..200, default 40)");
+NVACCEL_CNT(xegfx_app_surf_marks,    gCntAppSurfMarks,    "pending/ready marks from app processes");
+NVACCEL_CNT(xegfx_app_surf_waits,    gCntAppSurfWaits,    "consumer waits that completed on app ready mark");
+NVACCEL_CNT(xegfx_app_surf_timeouts, gCntAppSurfTimeouts, "consumer waits that timed out waiting on app IOSurface");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_app_surf_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gAppSurfWaitMaxUs, 0, "longest consumer wait for an app IOSurface, us");
+#endif
 NVACCEL_CNT(xegfx_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(xegfx_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(xegfx_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
@@ -3263,6 +3410,14 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_xegfx_surface_gpu_pend);     sysctl_register_oid(&sysctl__debug_xegfx_surface_gpu_ready);   // <wsmark>
     sysctl_register_oid(&sysctl__debug_xegfx_surface_gpu_ready_late); sysctl_register_oid(&sysctl__debug_xegfx_surface_gpu_timeout_ids);
     sysctl_register_oid(&sysctl__debug_xegfx_scanout_sids);
+#ifdef NMX_XEGFX
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_sync);
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_wait_ms);
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_marks);
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_waits);
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_timeouts);
+    sysctl_register_oid(&sysctl__debug_xegfx_app_surf_wait_max_us);
+#endif
     sysctl_register_oid(&sysctl__debug_xegfx_iop_async_refused); sysctl_register_oid(&sysctl__debug_xegfx_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_xegfx_iop_late);
     sysctl_register_oid(&sysctl__debug_xegfx_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_xegfx_iop_ok_h1);
@@ -3522,6 +3677,23 @@ static IOReturn nvXeSurfWait(IOExternalMethodArguments *a)
     if (a->scalarInputCount != 1) return kIOReturnBadArgument;
     unsigned int sid = (unsigned int)a->scalarInput[0];
     if (sid) nvSurfWaitReady(sid);
+    return kIOReturnSuccess;
+}
+static IOReturn nvXeAppSurfMark(IOExternalMethodArguments *a, pid_t pid, bool isWs, bool *markedFlag)
+{
+    if (a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+    if (isWs) { a->scalarOutput[0] = NVRM_SS_OFF; return kIOReturnSuccess; }
+    unsigned int sid = (unsigned int)a->scalarInput[0];
+    const bool pending = (a->scalarInput[1] != 0);
+    if (sid && pending && markedFlag) *markedFlag = true;
+    a->scalarOutput[0] = nvAppSurfMark(sid, pid, pending);
+    return kIOReturnSuccess;
+}
+static IOReturn nvXeAppSurfWait(IOExternalMethodArguments *a)
+{
+    if (a->scalarInputCount < 1 || a->scalarInputCount > 16 || a->scalarOutputCount > 1) return kIOReturnBadArgument;
+    unsigned st = nvAppSurfWaitBatch(a->scalarInput, a->scalarInputCount);
+    if (a->scalarOutputCount >= 1) a->scalarOutput[0] = st;
     return kIOReturnSuccess;
 }
 #endif

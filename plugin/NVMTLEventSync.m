@@ -806,8 +806,138 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     (void)nvmtl_ws_publish_settled(settled, nil);
 }
+static _Atomic int nvmtl_app_marks_on = -1;
+static _Atomic uint64_t nvmtl_app_marks_checked;
+static const void *const nvmtl_app_marks_key = &nvmtl_app_marks_key;
+@interface NVMTLAppSurfaceHolds : NSObject { @public NSMutableSet<NSNumber *> *ids; } @end
+@implementation NVMTLAppSurfaceHolds @end
+static BOOL nvmtl_app_surf_sync_on(void) {
+    static int eligible = -1;
+    if (eligible < 0) {
+        const char *me = getprogname();
+        const int isWS = me && !strcmp(me, "WindowServer");
+        const char *e = getenv("NVMTL_APP_SURF_SYNC");
+        const char *sa = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+        eligible = (!isWS && nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0') && !(sa && sa[0] == '1')) ? 1 : 0;
+    }
+    if (!eligible) return NO;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (atomic_load(&nvmtl_app_marks_on) < 0 || now - atomic_load(&nvmtl_app_marks_checked) > 1000000000ull) {
+        const int on = nvmtl_vk_app_surf_mark(0, 0) == 0;
+        if (on != atomic_exchange(&nvmtl_app_marks_on, on))
+            nvlog("app surface sync: %s", on ? "cross-process XGDR sel 6/7 (scheduled releases at submit)" : "fallback (_scheduleAfterPublish waits for GPU)");
+        atomic_store(&nvmtl_app_marks_checked, now);
+    }
+    return atomic_load(&nvmtl_app_marks_on) == 1;
+}
+static BOOL nvmtl_ws_app_sync_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *me = getprogname();
+        const int isWS = me && !strcmp(me, "WindowServer");
+        const char *e = getenv("NVMTL_APP_SURF_SYNC");
+        on = (isWS && nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0')) ? 1 : 0;
+    }
+    return on == 1;
+}
+static void nvmtl_app_mark_pending(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_app_surf_sync_on()) return;
+    NSMutableArray<NVMTLTexture *> *texs = nil;
+    NSMutableArray<NSNumber *> *ids = nil;
+    NSMutableSet<NSNumber *> *seen = nil;
+    for (NVMTLSubmissionPart *part in cb->_parts) {
+        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        for (NVMTLTexture *t in part->surfaces) {
+            NVMTLTexture *r = t->_parent ?: t;
+            if (!r->_surf) continue;
+            NSNumber *n = @(IOSurfaceGetID(r->_surf));
+            if (!seen) { seen = [NSMutableSet new]; texs = [NSMutableArray new]; ids = [NSMutableArray new]; }
+            if ([seen containsObject:n]) continue;
+            [seen addObject:n];
+            [texs addObject:r];
+            [ids addObject:n];
+        }
+    }
+    if (!ids.count) return;
+    NSMutableSet<NSNumber *> *marked = [NSMutableSet setWithCapacity:ids.count];
+    for (NSNumber *n in ids) {
+        if (nvmtl_vk_app_surf_mark(n.unsignedIntValue, 1) != 0) {
+            for (NSNumber *m in marked) (void)nvmtl_vk_app_surf_mark(m.unsignedIntValue, 0);
+            return;
+        }
+        [marked addObject:n];
+    }
+    for (NVMTLTexture *r in texs) {
+        if (r->_hostImg || (r->_hostShadow && !r->_gpuOnlyTile4)) {
+            @synchronized (nvmtl_surface_sync(r)) {
+                uint32_t seed = 0;
+                if (!nvmtl_noseed() && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess)
+                    IOSurfaceUnlock(r->_surf, kIOSurfaceLockAvoidSync, &seed);
+                r->_surfSeed = seed ? seed : IOSurfaceGetSeed(r->_surf);
+                r->_surfSynced = YES;
+            }
+        }
+    }
+    NVMTLAppSurfaceHolds *holds = [NVMTLAppSurfaceHolds new];
+    holds->ids = marked;
+    objc_setAssociatedObject(cb, nvmtl_app_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    cb->_scheduleAfterPublish = NO;
+}
+static BOOL nvmtl_app_part_landed(NVMTLCommandBuffer *cb, NSUInteger index) {
+    NVMTLAppSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_app_marks_key);
+    if (!holds) return NO;
+    if (!holds->ids.count || index >= cb->_parts.count) return YES;
+    NVMTLSubmissionPart *part = cb->_parts[index];
+    if (![part isKindOfClass:[NVMTLSubmissionPart class]] || !part->surfaces.count) return YES;
+    for (NVMTLTexture *t in part->surfaces) {
+        NVMTLTexture *r = t->_parent ?: t;
+        if (!r->_surf || (!r->_hostImg && !r->_hostShadow)) continue;
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+        NSNumber *n = @(sid);
+        if (![holds->ids containsObject:n]) continue;
+        BOOL later = NO;
+        for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
+            NVMTLSubmissionPart *next = cb->_parts[i];
+            if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+            for (NVMTLTexture *other in next->surfaces) {
+                NVMTLTexture *oroot = other->_parent ?: other;
+                if (oroot->_surf && (uint32_t)IOSurfaceGetID(oroot->_surf) == sid) { later = YES; break; }
+            }
+        }
+        if (!later) {
+            [holds->ids removeObject:n];
+            (void)nvmtl_vk_app_surf_mark(sid, 0);
+        }
+    }
+    return YES;
+}
+static void nvmtl_app_mark_ready(NVMTLCommandBuffer *cb) {
+    NVMTLAppSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_app_marks_key);
+    if (!holds) return;
+    objc_setAssociatedObject(cb, nvmtl_app_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (NSNumber *n in holds->ids) (void)nvmtl_vk_app_surf_mark(n.unsignedIntValue, 0);
+}
+static void nvmtl_ws_wait_app_surfaces(NVMTLSubmissionPart *part) {
+    if (!nvmtl_ws_app_sync_on() || !part || !part->resources) return;
+    uint32_t sids[64];
+    uint32_t nsids = 0;
+    for (id o in part->resources) {
+        if (![o isKindOfClass:[NVMTLTexture class]]) continue;
+        NVMTLTexture *t = (NVMTLTexture *)o;
+        NVMTLTexture *r = t->_parent ?: t;
+        if (!r->_surf || r->_wsScanout) continue;
+        if (part->surfaces && ([part->surfaces containsObject:t] || [part->surfaces containsObject:r])) continue;
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+        if (!sid) continue;
+        BOOL dup = NO;
+        for (uint32_t k = 0; k < nsids; k++) if (sids[k] == sid) { dup = YES; break; }
+        if (!dup && nsids < 64u) sids[nsids++] = sid;
+    }
+    if (nsids) (void)nvmtl_vk_app_surf_wait(sids, nsids);
+}
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     nvmtl_ws_mark_ready(cb);
+    nvmtl_app_mark_ready(cb);
     @synchronized ([NVMTLCommandBuffer class]) {
         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
         for (id key in [writes.allKeys copy]) {   // <wtl>
@@ -1089,7 +1219,10 @@ static int nvmtl_skip_empty_on(void) {
         }
         nvmtl_g79_count(G79C_WAITSPLIT);
     }
-    [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+    const BOOL hasWork = (_nEnc != _nEncSealed) || _surfDirty.count || _scratch.count || _g79Sig.count
+        || _stTwins.count || [(NVMTLResSet *)_resources count] > 0;
+    if (hasWork) [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+    else if (!_parts) _parts = [NSMutableArray new];
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->waitEvent = event; part->value = value; [_parts addObject:part];
 }
@@ -1220,7 +1353,7 @@ static unsigned nvmtl_gsub_cap(void) {
         const char *e = getenv("NVMTL_GSUB_INFLIGHT");
         const int isIntel = (nvmtl_vk_vendor() == 0x8086);
         const int isIntelWS = (isIntel && getprogname() && !strcmp(getprogname(), "WindowServer"));
-        int v = (e && *e) ? atoi(e) : (isIntelWS ? 8 : (isIntel ? 6 : 16));
+        int v = (e && *e) ? atoi(e) : (isIntelWS ? 8 : (isIntel ? 4 : 16));
         cap = v < 1 ? 1 : v > 32 ? 32 : v;
         nvlog("commit: G-SUB submit-ahead %s, at most %d parts in flight (NVMTL_GSUB_INFLIGHT=%s)",
               nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset");
@@ -1382,6 +1515,9 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
             if (!subPart) break;
             for (NVMTLBuffer *buffer in subPart->copyInputs) nvmtl_buffer_sync_in(buffer);
             if (!subCb->_legacyKernelStart) subCb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            if (nvmtl_ws_app_sync_on() && nvmtl_ws_kernel_waits() && !subCb->_wsOffscreenWait)
+                [subCb nvmtlMarkScheduled];
+            nvmtl_ws_wait_app_surfaces(subPart);
             const int r = nvmtl_vk_submit_begin(&subPart->commands, f);
             if (!r) [subCb nvmtlMarkScheduled];
             @synchronized ([NVMTLCommandBuffer class]) {
@@ -1456,6 +1592,9 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
             if (f) {
+                if (nvmtl_ws_app_sync_on() && nvmtl_ws_kernel_waits() && !self->_wsOffscreenWait)
+                    [self nvmtlMarkScheduled];
+                nvmtl_ws_wait_app_surfaces(part);
                 result = nvmtl_vk_submit_begin(&part->commands, f);
                 if (!result) {
                     [self nvmtlMarkScheduled];
@@ -1480,10 +1619,15 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
         if (published) {
+            const BOOL appSynced = nvmtl_app_part_landed(self, _nextPart);
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+                NVMTLTexture *rt = texture->_parent ?: texture;
+                const BOOL skipSeed = appSynced && (rt->_hostImg || (rt->_hostShadow && !rt->_gpuOnlyTile4));
+                if (!(skipSeed ? [texture nvmtlSurfaceOutDirtied:YES] : [texture nvmtlSurfaceOut])) published = NO;
+            }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
@@ -1531,6 +1675,7 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
     nvmtl_ws_mark_pending(self);
+    nvmtl_app_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
@@ -1609,10 +1754,14 @@ static void nvmtl_pump_buffers(void) {
             return;
         }
         nvmtl_pumping = YES;
+        if (nvmtl_ws_app_sync_on() && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
         dispatch_async(worker, ^{
             for (;;) { @autoreleasepool {
                 nvmtl_vk_clock_refresh();
-                if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass(NO, YES);
+                if (nvmtl_gsub_ahead_on()) {
+                    if (nvmtl_ws_app_sync_on() && nvmtl_commit_ahead_on()) nvmtl_ahead_kick();
+                    else nvmtl_gsub_ahead_pass(NO, YES);
+                }
                 NSArray *batch; uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;

@@ -1685,7 +1685,7 @@ static BOOL nvmtl_app_is_tile4_surface(IOSurfaceRef surf, size_t w, size_t h, in
         const char *e = getenv("NVMTL_XE_APP_TILE4");
         allow = (me && strcmp(me, "WindowServer") != 0 && nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '0')) ? 1 : 0;
     }
-    if (!allow || !surf || a8 || w < 256 || h < 256) return NO;
+    if (!allow || !surf || a8 || w < 64 || h < 64 || (uint64_t)w * (uint64_t)h < 65536ull) return NO;
     if (usage != MTLTextureUsageUnknown && !(usage & MTLTextureUsageRenderTarget)) return NO;
     if (access("/Library/GPUBundles/noapptile4", F_OK) == 0) return NO;
     if (IOSurfaceGetPlaneCount(surf) > 1) return NO;
