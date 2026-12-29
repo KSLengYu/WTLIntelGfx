@@ -72,7 +72,9 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
             NVMTLPendingSurfaceWrite *write = writes[key];
             NVMTLCommandBuffer *writer = write ? write->buffer : nil;
             NVMTLTexture *backing = write ? write->texture : nil;
-            const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
+            NVMTLTexture *rb = backing ? (backing->_parent ? backing->_parent : backing) : nil;
+            NVMTLTexture *rt = t->_parent ? t->_parent : t;
+            const BOOL sameBacking = rb && (rb == rt || (rb->_vramOn && rt->_vramOn));
             if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
         }
         return NO;
@@ -114,7 +116,191 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return nvmtl_vk_surface_gpu_mark(sid, pending); }
+static uint64_t nvmtl_ws_mark_ex(uint32_t sid, BOOL pending, uint32_t compSid) { return nvmtl_vk_surface_gpu_mark_ex(sid, pending, compSid); }
+static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return (uint32_t)nvmtl_ws_mark_ex(sid, pending, 0); }
+
+#define NVMTL_WS_COMP_SLOTS 4
+typedef struct {
+    IOSurfaceRef surf;
+    uint32_t sid, srcSid, pw, ph, pixFmt, pitch;
+    nvk_buffer buf;
+    nvk_image img;
+} nvmtl_ws_comp_slot;
+static os_unfair_lock g_ws_comp_lk = OS_UNFAIR_LOCK_INIT;
+static nvmtl_ws_comp_slot g_ws_comp[NVMTL_WS_COMP_SLOTS];
+static uint32_t g_ws_comp_next;
+static uint32_t g_ws_last_scaled_src;
+static uint32_t g_ws_last_scaled_idx;
+static BOOL g_ws_last_scaled_was_swap;
+typedef struct {
+    uint32_t sid;
+    __weak NVMTLCommandBuffer *cb;
+} nvmtl_ws_scaled_inflight_ent;
+static nvmtl_ws_scaled_inflight_ent g_ws_scaled_inflight[16];
+static dispatch_semaphore_t nvmtl_ws_scaled_sem(void) {
+    static dispatch_semaphore_t sem; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_WS_MAX_SCALED");
+        int n = (e && *e) ? atoi(e) : 2;
+        if (n > 0) sem = dispatch_semaphore_create(n > 8 ? 8 : n);
+    });
+    return sem;
+}
+static os_unfair_lock g_ws_unscaled_lk = OS_UNFAIR_LOCK_INIT;
+static NVMTLTexture *g_ws_unscaled_scanout;
+static _Atomic uint32_t g_ws_panel_pw, g_ws_panel_ph;
+static _Atomic uint32_t g_ws_scanout_sids[16];
+static _Atomic uint32_t g_ws_panel_ok[16];
+static _Atomic uint32_t g_ws_scanout_pos;
+
+static int nvmtl_ws_gpu_scale_on(void) {
+    static int mode = -2; // -2 uninit, 0 fixed off, 1 fixed on, 2 poll sysctl
+    if (mode == -2) {
+        const char *me = getprogname();
+        const int isWS = me && !strcmp(me, "WindowServer");
+        if (!isWS || nvmtl_vk_vendor() != 0x8086) {
+            mode = 0;
+        } else {
+            const char *e = getenv("NVMTL_XE_GPU_SCALE");
+            if (e && *e) {
+                mode = (e[0] != '0') ? 1 : 0;
+                if (mode) nvlog("WindowServer GPU downscale companion ring: ON (NVMTL_XE_GPU_SCALE=%s)", e);
+            } else {
+                mode = 2;
+            }
+        }
+    }
+    if (mode != 2) return mode;
+    static _Atomic uint64_t checked;
+    static _Atomic int live;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = atomic_load_explicit(&checked, memory_order_relaxed);
+    if (prev == 0 || now - prev > 250000000ull) {
+        if (atomic_compare_exchange_strong(&checked, &prev, now ? now : 1ull)) {
+            int v = 0; size_t n = sizeof(v);
+            const int cur = (sysctlbyname("debug.nvaccel_xeflip_gpu_scale", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
+            if (cur != atomic_exchange(&live, cur))
+                nvlog("WindowServer GPU downscale companion ring: %s (sysctl=%d)", cur ? "ON" : "OFF", v);
+        }
+    }
+    return atomic_load_explicit(&live, memory_order_relaxed);
+}
+static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st) {
+    if (!sid || !(st & 0x2u)) return;
+    const uint32_t pw = (uint32_t)((st >> 32) & 0xffffu);
+    const uint32_t ph = (uint32_t)((st >> 48) & 0xffffu);
+    const uint32_t panelOk = (pw >= 640u && ph >= 480u && pw <= 7680u && ph <= 4320u) ? 1u : 0u;
+    if (panelOk) {
+        atomic_store_explicit(&g_ws_panel_pw, pw, memory_order_release);
+        atomic_store_explicit(&g_ws_panel_ph, ph, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_ws_panel_pw, 0u, memory_order_release);
+        atomic_store_explicit(&g_ws_panel_ph, 0u, memory_order_release);
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_relaxed) == sid) {
+            atomic_store_explicit(&g_ws_panel_ok[i], panelOk, memory_order_release);
+            return;
+        }
+    }
+    const uint32_t idx = atomic_fetch_add_explicit(&g_ws_scanout_pos, 1u, memory_order_relaxed) & 15u;
+    atomic_store_explicit(&g_ws_panel_ok[idx], panelOk, memory_order_release);
+    atomic_store_explicit(&g_ws_scanout_sids[idx], sid, memory_order_release);
+}
+static BOOL nvmtl_ws_can_tile4_scanout(uint32_t sid, uint32_t w, uint32_t h) {
+    static int allow = -1;
+    if (allow < 0) {
+        const char *e = getenv("NVMTL_XE_SCANOUT_TILE4");
+        allow = !(e && e[0] == '0') ? 1 : 0;
+    }
+    if (!sid || !allow || !nvmtl_ws_gpu_scale_on()) return NO;
+    const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
+    const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
+    if (pw < 640u || ph < 480u || (w == pw && h == ph)) return NO;
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid)
+            return atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != 0u;
+    }
+    return NO;
+}
+static BOOL nvmtl_ws_is_scanout(uint32_t sid) {
+    if (!sid) return NO;
+    for (unsigned i = 0; i < 16; i++)
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) return YES;
+    return NO;
+}
+static int nvmtl_ws_defer_scale_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_XE_DEFER_SCALE");
+        on = (e && e[0] == '1') ? 1 : 0;
+    }
+    return on;
+}
+static void nvmtl_ws_comp_free_slot(nvmtl_ws_comp_slot *sl) {
+    if (sl->img.img) nvmtl_vk_image_destroy(&sl->img);
+    if (sl->buf.buf) nvmtl_vk_buffer_destroy(&sl->buf);
+    if (sl->surf) CFRelease(sl->surf);
+    memset(sl, 0, sizeof(*sl));
+}
+static nvmtl_ws_comp_slot *nvmtl_ws_comp_acquire(uint32_t srcSid, uint32_t pw, uint32_t ph, uint32_t pixFmt, uint32_t vkfmt, BOOL isSwap, uint32_t *outSid, BOOL *outSameFrame) {
+    const uint32_t pitch = (pw * 4u + 63u) & ~63u;
+    const size_t alloc = (size_t)pitch * ph;
+    os_unfair_lock_lock(&g_ws_comp_lk);
+    BOOL sameFrame = NO;
+    if (isSwap && !g_ws_last_scaled_was_swap && g_ws_last_scaled_src == srcSid) {
+        for (unsigned i = 0; i < 16; i++) {
+            if (g_ws_scaled_inflight[i].sid == srcSid) {
+                NVMTLCommandBuffer *p = g_ws_scaled_inflight[i].cb;
+                if (p && !p->_executionDone) sameFrame = YES;
+                break;
+            }
+        }
+    }
+    unsigned idx;
+    if (sameFrame) {
+        idx = g_ws_last_scaled_idx;
+        g_ws_last_scaled_was_swap = YES;
+    } else {
+        idx = (g_ws_comp_next++) % NVMTL_WS_COMP_SLOTS;
+        g_ws_last_scaled_src = srcSid;
+        g_ws_last_scaled_idx = idx;
+        g_ws_last_scaled_was_swap = isSwap;
+    }
+    if (outSameFrame) *outSameFrame = sameFrame;
+    nvmtl_ws_comp_slot *sl = &g_ws_comp[idx];
+    if (!sl->surf || sl->pw != pw || sl->ph != ph || sl->pixFmt != pixFmt) {
+        nvmtl_ws_comp_free_slot(sl);
+        NSDictionary *props = @{
+            (id)kIOSurfaceWidth: @(pw),
+            (id)kIOSurfaceHeight: @(ph),
+            (id)kIOSurfaceBytesPerElement: @4,
+            (id)kIOSurfaceBytesPerRow: @(pitch),
+            (id)kIOSurfacePixelFormat: @(pixFmt),
+        };
+        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!s) { os_unfair_lock_unlock(&g_ws_comp_lk); return NULL; }
+        void *base = IOSurfaceGetBaseAddress(s);
+        size_t sz = IOSurfaceGetAllocSize(s);
+        nvk_buffer buf = {0}; nvk_image img = {0};
+        if (!base || sz < alloc ||
+            nvmtl_vk_surface_host_import(base, sz, &buf) != 0 ||
+            nvmtl_vk_image_create_buffer_alias(pw, ph, vkfmt, 4, 0, 0, 1, &buf, 0, pitch, &img) != 0) {
+            if (buf.buf) nvmtl_vk_buffer_destroy(&buf);
+            CFRelease(s);
+            os_unfair_lock_unlock(&g_ws_comp_lk);
+            return NULL;
+        }
+        sl->surf = s; sl->sid = (uint32_t)IOSurfaceGetID(s);
+        sl->pw = pw; sl->ph = ph; sl->pixFmt = pixFmt; sl->pitch = pitch;
+        sl->buf = buf; sl->img = img;
+    }
+    sl->srcSid = srcSid;
+    *outSid = sl->sid;
+    nvmtl_ws_comp_slot *ret = sl;
+    os_unfair_lock_unlock(&g_ws_comp_lk);
+    return ret;
+}
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -209,6 +395,37 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // at 90 frames a second.
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
+    const uint32_t scaledSid = cb->_wsScaledSrcSid;
+    if (scaledSid) {
+        if (!cb->_wsScaledSameFrame) {
+            dispatch_semaphore_t s = nvmtl_ws_scaled_sem();
+            if (s && dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 150ull * NSEC_PER_MSEC)) == 0)
+                __atomic_store_n(&cb->_wsScaledHeld, YES, __ATOMIC_RELEASE);
+            NVMTLCommandBuffer *prev = nil;
+            os_unfair_lock_lock(&g_ws_comp_lk);
+            for (unsigned i = 0; i < 16; i++) {
+                if (g_ws_scaled_inflight[i].sid == scaledSid) {
+                    prev = g_ws_scaled_inflight[i].cb;
+                    break;
+                }
+            }
+            os_unfair_lock_unlock(&g_ws_comp_lk);
+            if (prev && prev != cb) {
+                [prev nvmtlWaitExecutionDone:150];
+                prev = nil;
+            }
+        }
+        os_unfair_lock_lock(&g_ws_comp_lk);
+        int slot = -1;
+        for (unsigned i = 0; i < 16; i++) {
+            if (g_ws_scaled_inflight[i].sid == scaledSid) { slot = (int)i; break; }
+            if (slot < 0 && (!g_ws_scaled_inflight[i].sid || !g_ws_scaled_inflight[i].cb)) slot = (int)i;
+        }
+        if (slot < 0) slot = 0;
+        g_ws_scaled_inflight[slot].sid = scaledSid;
+        g_ws_scaled_inflight[slot].cb = cb;
+        os_unfair_lock_unlock(&g_ws_comp_lk);
+    }
     NSMutableSet *ids = nil;
     NSMutableSet *nonTileIds = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
@@ -218,13 +435,13 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
             NSNumber *num = @(IOSurfaceGetID(t->_surf));
             [ids addObject:num];
             NVMTLTexture *r = t->_parent ?: t;
-            if (!r->_vramOn && !r->_gpuOnlyTile4 && !r->_wantTile4 && !r->_wsScanout) {
+            if (r->_wsCapture || (!r->_vramOn && !r->_gpuOnlyTile4 && !r->_hostShadow && !r->_wantTile4 && !r->_wsScanout)) {
                 if (!nonTileIds) nonTileIds = [NSMutableSet new];
                 [nonTileIds addObject:num];
             }
         }
     }
-    if (!ids) return;
+    if (!ids) { [cb nvmtlReleaseWsScaled]; return; }
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
     holds->t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // <wsmark> commit time, for the diagnostics in mark_ready
@@ -237,18 +454,23 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         }
         holds->dirtied = dirtied;
     }
-    BOOL offscreen = NO;
+    BOOL offscreen = NO, anyScanout = NO;
     const BOOL isIntel = (nvmtl_vk_vendor() == 0x8086);
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         for (NSNumber *n in ids) {
             [nvmtl_ws_pending_holds addObject:n];
-            const uint32_t st = nvmtl_ws_mark(n.unsignedIntValue, YES);
-            if (isIntel && !cb->_wsDisplaySwap && !(st & 0x80000000u) && !(st & 0x2u) && [nonTileIds containsObject:n])
+            const uint32_t sid = n.unsignedIntValue;
+            const uint32_t compSid = (cb->_wsScaledSrcSid && cb->_wsScaledSrcSid == sid) ? cb->_wsScaledCompSid : 0u;
+            const uint64_t st64 = nvmtl_ws_mark_ex(sid, YES, compSid);
+            const uint32_t st = (uint32_t)st64;
+            if (isIntel && !(st & 0x80000000u) && (st & 0x2u)) { nvmtl_ws_note_scanout(sid, st64); anyScanout = YES; }
+            else if (nvmtl_ws_is_scanout(sid)) anyScanout = YES;
+            if (isIntel && !(st & 0x80000000u) && !(st & 0x2u) && [nonTileIds containsObject:n])
                 offscreen = YES;
         }
     }
-    if (offscreen) cb->_wsOffscreenWait = YES;
+    if (offscreen && !anyScanout) cb->_wsOffscreenWait = YES;
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
@@ -261,7 +483,23 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
     NVMTLSubmissionPart *part = cb->_parts[index];
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     NSMutableArray *publish = [NSMutableArray new];
-    if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
+    if (!holds || !holds->early) {
+        for (NVMTLTexture *t in part->surfaces) {
+            if (t->_surf) {
+                NVMTLTexture *rt = t->_parent ?: t;
+                BOOL later = NO;
+                for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
+                    NVMTLSubmissionPart *next = cb->_parts[i];
+                    if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                    for (NVMTLTexture *other in next->surfaces)
+                        if (other->_surf && (other->_parent ?: other) == rt) { later = YES; break; }
+                }
+                if (later) continue;
+            }
+            [publish addObject:t];
+        }
+        return publish;
+    }
     NSMutableArray *last = [NSMutableArray new];
     for (NVMTLTexture *t in part->surfaces) {
         if (!t->_surf) { [publish addObject:t]; continue; }
@@ -341,12 +579,18 @@ static void nvmtl_ws_frame_diag(NVMTLCommandBuffer *cb, double gs, double ge, NS
         if (now - last_chk > 1000000000ull && atomic_compare_exchange_strong(&chk, &(uint64_t){last_chk}, now))
             atomic_store(&on, access("/Library/GPUBundles/framelog-on", F_OK) == 0);
         if (atomic_load(&on)) {
-            uint64_t f[10]; for (int i = 0; i < 10; i++) f[i] = __atomic_exchange_n(&nvmtl_fl[i], 0, __ATOMIC_RELAXED);
-            nvlog_raw("WSFRAME t=%llu total=%llu q=%llu g=%llu dn=%llu parts=%lu tex=%llu/%lluus imp=%llu/%lluus bar=%llu made=%llu barpx=%llu/%llu skipped=%llu passcopy=%llu",
+            uint64_t f[11]; for (int i = 0; i < 11; i++) f[i] = __atomic_exchange_n(&nvmtl_fl[i], 0, __ATOMIC_RELAXED);
+            const uint64_t hb = cb->_gpuTimingSeen ? cb->_gpuTiming.host_before_ns : 0;
+            const uint64_t qcpu = (hb > c) ? (hb - c) / 1000 : 0;
+            const uint64_t qgpu = (gs > 0 && hb > 0 && (uint64_t)(gs * 1e9) > hb) ? ((uint64_t)(gs * 1e9) - hb) / 1000 : 0;
+            uint64_t mp[4] = {0}; nvmtl_vk_mpark_stats(mp);
+            nvlog_raw("WSFRAME t=%llu total=%llu q=%llu g=%llu dn=%llu parts=%lu tex=%llu/%lluus imp=%llu/%lluus bar=%llu made=%llu barpx=%llu/%llu skipped=%llu passcopy=%llu offwait=%llu qcpu=%llu qgpu=%llu mp=%llu/%llu/%llu/%llu",
                       (unsigned long long)(now / 1000000ull), (unsigned long long)total, (unsigned long long)q, (unsigned long long)g,
                       (unsigned long long)dn, (unsigned long)parts, (unsigned long long)f[0], (unsigned long long)(f[1] / 1000),
                       (unsigned long long)f[2], (unsigned long long)(f[3] / 1000), (unsigned long long)f[4], (unsigned long long)f[5],
-                      (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8], (unsigned long long)f[9]);
+                      (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8], (unsigned long long)f[9],
+                      (unsigned long long)f[10], (unsigned long long)qcpu, (unsigned long long)qgpu,
+                      (unsigned long long)mp[0], (unsigned long long)mp[1], (unsigned long long)mp[2], (unsigned long long)mp[3]);
         }
     }
     if (total > 50000 && atomic_fetch_add(&logged, 1) < 8)
@@ -437,7 +681,7 @@ static int nvmtl_skip_empty_on(void) {
     if (_c.cb && _surfDirty.count) {
         for (NVMTLTexture *s in _surfDirty) {
             NVMTLTexture *r = s->_parent ? s->_parent : s;
-            if (r->_hostShadow && !r->_gpuOnlyTile4 && r->_hostState > 0 && r->_hostLin.img) {
+            if (r->_hostShadow && !r->_gpuOnlyTile4 && r->_hostState > 0 && r->_hostBuf.buf) {
                 uint32_t fx = 0, fy = 0, fw = r->_i.w, fh = r->_i.h;
                 BOOL flush = YES;
                 if (!_shadowMulti && _shadowTex == r) {
@@ -453,6 +697,91 @@ static int nvmtl_skip_empty_on(void) {
                 }
                 if (flush) nvmtl_vk_cmd_flush_host_shadow(&_c, &r->_i, &r->_hostLin, &r->_hostBuf, r->_hostOff, (uint32_t)r->_hostRow, fx, fy, fw, fh);
             }
+        }
+    }
+    if (!restart && _c.cb) {
+        if (nvmtl_ws_gpu_scale_on()) {
+            const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
+            const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
+            if (pw >= 640u && ph >= 480u) {
+                NVMTLTexture *found = nil;
+                for (NVMTLTexture *s in _surfDirty) {
+                    NVMTLTexture *r = s->_parent ? s->_parent : s;
+                    if (!r->_surf) continue;
+                    const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+                    if (!r->_wsScanout && !nvmtl_ws_is_scanout(sid)) continue;
+                    if (r->_i.w == pw && r->_i.h == ph) continue;
+                    const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
+                    if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
+                }
+                for (NSInteger pi = (NSInteger)_parts.count - 1; !found && pi >= 0; pi--) {
+                    NVMTLSubmissionPart *prev = _parts[(NSUInteger)pi];
+                    if (![prev isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                    for (NVMTLTexture *s in prev->surfaces) {
+                        NVMTLTexture *r = s->_parent ? s->_parent : s;
+                        if (!r->_surf) continue;
+                        const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+                        if (!r->_wsScanout && !nvmtl_ws_is_scanout(sid)) continue;
+                        if (r->_i.w == pw && r->_i.h == ph) continue;
+                        const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
+                        if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
+                    }
+                }
+                if (!_wsDisplaySwap && nvmtl_ws_defer_scale_on()) {
+                    if (found) {
+                        os_unfair_lock_lock(&g_ws_unscaled_lk);
+                        g_ws_unscaled_scanout = found;
+                        os_unfair_lock_unlock(&g_ws_unscaled_lk);
+                    }
+                } else {
+                    NVMTLTexture *pendingScan = nil;
+                    if (!found && !_surfDirty.count) {
+                        os_unfair_lock_lock(&g_ws_unscaled_lk);
+                        pendingScan = g_ws_unscaled_scanout;
+                        g_ws_unscaled_scanout = nil;
+                        os_unfair_lock_unlock(&g_ws_unscaled_lk);
+                    } else if (found) {
+                        os_unfair_lock_lock(&g_ws_unscaled_lk);
+                        if (g_ws_unscaled_scanout == found) g_ws_unscaled_scanout = nil;
+                        os_unfair_lock_unlock(&g_ws_unscaled_lk);
+                    }
+                    if (!found && pendingScan && pendingScan->_surf) {
+                        const uint32_t psid = (uint32_t)IOSurfaceGetID(pendingScan->_surf);
+                        const uint32_t ppf = (uint32_t)IOSurfaceGetPixelFormat(pendingScan->_surf);
+                        if ((pendingScan->_wsScanout || nvmtl_ws_is_scanout(psid)) &&
+                            (pendingScan->_i.w != pw || pendingScan->_i.h != ph) &&
+                            (ppf == 0x42475241u || ppf == 0x6c313072u)) {
+                            found = pendingScan;
+                            if (!_resources) _resources = [NVMTLResSet new];
+                            [(NVMTLResSet *)_resources addObject:found];
+                            if (!_surfDirty) _surfDirty = [NSMutableSet new];
+                            [_surfDirty addObject:found];
+                        }
+                    }
+                    if (found) {
+                        const uint32_t sid = (uint32_t)IOSurfaceGetID(found->_surf);
+                        const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(found->_surf);
+                        uint32_t compSid = 0;
+                        BOOL sameFrame = NO;
+                        nvmtl_ws_comp_slot *compSlot = nvmtl_ws_comp_acquire(sid, pw, ph, pf, found->_i.fmt, _wsDisplaySwap, &compSid, &sameFrame);
+                        if (compSlot &&
+                            (nvmtl_vk_cmd_compute_scale_to_host(&_c, &found->_i, &compSlot->buf, pw, ph, compSlot->pitch, pf) == 0 ||
+                             nvmtl_vk_cmd_blit_scale_to_host(&_c, &found->_i, &compSlot->img) == 0)) {
+                            _wsScaledSrcSid = sid;
+                            _wsScaledCompSid = compSid;
+                            _wsScaledSameFrame = sameFrame;
+                        }
+                    }
+                }
+            } else if (g_ws_unscaled_scanout) {
+                os_unfair_lock_lock(&g_ws_unscaled_lk);
+                g_ws_unscaled_scanout = nil;
+                os_unfair_lock_unlock(&g_ws_unscaled_lk);
+            }
+        } else if (g_ws_unscaled_scanout) {
+            os_unfair_lock_lock(&g_ws_unscaled_lk);
+            g_ws_unscaled_scanout = nil;
+            os_unfair_lock_unlock(&g_ws_unscaled_lk);
         }
     }
     _shadowTex = nil; _shadowDirty = 0; _shadowMulti = NO;
@@ -472,27 +801,45 @@ static int nvmtl_skip_empty_on(void) {
             after = (!isWS && nvmtl_vk_vendor() == 0x8086) ? 1 : 0;
         }
     }
+    const BOOL isIntel = (nvmtl_vk_vendor() == 0x8086);
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
-    for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
+    for (NVMTLTexture *s in part->surfaces) if (after && (isIntel || s != drawable)) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
     [_parts addObject:part];
     [_surfDirty removeAllObjects]; [_scratch removeAllObjects];
-    // The repeated-setBytes cache points at ring chunks without owning them; the part now owns those chunks and frees
-    // them when it completes, which can happen while this command buffer is still being encoded. A cache entry that
-    // outlived its chunk was bound and retained again by the next identical setBytes, and the compute encoder's binding
-    // table later released a freed object (mediaanalysisd under MPS convolution, endEncoding / .cxx_destruct).
+    _e78Ring = nil; _e78RingOff = 0;
+    _surfInDoneCount = 0;
     memset(_g79BRing, 0, sizeof _g79BRing); memset(_g79BLen, 0, sizeof _g79BLen);
-    // Recording goes on after this seal, and the encoders' binding tables still name these resources by raw Vulkan
-    // handle: a later dispatch snapshots them again without rebinding. The command buffer keeps holding them until it
-    // completes, as Metal's do. WAS: only the part held them, so a texture the app had released died when that part
-    // completed and the next dispatch wrote its destroyed image view (NVK abort in get_sampled_image_view_desc under
-    // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
-    if (restart) for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
+    if (restart) {
+        if (!_resources && ([(NVMTLResSet *)part->resources count] || part->scratch.count)) _resources = [NVMTLResSet new];
+        for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
+        for (id o in part->scratch) [(NVMTLResSet *)_resources addObject:o];
+    }
     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
         _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
+    }
+}
+- (void)nvmtlMaybeAutoSplitPart { [self nvmtlMaybeAutoSplitPartLarge:NO]; }
+- (void)nvmtlMaybeAutoSplitPartLarge:(BOOL)large {
+    static int splitN = -1, explicitEnv = 0;
+    if (splitN < 0) {
+        const char *me = getprogname();
+        const BOOL isWS = me && !strcmp(me, "WindowServer");
+        const char *e = getenv("NVMTL_XE_APP_SPLIT");
+        if (e && *e) { splitN = atoi(e); explicitEnv = 1; }
+        else splitN = (!isWS && nvmtl_vk_vendor() == 0x8086) ? 6 : 0;
+        if (splitN < 0) splitN = 0;
+        if (splitN > 0) nvlog("commit: auto-split non-WS Intel CBs every %d encoders (large=2, NVMTL_XE_APP_SPLIT=%s)", splitN, e ? e : "default");
+    }
+    if (!splitN || _committed || _cbError || !_c.cb || _c.in_rp || _stTwins.count) return;
+    const NSUInteger need = (!explicitEnv && large) ? 2 : (NSUInteger)splitN;
+    if ((_nEnc - _nEncSealed) < need) return;
+    @synchronized ([NVMTLCommandBuffer class]) {
+        if (!_committed && !_cbError && _c.cb && !_c.in_rp && !_stTwins.count && (_nEnc - _nEncSealed) >= need)
+            [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
     }
 }
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value {
@@ -531,10 +878,16 @@ static int nvmtl_skip_empty_on(void) {
     dispatch_queue_t target;
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
-        if (!_queue->_callbackOrderQueue)
-            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
+        if (!_queue->_callbackOrderQueue) {
+            const char *me = getprogname();
+            const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
+            dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", qa);
+        }
         order = _queue->_callbackOrderQueue;
-        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        const char *me = getprogname();
+        const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
+        target = _queue->_completionQueue ?: dispatch_get_global_queue(hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
     }
     for (NSUInteger i = 0; i < handlers.count; ++i) {
         dispatch_group_enter(_callbackGroup);
@@ -604,11 +957,13 @@ static int nvmtl_skip_empty_on(void) {
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
     nvmtl_ws_frame_diag(self, deviceStart, deviceEnd, _parts.count, error != nil);   // <wsmark>
     nvmtl_surface_finish_writes(self);
+    [self nvmtlReleaseWsSwap];
     [_completionCondition lock];
     _gpuStart = deviceStart; _gpuEnd = deviceEnd;
     _legacyKernelEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
     _executionDone = YES;
+    [_completionCondition broadcast];
     [_completionCondition unlock];
     @synchronized ([NVMTLCommandBuffer class]) { [_parts removeAllObjects]; }   // <wtl>
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
@@ -622,6 +977,7 @@ static int nvmtl_skip_empty_on(void) {
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
+    [self nvmtlReleaseWsScaled];
 }
 - (void)nvmtlFinishCallbacks {
     [_completionCondition lock];
@@ -632,10 +988,15 @@ static int nvmtl_skip_empty_on(void) {
 }
 static unsigned nvmtl_gsub_cap(void) {
     static int cap = -1;
-    if (cap < 0) { const char *e = getenv("NVMTL_GSUB_INFLIGHT"); int v = e ? atoi(e) : 16;
+    if (cap < 0) {
+        const char *e = getenv("NVMTL_GSUB_INFLIGHT");
+        const int isIntel = (nvmtl_vk_vendor() == 0x8086);
+        const int isIntelWS = (isIntel && getprogname() && !strcmp(getprogname(), "WindowServer"));
+        int v = (e && *e) ? atoi(e) : (isIntelWS ? 8 : (isIntel ? 2 : 16));
         cap = v < 1 ? 1 : v > 32 ? 32 : v;
         nvlog("commit: G-SUB submit-ahead %s, at most %d parts in flight (NVMTL_GSUB_INFLIGHT=%s)",
-              nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset"); }
+              nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) ? "ON" : "off", cap, e ? e : "unset");
+    }
     return (unsigned)cap;
 }
 static BOOL nvmtl_gsub_ahead_on(void) { return nvmtl_async_commit_on() && nvmtl_g79_on(NVMTL_G79_SUB) && nvmtl_gsub_cap(); }
@@ -686,6 +1047,7 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
                 !(texture->_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) continue;
             buffer = texture->_backBuf ?: (texture->_parent ? texture->_parent->_backBuf : nil);
         }
+        if (buffer && buffer->_hostPtr && !buffer->_hostRO && !writtenOnly) (void)nvmtl_buffer_is_host_ro(buffer);
         if (!buffer || ((!buffer->_hostPtr || buffer->_hostRO) && !buffer->_shadow.map)) continue;
         if (!copies) copies = [NSMutableSet new];
         [copies addObject:buffer];
@@ -699,7 +1061,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     // backings once, but refresh their bytes only when it actually submits.
     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
     for (NVMTLBuffer *buffer in part->copyInputs) {
-        if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
+        if (buffer->_hostPtr && !buffer->_hostRO) { part->hasHostCopies = YES; break; }
     }
     part->copyInputsPrepared = YES;
 }
@@ -791,9 +1153,9 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
             }
             if (!subPart) break;
             for (NVMTLBuffer *buffer in subPart->copyInputs) nvmtl_buffer_sync_in(buffer);
-            [subCb nvmtlMarkScheduled];
             if (!subCb->_legacyKernelStart) subCb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             const int r = nvmtl_vk_submit_begin(&subPart->commands, f);
+            if (!r) [subCb nvmtlMarkScheduled];
             @synchronized ([NVMTLCommandBuffer class]) {
                 subCb->_nextSubmit++;
                 if (r) {
@@ -858,16 +1220,30 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
     }
     if (part->commands.cb || ahead) {
-        [self nvmtlMarkScheduled];
-        if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         const BOOL hadHostCopy = part->hostCopyInflight;
         int result;
-        if (part->inflight) result = nvmtl_gsub_finish(part);
-        else if (part->aheadFailed) result = part->aheadFailed;
-        else {
+        if (!part->inflight && !part->aheadFailed) {
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_prepare_submission_copies(part);
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
-            result = nvmtl_vk_submit_wait(&part->commands);
+            nvmtl_inflight *f = nvmtl_vk_inflight_new();
+            if (f) {
+                result = nvmtl_vk_submit_begin(&part->commands, f);
+                if (!result) {
+                    [self nvmtlMarkScheduled];
+                    result = nvmtl_vk_submit_finish(f);
+                } else {
+                    [self nvmtlMarkScheduled];
+                }
+                nvmtl_vk_inflight_free(f);
+            } else {
+                [self nvmtlMarkScheduled];
+                result = nvmtl_vk_submit_wait(&part->commands);
+            }
+        } else {
+            [self nvmtlMarkScheduled];
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            result = part->inflight ? nvmtl_gsub_finish(part) : part->aheadFailed;
         }
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
@@ -991,7 +1367,12 @@ static void nvmtl_ahead_kick(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    if (async) dispatch_once(&once, ^{
+        const char *me = getprogname();
+        const BOOL hiQos = me && (!strcmp(me, "WindowServer") || !strcmp(me, "WindowManager") || !strcmp(me, "Dock") || !strcmp(me, "ControlCenter"));
+        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, hiQos ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+        worker = dispatch_queue_create("nvmtl.execution", qa);
+    });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;

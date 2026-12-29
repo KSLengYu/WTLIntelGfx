@@ -14,10 +14,12 @@
 #include "gt/intel_engine.h"
 #include "gt/intel_engine_pm.h"
 #include "gt/intel_gt_pm.h"
+#include "gt/intel_rps.h"
 #include "gt/intel_gpu_commands.h"
 #include "gt/intel_ring.h"
 #include "gt/intel_gt.h"
 #include "gt/uc/intel_uc.h"
+#include "gt/uc/intel_guc_slpc.h"
 #include "gt/intel_gtt.h"
 #include "i915_gem_gtt.h"
 
@@ -290,4 +292,69 @@ xg_i915_pm_resume(void)
 		(void)xg_i915_display_s3_resume();
 	pci_dev_put(pdev);
 	return (rc);
+}
+
+int xg_slpc_waitboost = 1;
+int xg_slpc_min_mhz = 0;
+
+int
+xg_i915_slpc_set_min_freq(int mhz)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev = NULL;
+	struct intel_gt *gt;
+	struct intel_guc_slpc *slpc;
+	u32 hi, target;
+	int rc;
+
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	gt = to_gt(i915);
+	slpc = &gt->uc.guc.slpc;
+	hi = slpc->max_freq_softlimit ? slpc->max_freq_softlimit : slpc->rp0_freq;
+	if (!intel_uc_uses_guc_slpc(&gt->uc) || slpc->min_freq == 0 || hi == 0) {
+		if (pdev)
+			pci_dev_put(pdev);
+		return (-ENXIO);
+	}
+	target = (mhz <= 0) ? (slpc->rp1_freq ? slpc->rp1_freq : slpc->min_freq) : (u32)mhz;
+	if (target < slpc->min_freq)
+		target = slpc->min_freq;
+	if (target > hi)
+		target = hi;
+	rc = intel_guc_slpc_set_min_freq(slpc, target);
+	if (rc == 0)
+		xg_slpc_min_mhz = (int)target;
+	if (pdev)
+		pci_dev_put(pdev);
+	return (rc);
+}
+
+int
+xg_i915_slpc_diag(char *buf, unsigned long cap)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev = NULL;
+	struct intel_gt *gt;
+	struct intel_guc_slpc *slpc;
+	u32 act = 0;
+
+	if (!buf || cap < 2)
+		return (-EINVAL);
+	if ((i915 = xg_i915_find(&pdev)) == NULL) {
+		snprintf(buf, cap, "waitboost=%d no_i915", xg_slpc_waitboost);
+		return (-ENODEV);
+	}
+	gt = to_gt(i915);
+	slpc = &gt->uc.guc.slpc;
+	if (intel_wakeref_is_active(&gt->wakeref))
+		act = intel_rps_read_actual_frequency_fw(&gt->rps);
+	snprintf(buf, cap,
+	    "waitboost=%d boosts=%u waiters=%d min_soft=%u max_soft=%u boost_mhz=%u rp0=%u rpe=%u min=%u act_mhz=%u",
+	    xg_slpc_waitboost, slpc->num_boosts, atomic_read(&slpc->num_waiters),
+	    slpc->min_freq_softlimit, slpc->max_freq_softlimit, slpc->boost_freq,
+	    slpc->rp0_freq, slpc->rp1_freq, slpc->min_freq, act);
+	if (pdev)
+		pci_dev_put(pdev);
+	return (0);
 }

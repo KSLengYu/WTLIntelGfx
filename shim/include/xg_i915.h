@@ -57,6 +57,15 @@ int xg_i915_pm_resume(void);
 int xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size);
 void xg_i915_display_s3_suspend(void);
 int xg_i915_display_s3_resume(void);
+/* Runtime dynamic MUX helpers (xkpi/src/i915/xg_display_s3.c) */
+int xg_i915_display_mux_status(void);
+int xg_i915_display_mux_teardown(void);
+int xg_i915_display_mux_bringup(void);
+/* GuC SLPC waitboost toggle & read-only telemetry */
+extern int xg_slpc_waitboost;
+extern int xg_slpc_min_mhz;
+int xg_i915_slpc_set_min_freq(int mhz);
+int xg_i915_slpc_diag(char *buf, unsigned long cap);
 
 #ifdef __cplusplus
 }

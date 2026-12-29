@@ -452,6 +452,7 @@ static bool xifbBlSetRaw(uint32_t v)
     return true;
 }
 static void xifbBlPublish(uint32_t v);   // the display's own record of the level (below, with the handler)
+static void xifbUnblankIfNeeded(const char *why, uint32_t v);
 static bool xifbBlSet(uint32_t v)
 {
     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
@@ -467,6 +468,7 @@ static int xifb_brightness_sysctl SYSCTL_HANDLER_ARGS
     const int e = sysctl_handle_int(oidp, &v, 0, req);
     if (e || !req->newptr) return e;
     if (v < 0 || v > 1000) return EINVAL;
+    if (v > 0) xifbUnblankIfNeeded("sysctl brightness", (uint32_t)v);
     return xifbBlSet((uint32_t)v * XIFB_BL_MAX / 1000) ? 0 : ENXIO;
 }
 SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, xifb_brightness_sysctl, "I",
@@ -500,8 +502,10 @@ class XeGfxIntelFramebuffer;
 static XeGfxIntelFramebuffer *gXifbMain = nullptr;
 static int gCurScale = 1;
 static int gPanelBlank = 0;
+static uint64_t gBlReconfigAt = 0;
 static int g10Bit = 1;
 static int gProMotion = 1;
+static int gProMotionIdleMs = 2500;
 static int gRrHw = 1;
 static int gVrrModes = 1;
 static int gCurSync = 2;
@@ -517,6 +521,8 @@ SYSCTL_INT(_debug, OID_AUTO, xeintelfb_10bit, CTLFLAG_RW | CTLFLAG_ANYBODY | CTL
            "1 = expose 30-bit (10 bpc) display pixel format; 0 = 24-bit only");
 SYSCTL_INT(_debug, OID_AUTO, xeintelfb_promotion, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gProMotion, 0,
            "1 = adaptive 60-165 Hz ProMotion when a 165 Hz/ProMotion mode is active; 0 = locked max Hz");
+SYSCTL_INT(_debug, OID_AUTO, xeintelfb_idle_ms, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gProMotionIdleMs, 0,
+           "ProMotion idle hold before 60 Hz drop (ms, default 2500)");
 SYSCTL_INT(_debug, OID_AUTO, xeintelfb_rr_hw, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gRrHw, 0,
            "1 = hardware Pipe A LRR timing switch (TRANS_VTOTAL_A); 0 = software VBL period fallback");
 SYSCTL_INT(_debug, OID_AUTO, xeintelfb_vrr_modes, CTLFLAG_RD | CTLFLAG_LOCKED, &gVrrModes, 0,
@@ -527,6 +533,18 @@ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_hw_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLA
             0, 0, xifb_hw_hz_sysctl, "I", "live measured Pipe A frame counter rate * 100 (e.g. 16500 = 165.00 Hz)");
 SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cur_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             0, 0, xifb_cur_info_sysctl, "A", "hardware cursor diagnostics (slots, ok, declined, max size)");
+static int xifb_mux_park_sysctl SYSCTL_HANDLER_ARGS;
+static int gMuxParked = 0;
+static bool xifbMuxArmed(void) {
+    static int armed = -1;
+    if (armed < 0) {
+        char v[16] = {};
+        armed = (PE_parse_boot_argn("xegfxmux", v, sizeof(v)) && strcmp(v, "arm") == 0) ? 1 : 0;
+    }
+    return armed == 1;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_mux_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+            xifb_mux_park_sysctl, "I", "0=online, 1=park+offline(fireConnect), 2=park-only fallback (requires xegfxmux=arm)");
 
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
@@ -537,6 +555,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     IONotifier *fPmNote = nullptr;
     thread_call_t fWakeCall = nullptr;
     volatile bool fInSystemSleep = false;
+    volatile bool fMuxParked = false;
+    volatile bool fMuxOffline = false;
+    int fMuxSavedBl = -1;
     int fWakeBlLevel = -1;
     IODisplayModeID fBootMode = 0, fCurMode = 0;
     IOIndex fBootDepth = 0, fCurDepth = 0;
@@ -548,6 +569,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     IOLock *fRrLock = nullptr;
     uint32_t fLastSurf = 0; volatile uint64_t fLastActivityAbs = 0;
     uint64_t fIdleThreshAbs = 0, fHwSwitchAtSyn = 0;
+    uint64_t fHzWinAbs = 0; uint32_t fHzWinCnt = 0; volatile int fLiveHz100 = 0;
     uint32_t fEdidT[13] = {};
     XifbMode fExtraModes[32] = {}; uint32_t fExtraCount = 0;
     IODetailedTimingInformationV2 fDT[24] = {}; uint32_t fDTCount = 0;
@@ -779,7 +801,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         fCurDdb = true;
     }
     void curRegs(SInt32 x, SInt32 y, bool on) {
-        if (fPanelBlank || fInSystemSleep) on = false;
+        if (fPanelBlank || fInSystemSleep || fMuxParked) on = false;
         if (fHiDpiOn && fCurW && fCurH && (fCurW != fNativeW || fCurH != fNativeH)) {
             const int64_t xn = (int64_t)x * (int64_t)fNativeW;
             const int64_t yn = (int64_t)y * (int64_t)fNativeH;
@@ -974,8 +996,57 @@ public:
                 tag, vid, cmd, rd(0x46000), rd(0x45404), rd(0x70008), rd(0x6000c),
                 rd(XIFB_P1_CTL), rd(XIFB_P1_SURF), rd(0x70000), rd(0xc7200));
     }
+    void setMuxParkMode(int mode) {
+        const bool wantParked = (mode != 0);
+        const bool wantOffline = (mode == 1);
+        const bool offlineChanged = (wantOffline != fMuxOffline);
+        if (wantParked && !fMuxParked) {
+            const int curBl = xifbBlGet();
+            if (curBl > 0) fMuxSavedBl = curBl;
+            fMuxParked = true;
+            if (fCurLock && fR) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                wr(XIFB_CUR_CTL, 0);
+                wr(XIFB_CUR_BASE, curBase());
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+        } else if (!wantParked && fMuxParked) {
+            if (fR && pciMmioAccessible()) {
+                fVblCount = rd(0x70040);
+                fVblLastAbs = mach_absolute_time();
+                fLastSurf = rd(XIFB_P1_SURF);
+                fLastActivityAbs = fVblLastAbs;
+                fHwVtot = fBootVtot;
+                fMsaaIgnoreReady = false;
+                if (fCurReady && fCurDdb &&
+                    (rd(XIFB_CUR_BUF) != 0x07ff07e0u || !(rd(XIFB_CUR_WM0) & 0x80000000u))) {
+                    fCurDdb = false;
+                    curDdb();
+                }
+            }
+            fMuxParked = false;
+            if (fCurReady && fCurDdb && fCurLock && !fPanelBlank && fR && pciMmioAccessible()) {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                curCommitLocked();
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            if (gAuxMode == 1 && fR && pciMmioAccessible()) {
+                uint8_t oui[9] = { 0x00, 0xaa, 0x01, 0, 0, 0, 0, 0, 0 };
+                (void)xifbDpcd(true, 0x300, oui, 9);
+                IOSleep(10);
+                xifbEnableMsaaIgnoreOnce();
+            }
+            const int sv = (fMuxSavedBl > 0) ? fMuxSavedBl : xifbBlGet();
+            if (sv > 0 && !fPanelBlank) (void)xifbBlSetRaw((uint32_t)sv);
+        }
+        fMuxOffline = wantOffline;
+        gMuxParked = mode;
+        if (offlineChanged) scheduleConnectInterrupt();
+        XIFBLOG("mux-park: mode=%d (parked=%d offline=%d fireConnect=%d)",
+                mode, fMuxParked ? 1 : 0, fMuxOffline ? 1 : 0, offlineChanged ? 1 : 0);
+    }
     void setPanelBlank(bool blank) {
-        if (!fR) return;
+        if (!fR || fMuxParked) return;
         if (fAllowSleep && !pciMmioAccessible()) {
             XIFBLOG("setPanelBlank(%d) skipped: PCI MMIO unavailable", (int)blank);
             fPanelBlank = blank; gPanelBlank = blank ? 1 : 0;
@@ -1147,7 +1218,7 @@ public:
             else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
             if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr)) { gVrrModes = 0; gProMotion = 0; }
         }
-        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
+        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_mux_park); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_idle_ms); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
         if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
         if (fR && !xifbBlOff()) {   // <backlight>
             gBlRegs = fR;
@@ -1263,12 +1334,22 @@ public:
             thread_call_free(fWakeCall);
             fWakeCall = nullptr;
         }
+        if (fConnectCall) {
+            thread_call_cancel(fConnectCall);
+            thread_call_free(fConnectCall);
+            fConnectCall = nullptr;
+        }
         IONDRVFramebuffer::stop(provider);
     }
     static void wakeRestoreThunk(thread_call_param_t me, thread_call_param_t) {
         ((XeGfxIntelFramebuffer *)me)->wakeRestoreWork();
     }
     void wakeRestoreWork() {
+        if (fMuxParked) {
+            fInSystemSleep = false;
+            XIFBLOG("s3-wake: skipped (mux parked)");
+            return;
+        }
         int lvl = -1;
         if (pciMmioAccessible() && (rd(0x70008) & 0x80000000u)) {
             if (fCurReady && fCurDdb &&
@@ -1283,9 +1364,11 @@ public:
                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
             }
             if (gAuxMode == 1) {
-                uint8_t oui[3] = { 0x00, 0xaa, 0x01 };
-                (void)xifbDpcd(true, 0x300, oui, 3);
+                uint8_t oui[9] = { 0x00, 0xaa, 0x01, 0, 0, 0, 0, 0, 0 };
+                (void)xifbDpcd(true, 0x300, oui, 9);
                 IOSleep(30);
+                fMsaaIgnoreReady = false;
+                xifbEnableMsaaIgnoreOnce();
                 lvl = fWakeBlLevel >= 0 ? fWakeBlLevel : (gAuxLevel >= 0 ? gAuxLevel : 512);
                 (void)xifbBlSetRaw((uint32_t)lvl);
             }
@@ -1343,6 +1426,35 @@ public:
     volatile bool fVblEnabled = false, fVblStop = false; thread_call_t fVblCall = nullptr;
     uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0;
     uint64_t fVblFired = 0, fVblSynthetic = 0; int fVblToken = 0;
+    IOFBInterruptProc fConnectProc = nullptr;
+    OSObject *fConnectTarget = nullptr;
+    void *fConnectRef = nullptr;
+    volatile bool fConnectEnabled = false;
+    thread_call_t fConnectCall = nullptr;
+    int fConnectToken = 0;
+    static void connectThunk(thread_call_param_t me, thread_call_param_t) {
+        ((XeGfxIntelFramebuffer *)me)->fireConnectWork();
+    }
+    void fireConnectWork() {
+        IOFBInterruptProc p = fConnectProc;
+        OSObject *t = fConnectTarget;
+        void *r = fConnectRef;
+        const bool en = fConnectEnabled;
+        if (p && en) {
+            XIFBLOG("mux-connect: firing kIOFBConnectInterruptType (offline=%d)", fMuxOffline ? 1 : 0);
+            p(t, r);
+        } else {
+            XIFBLOG("mux-connect: skipped (proc=%d enabled=%d offline=%d)", p ? 1 : 0, en ? 1 : 0, fMuxOffline ? 1 : 0);
+        }
+    }
+    void scheduleConnectInterrupt() {
+        if (!fConnectCall) fConnectCall = thread_call_allocate(connectThunk, this);
+        if (fConnectCall) {
+            uint64_t dl = 0;
+            clock_interval_to_deadline(10, kMillisecondScale, &dl);
+            thread_call_enter_delayed(fConnectCall, dl);
+        }
+    }
     static void vblThunk(thread_call_param_t me, thread_call_param_t) { ((XeGfxIntelFramebuffer *)me)->vblTick(); }
     void xifbSetVblPeriod(uint32_t hz16) {
         if (!hz16) return;
@@ -1375,12 +1487,23 @@ public:
         fHwVtot = fBootVtot;
         XIFBLOG("LRR: reverted Pipe A timings to boot GOP VTot=%u (%s)", fBootVtot, why);
     }
-    void xifbApplyHardwareVTotal(uint16_t vtot) {
-        if (!gRrHw || !fR || !fBootVtot || fPanelBlank || !vtot) return;
+    bool xifbApplyHardwareVTotal(uint16_t vtot, bool allowSpin = true) {
+        if (!gRrHw || !fR || !fBootVtot || fPanelBlank || !vtot) return false;
         if (fRrLock) IOLockLock(fRrLock);
-        if (vtot == fHwVtot || !gRrHw || fPanelBlank) { if (fRrLock) IOLockUnlock(fRrLock); return; }
+        if (!gRrHw || fPanelBlank) { if (fRrLock) IOLockUnlock(fRrLock); return false; }
+        if (vtot == fHwVtot) { if (fRrLock) IOLockUnlock(fRrLock); return true; }
         xifbEnableMsaaIgnoreOnce();
         const uint32_t va = fNativeH ? fNativeH : 1600u;
+        if (!allowSpin) {
+            const uint32_t dsl = rd(0x70000) & 0x1fffu;
+            if (dsl < 32u || dsl + 80u >= va) { if (fRrLock) IOLockUnlock(fRrLock); return false; }
+        } else {
+            for (int i = 0; i < 600; i++) {
+                const uint32_t dsl = rd(0x70000) & 0x1fffu;
+                if (dsl >= 32u && dsl + 80u < va) break;
+                IODelay(10);
+            }
+        }
         const uint32_t vsw = (fHasEdidT && fEdidT[8] > fEdidT[7]) ? (fEdidT[8] - fEdidT[7]) : 8u;
         const uint32_t vbp = (fHasEdidT && fEdidT[9] > fEdidT[8]) ? (fEdidT[9] - fEdidT[8]) : 16u;
         const uint32_t rVtot = (vtot == fBootVtot && fBootVTotalReg) ? fBootVTotalReg : (((uint32_t)(vtot - 1u) << 16) | (va - 1u));
@@ -1388,11 +1511,6 @@ public:
         const uint32_t rVsyn = (vtot == fBootVtot && fBootVSyncReg)  ? fBootVSyncReg  : (((uint32_t)(vtot - 1u - vbp) << 16) | (uint32_t)(vtot - 1u - vbp - vsw));
         const uint32_t vrrVal = (uint32_t)(vtot - 1u);
         const uint32_t curVmax = rd(0x60424) & 0xffffu;
-        for (int i = 0; i < 600; i++) {
-            const uint32_t dsl = rd(0x70000) & 0x1fffu;
-            if (dsl >= 32u && dsl + 80u < va) break;
-            IODelay(10);
-        }
         wr(0x60014, rVsyn); wr(0x60010, rVblk); wr(0x6000c, rVtot);
         if (rd(0x60420) & 0x80000000u) {
             if (vrrVal >= curVmax) {
@@ -1406,6 +1524,16 @@ public:
         fHwVtot = vtot;
         fHwSwitchAtSyn = fVblSynthetic;
         if (fRrLock) IOLockUnlock(fRrLock);
+        return true;
+    }
+    int fastHwHz100() {
+        if (fMuxParked || fInSystemSleep || fPanelBlank || !fR) return 0;
+        const int live = fLiveHz100;
+        if (live > 0 && fVblPeriodAbs > 0 && (mach_absolute_time() - fVblLastAbs) < 4 * fVblPeriodAbs)
+            return live;
+        if (fHwVtot && fBootVtot && fHz16)
+            return (int)(((uint64_t)((fHz16 * 100ull) >> 16) * fBootVtot) / fHwVtot);
+        return 0;
     }
     int measureHwHz100() {
         if (!fR) return 0;
@@ -1421,7 +1549,7 @@ public:
     }
     void vblTick() {
         if (fVblStop) return;
-        if (fInSystemSleep) {
+        if (fInSystemSleep || fMuxParked) {
             uint64_t dl = 0;
             clock_interval_to_deadline(50, kMillisecondScale, &dl);
             thread_call_enter_delayed(fVblCall, dl);
@@ -1431,7 +1559,27 @@ public:
         const uint32_t c = rd(0x70040);
         const uint32_t prevVbl = fVblCount;
         bool fire = false;
-        if (c != fVblCount) { fVblCount = c; fVblLastAbs = now; fVblDsl = rd(0x70000) & 0x1fffu; fire = true; }
+        if (c != fVblCount) {
+            const uint32_t dsl = rd(0x70000) & 0x1fffu;
+            const uint32_t va = fNativeH ? fNativeH : 1600u;
+            const uint32_t vt = fHwVtot ? fHwVtot : (fBootVtot ? fBootVtot : 1632u);
+            const uint32_t vblLines = (vt > va) ? (vt - va) : 32u;
+            const uint32_t linesPast = (dsl >= va) ? (dsl - va) : (vblLines + dsl);
+            uint64_t offAbs = (vt > 0 && fVblPeriodAbs > 0) ? ((uint64_t)linesPast * fVblPeriodAbs) / vt : 0ull;
+            if (offAbs > (fVblPeriodAbs >> 1)) offAbs = 0ull;
+            uint64_t trueVblAbs = (now > offAbs) ? (now - offAbs) : now;
+            if (trueVblAbs < fVblLastAbs) trueVblAbs = now;
+            if (!fHzWinAbs) { fHzWinAbs = trueVblAbs; fHzWinCnt = c; }
+            else {
+                const uint32_t df = (uint32_t)(c - fHzWinCnt);
+                if (df >= 16u && trueVblAbs > fHzWinAbs) {
+                    uint64_t ns = 0; absolutetime_to_nanoseconds(trueVblAbs - fHzWinAbs, &ns);
+                    if (ns > 0) fLiveHz100 = (int)((uint64_t)df * 100000000000ull / ns);
+                    fHzWinAbs = trueVblAbs; fHzWinCnt = c;
+                }
+            }
+            fVblCount = c; fVblLastAbs = trueVblAbs; fVblDsl = dsl; fire = true;
+        }
         else if (now - fVblLastAbs > 2 * fVblPeriodAbs) { fVblLastAbs = now; fire = true; fVblSynthetic++; }
         if (gRrHw && fHwVtot != fBootVtot && fVblSynthetic >= fHwSwitchAtSyn + 3) {
             if (fRrLock) IOLockLock(fRrLock);
@@ -1443,14 +1591,15 @@ public:
             const uint32_t surf = rd(XIFB_P1_SURF);
             if (surf != fLastSurf) { fLastSurf = surf; fLastActivityAbs = now; }
             if (gRrHw && fCurVblankExt != 0 && fBootVtot) {
+                const int idleMs = gProMotionIdleMs < 200 ? 200 : (gProMotionIdleMs > 30000 ? 30000 : gProMotionIdleMs);
+                nanoseconds_to_absolutetime((uint64_t)idleMs * 1000000ull, &fIdleThreshAbs);
                 const bool wantIdle = gProMotion && (now > fLastActivityAbs) && ((now - fLastActivityAbs) >= fIdleThreshAbs);
                 const uint16_t wantVtot = wantIdle ? 4488u : fBootVtot;
-                if (wantVtot != fHwVtot) {
-                    xifbApplyHardwareVTotal(wantVtot);
+                if (wantVtot != fHwVtot && xifbApplyHardwareVTotal(wantVtot, false)) {
                     xifbSetVblPeriod(wantVtot == fBootVtot ? fCurHz16 : (60u << 16));
                 }
             } else if (gRrHw && fCurVtot && fCurVtot != fHwVtot) {
-                xifbApplyHardwareVTotal(fCurVtot);
+                (void)xifbApplyHardwareVTotal(fCurVtot, false);
             }
         }
         if (fCurReady && fCurDdb && fCurLock && !fPanelBlank && gCurSync != 0) {
@@ -1478,6 +1627,15 @@ public:
     }
 public:
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
+        if (type == kIOFBConnectInterruptType && xifbMuxArmed()) {
+            fConnectProc = proc;
+            fConnectTarget = target;
+            fConnectRef = ref;
+            fConnectEnabled = true;
+            if (iref) *iref = &fConnectToken;
+            XIFBLOG("mux-connect: registered kIOFBConnectInterruptType handler");
+            return kIOReturnSuccess;
+        }
         int off = 0;
         if (type != kIOFBVBLInterruptType || !fR || !fHz16 || PE_parse_boot_argn("-xeintelfbnovbl", &off, sizeof off))
             return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
@@ -1489,8 +1647,8 @@ public:
         const uint32_t initHz = fCurHz16 ? fCurHz16 : fHz16;
         const uint64_t periodNs = (65536ull * 1000000000ull) / initHz;
         nanoseconds_to_absolutetime(periodNs, &fVblPeriodAbs);
-        nanoseconds_to_absolutetime(250000, &fVblPollAbs);
-        nanoseconds_to_absolutetime(1000000, &fVblEarlyAbs);
+        nanoseconds_to_absolutetime(100000, &fVblPollAbs);
+        nanoseconds_to_absolutetime(350000, &fVblEarlyAbs);
         fVblProc = proc; fVblTarget = target; fVblRef = ref; fVblEnabled = true; fVblStop = false;
         fVblCount = rd(0x70040); fVblLastAbs = mach_absolute_time();
         thread_call_enter_delayed(fVblCall, fVblLastAbs + fVblPollAbs);
@@ -1499,6 +1657,13 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(void *iref) override {
+        if (iref == &fConnectToken) {
+            fConnectEnabled = false;
+            fConnectProc = nullptr;
+            fConnectTarget = nullptr;
+            fConnectRef = nullptr;
+            return kIOReturnSuccess;
+        }
         if (iref != &fVblToken) return IONDRVFramebuffer::unregisterInterrupt(iref);
         fVblStop = true; fVblEnabled = false;   // a tick already running sees fVblStop first and does not re-arm
         if (fVblCall) thread_call_cancel(fVblCall);
@@ -1507,18 +1672,34 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *iref, UInt32 state) override {
+        if (iref == &fConnectToken) {
+            fConnectEnabled = (state != kDisabledInterruptState);
+            return kIOReturnSuccess;
+        }
         if (iref != &fVblToken) return IONDRVFramebuffer::setInterruptState(iref, state);
         fVblEnabled = state != kDisabledInterruptState;
         return kIOReturnSuccess;
     }
-    bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
+    bool hasDDCConnect(IOIndex ci) override {
+        if (fMuxOffline) return false;
+        return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci);
+    }
     IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
+        if (fMuxOffline) return kIOReturnUnsupported;
         if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
         if (!data || !len || block < 1 || (int)(block * 128) > fEdidLen) return kIOReturnUnsupported;
         IOByteCount n = *len < 128 ? *len : 128; bcopy(fEdid + (block - 1) * 128, data, n); *len = n;
         return kIOReturnSuccess;
     }
     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
+        if (fMuxOffline) {
+            if (attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
+            if (attr == kConnectionSupportsAppleSense || attr == kConnectionSupportsLLDDCSense) return kIOReturnUnsupported;
+            if ((attr == kConnectionEnable || attr == kConnectionCheckEnable) && value) {
+                *value = 0;
+                return kIOReturnSuccess;
+            }
+        }
         if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
         if (fHiDpiOn && value) {
             if (attr == kConnectionColorModesSupported || attr == kConnectionColorMode) {
@@ -1569,6 +1750,7 @@ public:
     }
     // <backlight> and a TFT panel, the other half of AppleBacklightDisplay's probe
     IOReturn getAppleSense(IOIndex ci, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
+        if (fMuxOffline) return kIOReturnNotAttached;
         if (xifbBlGet() < 0) return IONDRVFramebuffer::getAppleSense(ci, senseType, primary, extended, displayType);
         if (senseType) *senseType = 0;
         if (primary) *primary = 0;
@@ -1646,6 +1828,7 @@ public:
         fCurMode = mode; fCurDepth = depth; fCurW = w; fCurH = h;
         fCurHz16 = hz16; fCurVtot = vtot; fCurVblankExt = vblankExt;
         fLastActivityAbs = mach_absolute_time();
+        clock_get_uptime(&gBlReconfigAt);
         xifbSetVblPeriod(hz16);
         if (fPanelBlank) setPanelBlank(false);
         xifbApplyHardwareVTotal(vtot);
@@ -1722,6 +1905,10 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID displayMode, IOOptionBits *flags) override {
+        if (fMuxOffline) {
+            if (flags) *flags = 0;
+            return kIOReturnSuccess;
+        }
         if (!fHiDpiOn || displayMode == fBootMode) {
             IOReturn r = IONDRVFramebuffer::connectFlags(connectIndex, displayMode, flags);
             if (r == kIOReturnSuccess && flags && fHiDpiOn)
@@ -1833,9 +2020,29 @@ static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
     if (gXifbMain) gXifbMain->setPanelBlank(v != 0);
     return 0;
 }
+static void xifbUnblankIfNeeded(const char *why, uint32_t v)
+{
+    if (v > 0 && gPanelBlank && gXifbMain) {
+        gXifbMain->setPanelBlank(false);
+        XIFBLOG("backlight: %s = %u -> panel woken", why, (unsigned)v);
+    }
+}
+static int xifb_mux_park_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gMuxParked;
+    const int e = sysctl_handle_int(oidp, &v, 0, req);
+    if (e || !req->newptr) return e;
+    if (!xifbMuxArmed()) {
+        XIFBLOG("mux-park=%d refused (boot with xegfxmux=arm)", v);
+        return EPERM;
+    }
+    if (v < 0 || v > 2) return EINVAL;
+    if (gXifbMain) gXifbMain->setMuxParkMode(v);
+    return 0;
+}
 static int xifb_hw_hz_sysctl SYSCTL_HANDLER_ARGS
 {
-    int v = gXifbMain ? gXifbMain->measureHwHz100() : 0;
+    int v = gXifbMain ? gXifbMain->fastHwHz100() : 0;
     return sysctl_handle_int(oidp, &v, 0, req);
 }
 static int xifb_cur_info_sysctl SYSCTL_HANDLER_ARGS
@@ -1878,12 +2085,26 @@ static void xifbBlPublish(uint32_t v)
         const SInt32 pv = (SInt32)((uint64_t)v * pmax / XIFB_BL_MAX);
         IODisplay::setParameter(d, gIODisplayBrightnessKey, bv);
         IODisplay::setParameter(d, gIODisplayBrightnessProbeKey, pv);
+        const OSSymbol *linKeys[] = {
+            gIODisplayLinearBrightnessKey,
+            gIODisplayUsableLinearBrightnessKey,
+            gIODisplayLinearBrightnessProbeKey,
+        };
+        for (const OSSymbol *lk : linKeys) {
+            if (lk && d->getObject(lk)) {
+                const uint32_t lmax = xifbParamMax(d, lk, XIFB_BL_LMAX);
+                const SInt32 lv = (SInt32)((uint64_t)v * lmax / XIFB_BL_MAX);
+                IODisplay::setParameter(d, lk, lv);
+            }
+        }
     }
     OSSafeReleaseNULL(o);
 }
 class XeGfxBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(XeGfxBacklight)
     IODisplay *fDisplay = nullptr;
+    bool fIsBacklightDisplay = false;
+    uint64_t fZeroAt = 0;
 public:
     IOService *probe(IOService *provider, SInt32 *score) override {
         return xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
@@ -1903,7 +2124,9 @@ public:
         static unsigned seen; if (seen++ < 8) XIFBLOG("backlight: offered display %s (%s) on framebuffer %s (%s), handler under %s",
             display ? display->getName() : "?", display ? display->getMetaClass()->getClassName() : "?", dfb ? dfb->getName() : "?",
             dfb ? dfb->getMetaClass()->getClassName() : "?", getProvider() ? getProvider()->getName() : "?");
-        if (!c || (!OSDynamicCast(XeGfxIntelFramebuffer, dfb) && gAuxMode != 1)) return false;
+        if (!c) return false;
+        if (dfb && strcmp(dfb->getMetaClass()->getClassName(), "NVRMNVDAFramebuffer") == 0) return false;
+        if (!OSDynamicCast(XeGfxIntelFramebuffer, dfb) && (gMuxParked != 0 || gAuxMode != 1)) return false;
         static IODisplay *taken; if (taken == display) return false;
         taken = display;
         const int cur = xifbBlGet();
@@ -1929,11 +2152,17 @@ public:
         display->setProperty(gIODisplayParametersKey, params);
         params->release();
         fDisplay = display;
+        fIsBacklightDisplay = (display->metaCast("AppleBacklightDisplay") != nullptr);
+        clock_get_uptime(&gBlReconfigAt);
         gBlHandlerDisplay = display;
         XIFBLOG("backlight: brightness %d of %d on %s", cur, XIFB_BL_MAX, display->getName());
         return true;
     }
     bool doIntegerSet(OSDictionary *params, const OSSymbol *name, UInt32 value) override {
+        if (gMuxParked != 0) return true;
+        uint64_t now = 0; clock_get_uptime(&now);
+        uint64_t nsReconfig = 0;
+        if (gBlReconfigAt && now >= gBlReconfigAt) absolutetime_to_nanoseconds(now - gBlReconfigAt, &nsReconfig);
         uint32_t v; uint32_t logMax = XIFB_BL_MAX;
         if (name == gIODisplayBrightnessKey || name == gIODisplayBrightnessProbeKey) {
             // <auxbl> 0.10.7: at every login/WindowServer start CoreBrightness puts back ITS idea of the level, which here
@@ -1942,10 +2171,15 @@ public:
             // brightness-probe of the maximum right behind a "brightness" of the maximum is that same restore.
             const uint32_t pmax = xifbDisplayParamMax(fDisplay, name, XIFB_BL_MAX);
             logMax = pmax;
-            static uint64_t fullAt; uint64_t now; clock_get_uptime(&now); uint64_t ns; absolutetime_to_nanoseconds(now - fullAt, &ns);
+            static uint64_t fullAt; uint64_t ns = 0; if (fullAt && now >= fullAt) absolutetime_to_nanoseconds(now - fullAt, &ns);
             if (name == gIODisplayBrightnessKey) {
                 if (value >= pmax) fullAt = now;
                 if (value == 0) {
+                    fZeroAt = now;
+                    if (fIsBacklightDisplay && gBlReconfigAt && nsReconfig < 2500000000ull) {
+                        static unsigned q0; if (q0++ < 30) XIFBLOG("backlight: brightness = 0 during display reconfig ignored (level stays %d) [%u]", xifbBlGet(), q0);
+                        return true;
+                    }
                     if (gXifbMain) gXifbMain->setPanelBlank(true);
                     else xifbAuxSetZero();
                     XIFBLOG("backlight: brightness = 0: panel blanked");
@@ -1964,9 +2198,22 @@ public:
                 return true;
             }
             v = (uint32_t)((uint64_t)(value > pmax ? pmax : value) * XIFB_BL_MAX / pmax);
+            uint64_t nsZero = 0;
+            if (fZeroAt && now >= fZeroAt) absolutetime_to_nanoseconds(now - fZeroAt, &nsZero);
+            const int curBl = xifbBlGet();
+            if (fIsBacklightDisplay && v <= 16 && curBl > 32 &&
+                ((fZeroAt && nsZero < 500000000ull) || (gBlReconfigAt && nsReconfig < 2500000000ull))) {
+                xifbBlPublish((uint32_t)curBl);
+                static unsigned q3; if (q3++ < 30) XIFBLOG("backlight: brightness-probe = %u/%u during reconfig/zero-burst ignored (level stays %d) [%u]", (unsigned)value, pmax, curBl, q3);
+                return true;
+            }
         }
         else if (name == gIODisplayLinearBrightnessKey || name == gIODisplayUsableLinearBrightnessKey
                  || name == gIODisplayLinearBrightnessProbeKey) {
+            if (fIsBacklightDisplay) {
+                static unsigned li; if (li++ < 6) XIFBLOG("backlight: %s = %u ignored on AppleBacklightDisplay (level stays %d) [%u]", name->getCStringNoCopy(), (unsigned)value, xifbBlGet(), li);
+                return true;
+            }
             // 0.9.6 log: the slider arrives as brightness-probe (526, 0, 174, 610 ...) while CoreBrightness keeps writing
             // linear-brightness = 65536 (1000+ times), which put the panel back at 100% after every move. The linear keys
             // are accepted and left alone; brightness-probe and brightness (fades, display sleep) drive the PWM.
@@ -1978,18 +2225,30 @@ public:
             static UInt32 lastLin = 0xffffffffu; static unsigned l;
             if (value == lastLin || (lastLin == 0xffffffffu && value >= lmax)) {
                 lastLin = value;
+                if (gPanelBlank && value > 0 && value < lmax && gXifbMain) {
+                    gXifbMain->setPanelBlank(false);
+                    XIFBLOG("backlight: %s = %u (repeated while blanked) -> panel woken", name->getCStringNoCopy(), (unsigned)value);
+                }
                 if (l++ < 6 || l % 1000 == 0) XIFBLOG("backlight: %s = %u repeated, unchanged [%u]", name->getCStringNoCopy(), (unsigned)value, l);
                 return true;
             }
             lastLin = value;
             v = (uint32_t)((uint64_t)(value > lmax ? lmax : value) * XIFB_BL_MAX / lmax);
             static unsigned k; if (k++ < 80 || k % 200 == 0) XIFBLOG("backlight: %s = %u/%u (changed) -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, lmax, v, XIFB_BL_MAX, k);
+            if (v > 0 && gPanelBlank && gXifbMain) {
+                gXifbMain->setPanelBlank(false);
+                XIFBLOG("backlight: %s = %u -> panel woken", name->getCStringNoCopy(), (unsigned)v);
+            }
             return xifbBlSet(v);
         } else {
             static unsigned m; if (m++ < 40) XIFBLOG("backlight: not ours: %s = %u", name ? name->getCStringNoCopy() : "?", (unsigned)value);
             return false;
         }
         static unsigned n; if (n++ < 40 || n % 200 == 0) XIFBLOG("backlight: %s = %u/%u -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, logMax, v, XIFB_BL_MAX, n);
+        if (v > 0 && gPanelBlank && gXifbMain) {
+            gXifbMain->setPanelBlank(false);
+            XIFBLOG("backlight: %s = %u -> panel woken", name->getCStringNoCopy(), (unsigned)v);
+        }
         return xifbBlSet(v);
     }
     bool doDataSet(const OSSymbol *name, OSData *value) override { return false; }

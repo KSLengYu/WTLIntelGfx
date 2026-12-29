@@ -85,6 +85,11 @@ int xg_i915_extdp_probe(const xg_u8 *vbt, xg_u32 vbt_len, struct xg_extdp_probe_
 int xg_i915_extdp_map_ggtt(const xg_u64 *phys_pages, xg_u32 npages, xg_u32 *ggtt_out);
 int xg_i915_extdp_restore_ggtt(const xg_u64 *phys_pages, xg_u32 npages);
 void xg_i915_extdp_unmap_ggtt(void);
+#define XG_XEFLIP_SLOT_BYTES	0x02800000u	/* 40 MiB per slot (matches XF_SLOT_STRIDE) */
+#define XG_XEFLIP_SLOT_COUNT	8u		/* 4 Pipe A + 4 Pipe C */
+int xg_i915_xeflip_reserve_ggtt(xg_u32 slot_bytes, xg_u32 count, xg_u32 *bases_out);
+void xg_i915_xeflip_restore_ggtt(void);
+void xg_i915_xeflip_free_ggtt(void);
 void xg_i915_extdp_set_opts(const struct xg_extdp_opts *opt);
 int xg_i915_extdp_enable(int tc_override, xg_u32 surf_ggtt, xg_u32 capacity, int opt_mode_idx);
 void xg_i915_extdp_disable(void);

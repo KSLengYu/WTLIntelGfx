@@ -1133,6 +1133,83 @@ static int xegfx_auto_confirm_sysctl(struct sysctl_oid *, void *, int, struct sy
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_auto_confirm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_auto_confirm_sysctl, "I", "write 1 to clear the xegfx=1 NVRAM crash-loop boot guard");
 
+static bool
+xg_mux_armed(void)
+{
+	static int armed = -1;
+
+	if (armed < 0) {
+		char v[16] = {};
+		armed = (PE_parse_boot_argn("xegfxmux", v, sizeof(v)) && strcmp(v, "arm") == 0) ? 1 : 0;
+	}
+	return armed == 1;
+}
+static int gMuxLastErr = 0;
+static int
+xegfx_mux_status_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_i915_display_mux_status();
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+static int
+xegfx_mux_op_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = gMuxLastErr;
+	int err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (!xg_mux_armed()) {
+		IOLog("XeGfx: xegfx_mux_op=%d refused (boot with xegfxmux=arm)\n", v);
+		return EPERM;
+	}
+	int rc;
+	if (v == 1)
+		rc = xg_i915_display_mux_teardown();
+	else if (v == 2)
+		rc = xg_i915_display_mux_bringup();
+	else
+		return EINVAL;
+	gMuxLastErr = rc;
+	IOLog("XeGfx: xegfx_mux_op=%d -> %d (status=0x%x)\n", v, rc, xg_i915_display_mux_status());
+	return rc == 0 ? 0 : EIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_mux_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_mux_status_sysctl, "I", "Display 14 MUX status bitmask (0x1 valid, 0x2 pipe, 0x4 ddi, 0x8 pp, 0x10 tcon, 0x20 parked)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_mux_op, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_mux_op_sysctl, "I", "write 1=teardown 2=bringup (requires xegfxmux=arm); read returns last result");
+static int
+xegfx_slpc_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+
+	if (gStage < 7 || gRunning != 0 || gAutoBootActive != 0) {
+		snprintf(b, sizeof(b), "waitboost=%d stage=%d (not_ready)", xg_slpc_waitboost, gStage);
+		return SYSCTL_OUT(req, b, strlen(b) + 1);
+	}
+	xg_i915_slpc_diag(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+static int
+xegfx_min_mhz_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_slpc_min_mhz;
+	int err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (gStage < 7 || gRunning != 0 || gAutoBootActive != 0)
+		return EAGAIN;
+	int rc = xg_i915_slpc_set_min_freq(v);
+	return rc == 0 ? 0 : (rc == -ENODEV || rc == -ENXIO ? EAGAIN : EINVAL);
+}
+SYSCTL_INT(_debug, OID_AUTO, xegfx_waitboost, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_slpc_waitboost, 0,
+    "1 = GuC SLPC waitboost on active fence waits; 0 = unstarted requests only");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_min_mhz_sysctl, "I", "GuC SLPC min GT frequency MHz (0 = default RPe)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_slpc_sysctl, "A", "GuC SLPC waitboost and GT frequency telemetry");
+
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
@@ -1140,6 +1217,11 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
 	&sysctl__debug_xegfx_auto_confirm,
+	&sysctl__debug_xegfx_mux_status,
+	&sysctl__debug_xegfx_mux_op,
+	&sysctl__debug_xegfx_waitboost,
+	&sysctl__debug_xegfx_min_mhz,
+	&sysctl__debug_xegfx_slpc,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

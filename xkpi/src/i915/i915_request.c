@@ -2069,7 +2069,9 @@ long i915_request_wait_timeout(struct i915_request *rq,
 	 * but at a cost of spending more power processing the workload
 	 * (bad for battery).
 	 */
-	if (flags & I915_WAIT_PRIORITY && !i915_request_started(rq))
+	extern int xg_slpc_waitboost;
+	if ((flags & I915_WAIT_PRIORITY) &&
+	    (xg_slpc_waitboost ? !i915_request_completed(rq) : !i915_request_started(rq)))
 		intel_rps_boost(rq);
 
 	wait.tsk = current;

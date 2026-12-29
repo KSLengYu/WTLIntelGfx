@@ -49,9 +49,10 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; int8_t _hostState;   // the surface's own pages imported (Intel/AMD); -1 refused
   BOOL _hostImg;   // the image itself lives in those pages: no copies in or out
+  BOOL _hostMultiUse;   // multi-plane zero-copy IOSurface: hold IOSurfaceIncrementUseCount while in NVMTLResSet
   BOOL _hostShadow; size_t _hostRow, _hostOff;
   nvk_image _hostLin;
-  BOOL _wantTile4, _gpuOnlyTile4, _wsScanout;
+  BOOL _wantTile4, _gpuOnlyTile4, _wsScanout, _wsCapture;
   uint8_t _snapDirty; int32_t _snapDx0, _snapDy0, _snapDx1, _snapDy1;
   BOOL _stex;
   uint64_t _resid;
@@ -127,6 +128,8 @@ extern id gNVMTLMainDevice;
   NSMutableSet *_resources;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+  void *_surfInDone[32];
+  uint8_t _surfInDoneCount;
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;
@@ -152,6 +155,7 @@ extern id gNVMTLMainDevice;
 - (void)nvmtlSubmitWithEvents;
 - (BOOL)nvmtlAdvancePart;
 - (void)nvmtlReleaseCapacity;
+- (void)nvmtlReleaseWsSwap;
 - (void)nvmtlRecordEncodingError:(NSError *)error;
 - (void)nvmtlFinishCallbacks;
 @end
@@ -224,6 +228,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   uint64_t _selfTexMask; BOOL _selfTexHi; BOOL _snapBarrierPending;
   uint64_t _selfFblMask; BOOL _selfFblHi;
   NVMTLTexture *_ftex0;
+  float _blendColor[4]; float _bias[3]; BOOL _hasBias, _polyLines;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 - (BOOL)nvmtlEnsureSnapCurrentForDraw;
@@ -273,7 +278,12 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; BOOL _wsDisplaySwap; BOOL _wsOffscreenWait; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; BOOL _wsDisplaySwap; BOOL _wsOffscreenWait; BOOL _wsSwapHeld; BOOL _wsScaledHeld; BOOL _wsScaledSameFrame; uint32_t _wsScaledSrcSid; uint32_t _wsScaledCompSid; }
+- (void)nvmtlWaitExecutionDone:(uint64_t)timeoutMs;
+- (void)nvmtlReleaseWsScaled;
+- (void)nvmtlMaybeAutoSplitPart;
+- (void)nvmtlMaybeAutoSplitPartLarge:(BOOL)large;
+@end
 @interface NVMTLTexture () { @public nvk_image _stTwin; nvk_image _stTwinR8; void *_stTwinA8Set; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
@@ -294,6 +304,7 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 @interface NVMTLIndirectCommandBuffer () { @public MTLResourceOptions _opts; } @end
 @interface NVMTLBuffer () { @public uint32_t _purge; } @end
 @interface NVMTLBuffer () { @public BOOL _hostGone, _hostRO; } @end
+BOOL nvmtl_buffer_is_host_ro(NVMTLBuffer *b);
 @interface NVMTLBuffer () { @public uint64_t _hostAlias; uint64_t _hostAliasLen; int _hostAliasProt; } @end   // our own mapping of the caller's pages (nvmtl_host_alias)   // the caller's pages behind _hostPtr were unmapped (nvmtl_host_readable)
 @interface NVMTLTexture () { @public uint32_t _purge; } @end
 @interface NVMTLHeap () { @public uint32_t _purge; } @end

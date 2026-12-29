@@ -1274,6 +1274,25 @@ xg_extdp_init(void)
 		IOLog("XeGfxExtDP: initialized mode=%s(%d) port_override=%d\n", val, gExtMode, gExtPortOverride);
 }
 
+static void
+ext_reserve_xeflip_slots(void)
+{
+	xg_u32 bases[XG_XEFLIP_SLOT_COUNT] = {};
+	int rc = xg_i915_xeflip_reserve_ggtt(XG_XEFLIP_SLOT_BYTES, XG_XEFLIP_SLOT_COUNT, bases);
+	if (rc == 0) {
+		if (IOPCIDevice *gpu = ext_find_igpu()) {
+			if (OSData *d = OSData::withBytes(bases, sizeof(bases))) {
+				gpu->setProperty("xegfx-xeflip-ggtt-slots", d);
+				d->release();
+			}
+			gpu->release();
+		}
+		IOLog("XeGfx: published %u xeflip GGTT slots on IGPU\n", (unsigned)XG_XEFLIP_SLOT_COUNT);
+	} else {
+		IOLog("XeGfx: xeflip GGTT slot reservation failed rc=%d\n", rc);
+	}
+}
+
 extern "C" void
 xg_extdp_fini(void)
 {
@@ -1291,6 +1310,11 @@ xg_extdp_fini(void)
 	if (gExtLock) {
 		IOLockLock(gExtLock);
 		xg_i915_extdp_disable();
+		xg_i915_xeflip_free_ggtt();
+		if (IOPCIDevice *gpu = ext_find_igpu()) {
+			gpu->removeProperty("xegfx-xeflip-ggtt-slots");
+			gpu->release();
+		}
 		ext_free_scanout_buf();
 		if (gExtVbt) {
 			IOFree(gExtVbt, gExtVbtLen);
@@ -1307,6 +1331,11 @@ extern "C" void
 xg_extdp_on_stage4(void)
 {
 	gExtStage4Done = true;
+	if (gExtLock) {
+		IOLockLock(gExtLock);
+		ext_reserve_xeflip_slots();
+		IOLockUnlock(gExtLock);
+	}
 	if (gExtMode == XG_EXTDP_BOOT_OFF)
 		return;
 	IOLockLock(gExtLock);
@@ -1363,9 +1392,14 @@ xg_extdp_on_suspend(void)
 extern "C" void
 xg_extdp_on_resume(void)
 {
-	if (gExtMode < XG_EXTDP_BOOT_ARM || !gExtLock)
+	if (!gExtLock)
 		return;
 	IOLockLock(gExtLock);
+	xg_i915_xeflip_restore_ggtt();
+	if (gExtMode < XG_EXTDP_BOOT_ARM) {
+		IOLockUnlock(gExtLock);
+		return;
+	}
 	if (gExtBuf && gExtGgtt) {
 		int grc = xg_i915_extdp_restore_ggtt(gExtPhysPages, XG_EXTDP_SCANOUT_BYTES / 4096u);
 		if (grc != 0)

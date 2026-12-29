@@ -16,6 +16,10 @@
 
 ## 本分支改动
 
+- **v0.7**（核显 HiDPI 与台前调度流畅度）：
+  - `XeGfx`（`xkpi/src/i915/xg_i915_exec.c`、`shim/src/xnu/xg_kext.cpp`、`xkpi/src/i915/i915_request.c`、`xkpi/src/i915/xg_display_{s3,extdp}.c`、`shim/include/xg_{extdp,i915}.h`、`shim/src/xnu/xg_extdp_xnu.cpp`）：新增只读 `debug.xegfx_slpc`（GuC SLPC waitboost 与 GT 频率）、i915 预留翻页 GGTT 槽位，以及 S3/extDP 唤醒同步调整。
+  - `XeGfxAccel`、`XeGfxIntelFB`、`XeGfxExtFB`（`kexts/XeGfxAccel/accel/`、`kexts/XeGfxIntelFB/intelfb.cpp`、`kexts/XeGfxExtFB/extfb.cpp`）：新增 `debug.nvaccel_xeflip_gpu_scale`（默认 `1`，翻转 GPU 计算降采样的伴随 `IOSurface`）与 `debug.nvaccel_xeflip_panel_park`（停放内屏 Pipe A `xeflip`，保持 Pipe C 输出）。
+  - `XeMTLDriver`（`plugin/`）：新增 4 槽 GPU 计算降采样环（`nvmtl_ws_scale_spv.h`、`_wsScaledSameFrame`）、排除 `_wsCapture` 的 `Tile4`/`CCS_E` 写目标晋升、命令缓冲复位时释放 `_e78Ring`、`WSFRAME` `mp=` 计数，以及仅在 `WindowServer` 启用的 `g_mpark`（下限 `512 KiB`，含 `ipark_steal_mem`，其他进程需 `NVMTL_MEMPARK=1`，`NVMTL_NO_MEMPARK=1` 关闭）。图像分配去掉 `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`（回收与销毁传 `dev_addr=0`），让小于 `512 KiB` 的分配留在 ANV slab 分配器；复用命中跳过 `nvmtl_vk_budget_charge` 重复记账，`buftex_room` 按 4096 字节页对齐。
 - **v0.6 外接 DP**（Display 14 Pipe C，纯核显）：
   - 核心与工具（`xkpi/src/i915/xg_display_extdp.c`、`shim/include/xg_extdp{,_core}.h`、`shim/src/xnu/xg_extdp_xnu.cpp`、`shim/src/xnu/xg_kext.cpp`、`tools/xegfx-extdp.c`、`tools/test_extdp_core.c`）：新增 `xegfxextdp=probe|arm|desktop`（可选 `xegfxextport=<0..3>`、`xegfxextmode=<idx>`）、TC/C20/TBT/Pipe C 点亮、36 MiB 扫描缓冲、I2C-over-DP-AUX（DDC/CI）与 Pipe C 音频（36 B ELD v2）；`probe` 模式 0 次 MMIO 写、0 次 PCODE 调用。
   - **XeGfxExtFB 0.1.0**（`kexts/XeGfxExtFB/`、`build/build_xegfxextfb.sh`）：Pipe C 独立 `IOFramebuffer`（`IOFBDependentIndex=1`，不依赖 `IONDRVSupport`，`-xegfxextfboff` 可禁用），带 `IOFramebufferI2CInterface` 电源门控、120 s NVRAM 开机守卫（`xegfxextfb-starts`）、无锁 `pmSleepWakeHandler` 以及 `sleepTap` / `familyDidWake` 唤醒恢复（补发 `kIOFBNotifyDidWake`、`DidPowerOn` 并恢复 `pagingState`）。
@@ -44,6 +48,7 @@
 
 测试机：Lenovo Legion 5 Pro 2025（`8086:7D67`，内屏 `1920x1200` HiDPI = `3840x2400 -> 2560x1600`，`debug.nvaccel_xeflip_scaler=0`，`async_worker=1`，`threads=16`）：
 
+- **v0.7**（2026-12-29 `1680x1050` HiDPI = `3360x2100 -> 2560x1600`，`165 Hz`，`SLPC=1850 MHz`，`rtd3_state=3`）：`DOCK_MAG`（250 Hz，350 步 x 4 ms）打开应用时 `162.2 FPS`，空闲时 `154.8 FPS`（`zeroBins=0`、`d_maps=0`）。`ZOOM_AGY` 从 `15 FPS`（`qgpu_max 52.3-81 ms`，worker `sys 374.6 ms` / `6.81 ms/CB`）升到 `55.4-68.5 FPS`（`zeroBins=0`、`qgpu_max 20.05 ms`、`d_mp=28/17/0`，worker `sys 135.43 ms` / `0.71 ms/CB`，单帧 GPU `17.2 ms`）。`ZOOM_LEGION` `18 -> 44.2 FPS`（`qgpu_max 7.11 ms`）；`ZOOM_SETTINGS` `59.7 FPS`（`qgpu_max 12.93 ms`）；`REV_HIDE` `qgpu_max 69.6 -> 15.74 ms`；`REV_RESTORE` `60.8 FPS`（`qgpu_max 20.32 ms`）。
 - **v0.6**（2026-12-20 `16IAX10` + `LG ULTRAGEAR` 外接 DP）：TC1 与 TC2 均可驱动 Pipe C（`2560x1440@143.973Hz`、`link=540000KHz x4`、`cr=1 eq=1`、`iir=00000000`、`debug.nvaccel_xeflip=1`）。`XeGfxIntelFB: extfb handoff: waited 550 ms (started=1 done=0)`；`SPDisplaysDataType` 同时列出内屏 `1920x1200@165.00Hz`（`unit=0`，`3840x2400px`）与 `LG ULTRAGEAR` `2560x1440@144.00Hz`（`unit=1`），未写死分辨率，重启后自动恢复。`ddc(0x10): ok cur=54 max=100`，`aud: en=1 eld=36B`，120 s 后 3 个 NVRAM 守卫变量均清为 `%00`。68 s S3 睡眠、手动按键 4.468 s 唤醒后：`restored 9216 scanout PTEs at GGTT 0x80fa0000`、`S3 resume enable(tc=0 mode=0 hpd=0x1 attempt=1) -> 0`、`S3 wake sync: Pipe C active (TC1 2560x1440 changed=0)`、`DidWake true + 1 x false (0x0/0x0)`、`iir=00000000`、`aud: en=1 eld=36B`、`ddc(0x10): ok cur=54 max=100`。主机单元测试 `test_extdp_core`：`ALL PASSED (12/12 test suites)`。
 - **v0.5**（2026-12-18 `xeintelfbsleep=1` ACPI S3）：Display 14 eDP OLED 冷恢复完成（`pw=00000c0f cdclk=003803be/c0000019 pclk=f0008401 cr=1 eq=1 dp=77/77/81 tr=0a tconf=c0000000 frm=6->9 surf=80000000`），`exec=6/6`，连续 3 轮 S3 `WindowServer` 存活，`debug.xegfx_mem` `misses=0`（修复前 5 分钟 `9781`），`xegfx_surface_gpu_timeouts=0`。
 - **v0.5**（2026-12-15 缓存与无线随航）：`WindowServer` 开机 CPU 耗时从 `182.80 s` 降到 `76.41 s`（`spvcache-xe`）再到 `42.58 s`（首轮 `nvmtl-mesa` 编译 620 个文件）；热缓存含 `nvmtl-mesa` 1,110 个文件与 `spvcache-xe` 395 个文件 / 6.4 MiB（`0` 次未命中）。无线随航 `tier=xe-h264`（`22 Mbps`、`MaxKeyInt=0`）`CGDS_RATE` 约 `55 fps`，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
@@ -66,6 +71,8 @@
 - 未预先初始化 Metal 的 CLI 进程首次调用 `VTDecompressionSessionCreate`（约 887-900 ms）会回退软解，因为 `FigRegistryCopyFilteredItemList` 早于 Metal 设备加载注册 `XeDecVT` 之前执行；同一进程从第二次调用起（约 0.4 ms）命中 `XeDecVT`。
 - 不支持 HDR 输出（DPCD `0x340`-`0x357` 仅用于内置 OLED 的 SDR 亮度调节）。
 - 无线随航快速拖动窗口仍可能卡顿，尚未确认完全修复。
+- 重启后首次台前调度缩放仍会出现约 10 次 `g_mpark` 冷未命中，用于预热池。
+- `XeGfx` 处于未初始化空闲态（`xegfx=0` 或 `xegfx-auto-starts >= 2`）时读取 `debug.xegfx_slpc` 会触发 `xg_i915_slpc_diag -> lkpi_pci_get_device(NULL)` 空指针 panic（`CR2=0x2a`），未修。
 
 ## 许可证
 

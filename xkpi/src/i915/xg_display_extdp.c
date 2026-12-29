@@ -30,6 +30,11 @@ static struct drm_mm_node g_ext_ggtt_node;
 static u32 g_ext_ggtt_pages;
 static u32 g_ext_ggtt_base;
 static u64 g_ext_scratch_pte;
+static struct drm_mm_node g_xeflip_nodes[XG_XEFLIP_SLOT_COUNT];
+static u32 g_xeflip_bases[XG_XEFLIP_SLOT_COUNT];
+static u64 g_xeflip_orig_pte[XG_XEFLIP_SLOT_COUNT];
+static u32 g_xeflip_slot_pages;
+static u32 g_xeflip_count;
 static struct xg_extdp_td_trace g_ext_td_trace;
 static struct xg_extdp_opts g_ext_opts = { 0u, -1, -1, -1, 0, 0, 0, 1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
 
@@ -281,6 +286,167 @@ xg_i915_extdp_unmap_ggtt(void)
 	}
 	g_ext_ggtt_pages = 0u;
 	g_ext_ggtt_base = 0u;
+	pci_dev_put(pdev);
+}
+
+int
+xg_i915_xeflip_reserve_ggtt(xg_u32 slot_bytes, xg_u32 count, xg_u32 *bases_out)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev = NULL;
+	struct i915_ggtt *ggtt;
+	volatile u8 *mmio;
+	volatile u64 *gtt;
+	u32 pages, k, j;
+	int err = 0;
+
+	if (!bases_out || !slot_bytes || (slot_bytes & 0xfffu) ||
+	    count == 0u || count > XG_XEFLIP_SLOT_COUNT)
+		return -EINVAL;
+	pages = slot_bytes >> 12;
+	if (g_xeflip_count == count && g_xeflip_slot_pages == pages) {
+		memcpy(bases_out, g_xeflip_bases, count * sizeof(xg_u32));
+		return 0;
+	}
+	if (g_xeflip_count)
+		return -EBUSY;
+	i915 = xg_ext_find_i915(&pdev);
+	if (!i915)
+		return -ENODEV;
+	ggtt = to_gt(i915)->ggtt;
+	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
+	if (!ggtt || !ggtt->gsm || !mmio) {
+		pci_dev_put(pdev);
+		return -ENODEV;
+	}
+	for (k = 0; k < count; k++) {
+		mutex_lock(&ggtt->vm.mutex);
+		err = i915_gem_gtt_insert(&ggtt->vm, NULL, &g_xeflip_nodes[k],
+					  (u64)slot_bytes, 0x100000ULL,
+					  I915_COLOR_UNEVICTABLE,
+					  0x08000000ULL, 0xF0000000ULL, PIN_NOEVICT);
+		mutex_unlock(&ggtt->vm.mutex);
+		if (err) {
+			u32 r;
+			printf("xegfx-xeflip: i915_gem_gtt_insert slot %u (%u MiB) failed: %d\n",
+			       k, slot_bytes >> 20, err);
+			mutex_lock(&ggtt->vm.mutex);
+			for (r = 0; r < k; r++) {
+				if (drm_mm_node_allocated(&g_xeflip_nodes[r]))
+					drm_mm_remove_node(&g_xeflip_nodes[r]);
+			}
+			mutex_unlock(&ggtt->vm.mutex);
+			pci_dev_put(pdev);
+			return err;
+		}
+	}
+	gtt = (volatile u64 *)ggtt->gsm;
+	for (k = 0; k < count; k++) {
+		u32 first;
+		g_xeflip_bases[k] = (u32)g_xeflip_nodes[k].start;
+		first = g_xeflip_bases[k] >> 12;
+		g_xeflip_orig_pte[k] = gtt[first];
+		for (j = 0; j < pages; j++)
+			gtt[first + j] = 0ULL;
+		(void)gtt[first + pages - 1u];
+	}
+	*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
+	(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
+	*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
+	g_xeflip_slot_pages = pages;
+	g_xeflip_count = count;
+	memcpy(bases_out, g_xeflip_bases, count * sizeof(xg_u32));
+	printf("xegfx-xeflip: reserved %u x %u MiB GGTT slots: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+	       count, slot_bytes >> 20,
+	       count > 0 ? g_xeflip_bases[0] : 0u, count > 1 ? g_xeflip_bases[1] : 0u,
+	       count > 2 ? g_xeflip_bases[2] : 0u, count > 3 ? g_xeflip_bases[3] : 0u,
+	       count > 4 ? g_xeflip_bases[4] : 0u, count > 5 ? g_xeflip_bases[5] : 0u,
+	       count > 6 ? g_xeflip_bases[6] : 0u, count > 7 ? g_xeflip_bases[7] : 0u);
+	pci_dev_put(pdev);
+	return 0;
+}
+
+void
+xg_i915_xeflip_restore_ggtt(void)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev = NULL;
+	struct i915_ggtt *ggtt;
+	volatile u8 *mmio;
+	volatile u64 *gtt;
+	u32 k, j;
+
+	if (!g_xeflip_count || !g_xeflip_slot_pages)
+		return;
+	i915 = xg_ext_find_i915(&pdev);
+	if (!i915)
+		return;
+	ggtt = to_gt(i915)->ggtt;
+	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
+	if (ggtt && ggtt->gsm && mmio) {
+		gtt = (volatile u64 *)ggtt->gsm;
+		for (k = 0; k < g_xeflip_count; k++) {
+			u32 first;
+			if (!drm_mm_node_allocated(&g_xeflip_nodes[k]))
+				continue;
+			first = g_xeflip_bases[k] >> 12;
+			for (j = 0; j < g_xeflip_slot_pages; j++)
+				gtt[first + j] = 0ULL;
+			(void)gtt[first + g_xeflip_slot_pages - 1u];
+		}
+		*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
+		(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
+		*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
+		printf("xegfx-xeflip: restored %u cleared GGTT slots after S3 resume\n", g_xeflip_count);
+	}
+	pci_dev_put(pdev);
+}
+
+void
+xg_i915_xeflip_free_ggtt(void)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev = NULL;
+	struct i915_ggtt *ggtt;
+	volatile u8 *mmio;
+	u32 k, j;
+
+	if (!g_xeflip_count)
+		return;
+	i915 = xg_ext_find_i915(&pdev);
+	if (!i915)
+		return;
+	ggtt = to_gt(i915)->ggtt;
+	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
+	if (ggtt && ggtt->gsm && g_xeflip_slot_pages) {
+		volatile u64 *gtt = (volatile u64 *)ggtt->gsm;
+		for (k = 0; k < g_xeflip_count; k++) {
+			u32 first;
+			if (!drm_mm_node_allocated(&g_xeflip_nodes[k]))
+				continue;
+			first = g_xeflip_bases[k] >> 12;
+			for (j = 0; j < g_xeflip_slot_pages; j++)
+				gtt[first + j] = g_xeflip_orig_pte[k];
+			(void)gtt[first + g_xeflip_slot_pages - 1u];
+		}
+		if (mmio) {
+			*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
+			(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
+			*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
+		}
+	}
+	if (ggtt) {
+		mutex_lock(&ggtt->vm.mutex);
+		for (k = 0; k < g_xeflip_count; k++) {
+			if (drm_mm_node_allocated(&g_xeflip_nodes[k]))
+				drm_mm_remove_node(&g_xeflip_nodes[k]);
+		}
+		mutex_unlock(&ggtt->vm.mutex);
+	}
+	memset(g_xeflip_bases, 0, sizeof(g_xeflip_bases));
+	memset(g_xeflip_orig_pte, 0, sizeof(g_xeflip_orig_pte));
+	g_xeflip_slot_pages = 0u;
+	g_xeflip_count = 0u;
 	pci_dev_put(pdev);
 }
 

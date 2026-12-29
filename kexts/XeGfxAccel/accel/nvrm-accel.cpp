@@ -2092,6 +2092,7 @@ struct XfScaleJob {
     int nThreads;
     bool is10;
     bool narrowTo8;
+    const uint32_t *xlut;
 };
 static void nvXeScaleRows(const XfScaleJob *job, unsigned y0, unsigned y1)
 {
@@ -2307,7 +2308,34 @@ static void nvXeScaleRows(const XfScaleJob *job, unsigned y0, unsigned y1)
             const unsigned int *r1 = r0 + spr;
             unsigned int *dp = dst + (size_t)y * dpr;
             uint64_t xacc = 0;
-            if (useNT && (dstW & 1u) == 0) {
+            if (useNT && (dstW & 1u) == 0 && job->xlut) {
+                const uint32_t *const xlut = job->xlut;
+                const unsigned bulkEnd = dstW & ~15u;
+                unsigned x = 0;
+                for (; x < bulkEnd; x += 16) {
+                    const unsigned pfx = (xlut[x] & 0xffffu) + 32u;
+                    __builtin_prefetch(r0 + pfx, 0, 0);
+                    __builtin_prefetch(r1 + pfx, 0, 0);
+                    uint64_t b0[8];
+                    for (unsigned k = 0; k < 8; k++) {
+                        const uint32_t e0 = xlut[x + k * 2u], e1 = xlut[x + k * 2u + 1u];
+                        const unsigned sx0 = e0 & 0xffffu, wx0 = e0 >> 16, ix0 = 256u - wx0;
+                        const unsigned sx1 = e1 & 0xffffu, wx1 = e1 >> 16, ix1 = 256u - wx1;
+                        const unsigned o0 = sample10(r0[sx0], r0[sx0 + 1u], r1[sx0], r1[sx0 + 1u], ix0 * iy, wx0 * iy, ix0 * wy, wx0 * wy);
+                        const unsigned o1 = sample10(r0[sx1], r0[sx1 + 1u], r1[sx1], r1[sx1 + 1u], ix1 * iy, wx1 * iy, ix1 * wy, wx1 * wy);
+                        b0[k] = ((uint64_t)o1 << 32) | (uint64_t)o0;
+                    }
+                    for (unsigned k = 0; k < 8; k++) nvXeStore64NT(dp + x + k * 2u, b0[k]);
+                }
+                for (; x < dstW; x += 2) {
+                    const uint32_t e0 = xlut[x], e1 = xlut[x + 1u];
+                    const unsigned sx0 = e0 & 0xffffu, wx0 = e0 >> 16, ix0 = 256u - wx0;
+                    const unsigned sx1 = e1 & 0xffffu, wx1 = e1 >> 16, ix1 = 256u - wx1;
+                    const unsigned o0 = sample10(r0[sx0], r0[sx0 + 1u], r1[sx0], r1[sx0 + 1u], ix0 * iy, wx0 * iy, ix0 * wy, wx0 * wy);
+                    const unsigned o1 = sample10(r0[sx1], r0[sx1 + 1u], r1[sx1], r1[sx1 + 1u], ix1 * iy, wx1 * iy, ix1 * wy, wx1 * wy);
+                    nvXeStore64NT(dp + x, ((uint64_t)o1 << 32) | (uint64_t)o0);
+                }
+            } else if (useNT && (dstW & 1u) == 0) {
                 for (unsigned x = 0; x < dstW; x += 2) {
                     unsigned out2[2];
                     for (int k = 0; k < 2; k++, xacc += xstep) {
@@ -2342,7 +2370,58 @@ static void nvXeScaleRows(const XfScaleJob *job, unsigned y0, unsigned y1)
             const unsigned int *r1 = r0 + spr;
             unsigned int *dp = dst + (size_t)y * dpr;
             uint64_t xacc = 0;
-            if (useNT && (dstW & 1u) == 0) {
+            if (useNT && (dstW & 1u) == 0 && job->xlut) {
+                const uint32_t *const xlut = job->xlut;
+                const unsigned bulkEnd = dstW & ~15u;
+                unsigned x = 0;
+                for (; x < bulkEnd; x += 16) {
+                    const unsigned pfx = (xlut[x] & 0xffffu) + 32u;
+                    __builtin_prefetch(r0 + pfx, 0, 0);
+                    __builtin_prefetch(r1 + pfx, 0, 0);
+                    uint64_t b0[8];
+                    for (unsigned k = 0; k < 8; k++) {
+                        unsigned out2[2];
+                        for (int j = 0; j < 2; j++) {
+                            const uint32_t e = xlut[x + k * 2u + (unsigned)j];
+                            const unsigned sx = e & 0xffffu, wx = e >> 16, ix = 256u - wx;
+                            const unsigned int p00 = r0[sx], p01 = r0[sx + 1u], p10 = r1[sx], p11 = r1[sx + 1u];
+                            const unsigned w00 = ix * iy, w01 = wx * iy, w10 = ix * wy, w11 = wx * wy;
+                            const uint64_t rb =
+                                (((uint64_t)(p00 & 0x00ff0000u) << 16) | (p00 & 0xffu)) * w00 +
+                                (((uint64_t)(p01 & 0x00ff0000u) << 16) | (p01 & 0xffu)) * w01 +
+                                (((uint64_t)(p10 & 0x00ff0000u) << 16) | (p10 & 0xffu)) * w10 +
+                                (((uint64_t)(p11 & 0x00ff0000u) << 16) | (p11 & 0xffu)) * w11 +
+                                0x0000800000008000ULL;
+                            const unsigned g =
+                                ((p00 >> 8) & 0xffu) * w00 + ((p01 >> 8) & 0xffu) * w01 +
+                                ((p10 >> 8) & 0xffu) * w10 + ((p11 >> 8) & 0xffu) * w11 + 32768u;
+                            out2[j] = 0xff000000u | (unsigned)((rb >> 32) & 0x00ff0000u) | ((g >> 8) & 0xff00u) | (unsigned)((rb >> 16) & 0xffu);
+                        }
+                        b0[k] = ((uint64_t)out2[1] << 32) | (uint64_t)out2[0];
+                    }
+                    for (unsigned k = 0; k < 8; k++) nvXeStore64NT(dp + x + k * 2u, b0[k]);
+                }
+                for (; x < dstW; x += 2) {
+                    unsigned out2[2];
+                    for (int j = 0; j < 2; j++) {
+                        const uint32_t e = xlut[x + (unsigned)j];
+                        const unsigned sx = e & 0xffffu, wx = e >> 16, ix = 256u - wx;
+                        const unsigned int p00 = r0[sx], p01 = r0[sx + 1u], p10 = r1[sx], p11 = r1[sx + 1u];
+                        const unsigned w00 = ix * iy, w01 = wx * iy, w10 = ix * wy, w11 = wx * wy;
+                        const uint64_t rb =
+                            (((uint64_t)(p00 & 0x00ff0000u) << 16) | (p00 & 0xffu)) * w00 +
+                            (((uint64_t)(p01 & 0x00ff0000u) << 16) | (p01 & 0xffu)) * w01 +
+                            (((uint64_t)(p10 & 0x00ff0000u) << 16) | (p10 & 0xffu)) * w10 +
+                            (((uint64_t)(p11 & 0x00ff0000u) << 16) | (p11 & 0xffu)) * w11 +
+                            0x0000800000008000ULL;
+                        const unsigned g =
+                            ((p00 >> 8) & 0xffu) * w00 + ((p01 >> 8) & 0xffu) * w01 +
+                            ((p10 >> 8) & 0xffu) * w10 + ((p11 >> 8) & 0xffu) * w11 + 32768u;
+                        out2[j] = 0xff000000u | (unsigned)((rb >> 32) & 0x00ff0000u) | ((g >> 8) & 0xff00u) | (unsigned)((rb >> 16) & 0xffu);
+                    }
+                    nvXeStore64NT(dp + x, ((uint64_t)out2[1] << 32) | (uint64_t)out2[0]);
+                }
+            } else if (useNT && (dstW & 1u) == 0) {
                 for (unsigned x = 0; x < dstW; x += 2) {
                     unsigned out2[2];
                     for (int k = 0; k < 2; k++, xacc += xstep) {
@@ -2419,8 +2498,9 @@ static void xfScaleWorkerMain(void *arg, wait_result_t)
     const int wid = (int)(uintptr_t)arg;
     SInt32 seen = 0;
     for (;;) {
+        const event_t ev = (event_t)((uintptr_t)&gXfJobGen + (uintptr_t)wid);
         IOLockLock(gXfPoolLock);
-        while (gXfJobGen == seen) IOLockSleep(gXfPoolLock, (void *)&gXfJobGen, THREAD_UNINT);
+        while (gXfJobGen == seen) IOLockSleep(gXfPoolLock, ev, THREAD_UNINT);
         const XfScaleJob local = gXfJob;
         seen = gXfJobGen;
         IOLockUnlock(gXfPoolLock);
@@ -2446,6 +2526,8 @@ static bool xfEnsureScaleWorkers(void)
     }
     return gXfWorkersStarted > 0;
 }
+static uint32_t gXfXLut[4096];
+static unsigned gXfXLutSrcW = 0, gXfXLutDstW = 0;
 // Called under gXfLock (non-reentrant across threads for xeflip) or with nThreads=1
 static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, unsigned dpr,
                               const unsigned int *src, unsigned srcW, unsigned srcH, unsigned spr,
@@ -2453,7 +2535,25 @@ static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, u
 {
     int nThreads = reqThreads < 1 ? 1 : (reqThreads > (kXfMaxWorkers + 1) ? (kXfMaxWorkers + 1) : reqThreads);
     if (dstH < 64u) nThreads = 1;
-    XfScaleJob job = { dst, src, dstW, dstH, dpr, srcW, srcH, spr, flushMode, nThreads, is10, narrowTo8 };
+    const uint32_t *xlut = nullptr;
+    const bool is3to2 = ((dstW & 1u) == 0 && (dstH & 1u) == 0 && srcW * 2u == dstW * 3u && srcH * 2u == dstH * 3u);
+    if (nThreads > 1 && dstW >= 2u && dstW <= 4096u && srcW >= 2u && srcW <= 65535u &&
+        !(srcW == dstW && srcH == dstH) && !is3to2) {
+        if (gXfXLutSrcW != srcW || gXfXLutDstW != dstW) {
+            const uint64_t xstep = (((uint64_t)(srcW - 1u)) << 32) / (dstW - 1u);
+            uint64_t xacc = 0;
+            for (unsigned x = 0; x < dstW; x++, xacc += xstep) {
+                unsigned sx = (unsigned)(xacc >> 32);
+                unsigned wx = (unsigned)((xacc >> 24) & 0xffu);
+                if (sx >= srcW - 1u) { sx = srcW - 2u; wx = 256u; }
+                gXfXLut[x] = (wx << 16) | (sx & 0xffffu);
+            }
+            gXfXLutSrcW = srcW;
+            gXfXLutDstW = dstW;
+        }
+        xlut = gXfXLut;
+    }
+    XfScaleJob job = { dst, src, dstW, dstH, dpr, srcW, srcH, spr, flushMode, nThreads, is10, narrowTo8, xlut };
     if (nThreads <= 1 || !xfEnsureScaleWorkers()) {
         job.nThreads = 1;
         nvXeScaleRows(&job, 0, dstH);
@@ -2461,7 +2561,8 @@ static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, u
     }
     const int avail = 1 + gXfWorkersStarted;
     if (job.nThreads > avail) job.nThreads = avail;
-    const int expectDone = gXfWorkersStarted;
+    const int activeWorkers = job.nThreads - 1;
+    const int expectDone = activeWorkers;
 
     IOLockLock(gXfPoolLock);
     gXfJob = job;
@@ -2469,7 +2570,8 @@ static void nvXeScaleDispatch(unsigned int *dst, unsigned dstW, unsigned dstH, u
     __atomic_store_n(&gXfJobNextChunk, 0, __ATOMIC_RELEASE);
     __sync_synchronize();
     gXfJobGen++;
-    IOLockWakeup(gXfPoolLock, (void *)&gXfJobGen, false);
+    for (int w = 1; w <= activeWorkers; w++)
+        IOLockWakeup(gXfPoolLock, (event_t)((uintptr_t)&gXfJobGen + (uintptr_t)w), true);
     IOLockUnlock(gXfPoolLock);
 
     xfScaleRunChunks(&job);
@@ -2489,6 +2591,11 @@ static void nvXeScaleBGRA(unsigned int *dst, unsigned dstW, unsigned dstH, unsig
     nvXeScaleDispatch(dst, dstW, dstH, dpr, src, srcW, srcH, spr, -1, 1);
 }
 extern "C" { void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg); }
+static volatile unsigned int gXfPanelNativeW = 0, gXfPanelNativeH = 0;
+static IOSurface *nvSurfCopyScaledCompanion(unsigned int srcSid);
+static void nvSurfClearAllScaledCompanions(void);
+static bool nvSurfIsScaledCompanionMd(IOMemoryDescriptor *md);
+static void nvSurfNotePanelScanout(unsigned int id);
 #include "xeflip_glue.inc"   // <xeflip> zero-copy scan-out on the Intel panel
 // </wtl>
 #endif
@@ -2532,7 +2639,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && (nvSurfNoteScanout(s->getSurfaceID()), (XEFLIP_TRY(a, fb, head, s, this) || nvAccelIopFlip(fb, head, s, this)))) {
+    } else if (s && (nvSurfNoteScanout(s->getSurfaceID()), (head == 4 ? nvSurfNotePanelScanout(s->getSurfaceID()) : (void)0), (XEFLIP_TRY(a, fb, head, s, this) || nvAccelIopFlip(fb, head, s, this)))) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s) {
@@ -2857,6 +2964,176 @@ static bool nvSurfIsScanout(unsigned int id)
         if (gScanoutSids[i] == id) return true;
     return false;
 }
+static unsigned int gPanelScanoutSids[16];
+static unsigned gPanelScanoutNext;
+static void nvSurfNotePanelScanout(unsigned int id)
+{
+    if (!id) return;
+    IOLock *l = nvSurfLock();
+    if (!l) return;
+    IOLockLock(l);
+    bool seen = false;
+    for (unsigned i = 0; i < 16; i++) if (gPanelScanoutSids[i] == id) { seen = true; break; }
+    if (!seen) { gPanelScanoutSids[gPanelScanoutNext & 15u] = id; gPanelScanoutNext++; }
+    IOLockUnlock(l);
+}
+static bool nvSurfIsPanelScanout(unsigned int id)
+{
+    if (!id) return false;
+    for (unsigned i = 0; i < 16; i++)
+        if (gPanelScanoutSids[i] == id) return true;
+    return false;
+}
+struct NVScanoutCompanion { unsigned int srcSid; unsigned int compSid; IOSurface *compSurf; };
+static NVScanoutCompanion gScanoutComp[16];
+static unsigned gScanoutCompNext;
+struct NVCompSurfCacheEnt { unsigned int compSid; IOSurface *surf; };
+static NVCompSurfCacheEnt gCompSurfCache[8];
+static unsigned gCompSurfCacheNext;
+static void *gNVSVRoot;
+extern "C" void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
+static void nvSurfSetScaledCompanion(unsigned int srcSid, unsigned int compSid, task_t task)
+{
+    if (!srcSid) return;
+    IOLock *l = nvSurfLock();
+    if (!l) return;
+    if (!compSid) {
+        IOSurface *drop = nullptr;
+        IOLockLock(l);
+        for (unsigned i = 0; i < 16; i++) {
+            if (gScanoutComp[i].srcSid == srcSid) {
+                drop = gScanoutComp[i].compSurf;
+                gScanoutComp[i].srcSid = 0;
+                gScanoutComp[i].compSid = 0;
+                gScanoutComp[i].compSurf = nullptr;
+                break;
+            }
+        }
+        IOLockUnlock(l);
+        if (drop) ((OSObject *)drop)->release();
+        return;
+    }
+    IOSurface *cs = nullptr;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutComp[i].srcSid == srcSid && gScanoutComp[i].compSid == compSid && gScanoutComp[i].compSurf) {
+            IOLockUnlock(l);
+            return;
+        }
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        if (gCompSurfCache[i].compSid == compSid && gCompSurfCache[i].surf) {
+            cs = gCompSurfCache[i].surf;
+            ((OSObject *)cs)->retain();
+            break;
+        }
+    }
+    IOLockUnlock(l);
+    if (!cs) {
+        if (!gNVSVRoot) {
+            OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+            if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
+            if (!gNVSVRoot) return;
+        }
+        cs = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, compSid, task);
+        if (!cs) return;
+        IOSurface *evict = nullptr;
+        IOLockLock(l);
+        int cslot = -1;
+        for (unsigned i = 0; i < 8; i++) {
+            if (gCompSurfCache[i].compSid == compSid) { cslot = (int)i; break; }
+        }
+        if (cslot < 0) {
+            for (unsigned i = 0; i < 8; i++) {
+                if (!gCompSurfCache[i].surf) { cslot = (int)i; break; }
+            }
+        }
+        if (cslot < 0) cslot = (int)(gCompSurfCacheNext++ & 7u);
+        evict = gCompSurfCache[cslot].surf;
+        ((OSObject *)cs)->retain();
+        gCompSurfCache[cslot].compSid = compSid;
+        gCompSurfCache[cslot].surf = cs;
+        IOLockUnlock(l);
+        if (evict) ((OSObject *)evict)->release();
+    }
+    IOSurface *drop = nullptr;
+    IOLockLock(l);
+    int slot = -1;
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutComp[i].srcSid == srcSid) { slot = (int)i; break; }
+    }
+    if (slot < 0) {
+        for (unsigned i = 0; i < 16; i++) {
+            if (!gScanoutComp[i].srcSid) { slot = (int)i; break; }
+        }
+    }
+    if (slot < 0) slot = (int)(gScanoutCompNext++ & 15u);
+    drop = gScanoutComp[slot].compSurf;
+    gScanoutComp[slot].srcSid = srcSid;
+    gScanoutComp[slot].compSid = compSid;
+    gScanoutComp[slot].compSurf = cs;
+    IOLockUnlock(l);
+    if (drop) ((OSObject *)drop)->release();
+}
+static IOSurface *nvSurfCopyScaledCompanion(unsigned int srcSid)
+{
+    if (!srcSid) return nullptr;
+    IOLock *l = gSurfPendLock;
+    if (!l) return nullptr;
+    IOSurface *ret = nullptr;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutComp[i].srcSid == srcSid && gScanoutComp[i].compSurf) {
+            ret = gScanoutComp[i].compSurf;
+            ((OSObject *)ret)->retain();
+            break;
+        }
+    }
+    IOLockUnlock(l);
+    return ret;
+}
+static void nvSurfClearAllScaledCompanions(void)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l) return;
+    IOSurface *drops[16] = {};
+    IOSurface *cdrops[8] = {};
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        drops[i] = gScanoutComp[i].compSurf;
+        gScanoutComp[i].srcSid = 0;
+        gScanoutComp[i].compSid = 0;
+        gScanoutComp[i].compSurf = nullptr;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        cdrops[i] = gCompSurfCache[i].surf;
+        gCompSurfCache[i].compSid = 0;
+        gCompSurfCache[i].surf = nullptr;
+    }
+    IOLockUnlock(l);
+    for (unsigned i = 0; i < 16; i++) if (drops[i]) ((OSObject *)drops[i])->release();
+    for (unsigned i = 0; i < 8; i++) if (cdrops[i]) ((OSObject *)cdrops[i])->release();
+}
+static bool nvSurfIsScaledCompanionMd(IOMemoryDescriptor *md)
+{
+    if (!md) return false;
+    IOLock *l = gSurfPendLock;
+    if (!l) return false;
+    bool hit = false;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        IOSurface *s = gScanoutComp[i].compSurf;
+        if (s && s->getMemoryDescriptor() == md) { hit = true; break; }
+    }
+    if (!hit) {
+        for (unsigned i = 0; i < 8; i++) {
+            IOSurface *s = gCompSurfCache[i].surf;
+            if (s && s->getMemoryDescriptor() == md) { hit = true; break; }
+        }
+    }
+    IOLockUnlock(l);
+    return hit;
+}
 static void nvSurfMark(unsigned int id, bool pending)
 {
     IOLock *l = nvSurfLock();
@@ -3081,7 +3358,6 @@ static IOReturn nvAccelGpuVaCall(const char *fn, struct NVRMGpuVaRequest *g)
 #define NVRM_SS_KERNEL_ABI 1
 #include "../nvrm_surfshare_abi.h"
 extern "C" {
-void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
 void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *accel, void *surface, unsigned int plane);
 void  _ZN16IOAccelVidMemory4wireEv(void *vidmem);
 void  _ZN20IOSurfaceDeviceCache10setCurrentEv(void *cache);
@@ -3148,7 +3424,6 @@ static void nvSVForgetResource(NVResource *resource)
     }
     IOSimpleLockUnlock(gNVSVPendLock);
 }
-static void    *gNVSVRoot;
 static unsigned gNVSVOk, gNVSVRefused;
 static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
 
@@ -3215,15 +3490,31 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 // only, nothing while debug.xegfx_surface_gpu_on is 0.
 static IOReturn nvXeWsMark(IOExternalMethodArguments *a)
 {
-    if (a->scalarInputCount != 2 || a->scalarOutputCount != 1) return kIOReturnBadArgument;
+    if ((a->scalarInputCount != 2 && a->scalarInputCount != 3) || a->scalarOutputCount != 1) return kIOReturnBadArgument;
     struct NVRMSurfShareEsc e; bzero(&e, sizeof e);
     e.version = NVRM_SURFSHARE_VERSION;
     e.surfaceID = (unsigned int)a->scalarInput[0];
-    e.plane = NVRM_SS_PLANE_GPU_MARK | (a->scalarInput[1] ? 1u : 0u);
+    const bool pending = (a->scalarInput[1] != 0);
+    e.plane = NVRM_SS_PLANE_GPU_MARK | (pending ? 1u : 0u);
     unsigned st = nvSurfGpuEscape(&e);
-    if (st == 0 && e.surfaceID && nvSurfIsScanout(e.surfaceID))
-        st |= 0x2u;   // bit 1: kernel-confirmed panel scanout surface
-    a->scalarOutput[0] = st;
+    if (st == 0 && e.surfaceID && pending) {
+        if (!gXeFlipGpuScale)
+            nvSurfSetScaledCompanion(e.surfaceID, 0u, current_task());
+        else if (a->scalarInputCount >= 3)
+            nvSurfSetScaledCompanion(e.surfaceID, (unsigned int)a->scalarInput[2], current_task());
+    }
+    uint64_t out = st;
+    if (st == 0 && e.surfaceID && nvSurfIsScanout(e.surfaceID)) {
+        out |= 0x2u;   // bit 1: kernel-confirmed panel scanout surface
+        if (gXeFlip && gXeFlipGpuScale && !__atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE) &&
+            nvSurfIsPanelScanout(e.surfaceID)) {
+            const unsigned int pw = __atomic_load_n(&gXfPanelNativeW, __ATOMIC_ACQUIRE);
+            const unsigned int ph = __atomic_load_n(&gXfPanelNativeH, __ATOMIC_ACQUIRE);
+            if (pw >= 640u && ph >= 480u)
+                out |= ((uint64_t)(pw & 0xffffu) << 32) | ((uint64_t)(ph & 0xffffu) << 48);
+        }
+    }
+    a->scalarOutput[0] = out;
     return kIOReturnSuccess;
 }
 static IOReturn nvXeSurfWait(IOExternalMethodArguments *a)

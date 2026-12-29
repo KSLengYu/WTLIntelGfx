@@ -12,7 +12,8 @@
 #include "xeflip_core.h"
 
 static const int kXfScaleBufs = 3;
-static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipPipeline = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
+static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipGpuScale = 1, gXeFlipGpuClflush = 0, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipPipeline = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
+static volatile int gXeFlipPanelPark = 0;
 static volatile int gXfShuttingDown = 0;
 static int gXfShutdownCount = 0;
 static volatile int gXfRestoreOnWake = 0;
@@ -46,7 +47,7 @@ static IOLock *gXfLock;
 static struct thread_call *gXfIdleCall;
 static IOService *gXfFb;                            // framebuffer of the last flip (held by the accelerator)
 static uint64_t gXfLastFlip;
-static SInt64 gCntXfFlips, gCntXfMaps, gCntXfHomes, gCntXfIdleHomes, gCntXfKept, gCntXfCopied, gCntXfAsync, gCntXfAsyncDrop;
+static SInt64 gCntXfFlips, gCntXfGpuFlips, gCntXfMaps, gCntXfHomes, gCntXfIdleHomes, gCntXfKept, gCntXfCopied, gCntXfAsync, gCntXfAsyncDrop;
 static char gXfGgtt[192] = "not placed yet (written when debug.nvaccel_xeflip goes to 1)";
 static struct xf gXfExt;
 static xf_u64 gXfExtPte[XF_SLOTS][XF_SLOT_PAGES];
@@ -120,6 +121,47 @@ static void xfPlaceNow(void)
     }
     for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
     gXf.bar = (volatile xf_u8 *)gXeMmio->getVirtualAddress(); gXf.pte = gXfPte;
+    if (a && a->fPCI) {
+        OSObject *prop = a->fPCI->copyProperty("xegfx-xeflip-ggtt-slots");
+        OSData *data = OSDynamicCast(OSData, prop);
+        if (data && data->getLength() >= (unsigned)(2 * XF_SLOTS * sizeof(xf_u32))) {
+            const xf_u32 *resSlots = (const xf_u32 *)data->getBytesNoCopy();
+            bool valid = true;
+            for (int i = 0; i < 2 * XF_SLOTS; i++) {
+                if (!resSlots[i] || (resSlots[i] & 0xfffu)) { valid = false; break; }
+            }
+            if (valid) {
+                gXf.scratch = 0; gXf.scratch_known = 0; gXf.placed = 1;
+                for (int i = 0; i < XF_SLOTS; i++) {
+                    gXf.base[i] = resSlots[i];
+                    gXf.s[i].key = 0; gXf.s[i].lru = 0; gXf.s[i].pages = 0; gXf.s[i].state = 0; gXf.s[i].clear = 0;
+                }
+                snprintf(gXfGgtt, sizeof gXfGgtt, "4 slot(s) %08x %08x %08x %08x; scratch 0; i915-reserved",
+                         gXf.base[0], gXf.base[1], gXf.base[2], gXf.base[3]);
+                IOLockUnlock(l);
+                if (IOLock *el = xfExtLock()) {
+                    IOLockLock(el);
+                    for (int i = 0; i < XF_SLOTS; i++) xfExtRelease(i);
+                    gXfExt.bar = (volatile xf_u8 *)gXeMmio->getVirtualAddress();
+                    gXfExt.pte = gXfExtPte;
+                    gXfExt.pipe = gXfExtPipe;
+                    gXfExt.scratch = 0; gXfExt.scratch_known = 0; gXfExt.placed = 1;
+                    for (int i = 0; i < XF_SLOTS; i++) {
+                        gXfExt.base[i] = resSlots[XF_SLOTS + i];
+                        gXfExt.s[i].key = 0; gXfExt.s[i].lru = 0; gXfExt.s[i].pages = 0; gXfExt.s[i].state = 0; gXfExt.s[i].clear = 0;
+                    }
+                    snprintf(gXfExtGgtt, sizeof gXfExtGgtt, "4 slot(s) %08x %08x %08x %08x; i915-reserved",
+                             gXfExt.base[0], gXfExt.base[1], gXfExt.base[2], gXfExt.base[3]);
+                    IOLockUnlock(el);
+                }
+                if (prop) prop->release();
+                ALOG("xeflip: GGTT reserved: %s | ext: %s", gXfGgtt, gXfExtGgtt);
+                gXfLogs = 0;
+                return;
+            }
+        }
+        if (prop) prop->release();
+    }
     char map[XF_MAP_CHUNKS + 1]; int cand = 0, uni = 0;
     const uint64_t t0 = mach_absolute_time();
     const int n = xf_place(&gXf, map, &cand, &uni);
@@ -134,7 +176,25 @@ static void xfPlaceNow(void)
         gXfExt.pte = gXfExtPte;
         gXfExt.pipe = gXfExtPipe;
         char emap[XF_MAP_CHUNKS + 1]; int ecand = 0, euni = 0;
-        const int en = xf_place_avoid(&gXfExt, gXf.base, XF_SLOTS, emap, &ecand, &euni);
+        int en = xf_place_avoid(&gXfExt, gXf.base, XF_SLOTS, emap, &ecand, &euni);
+        if (en < 2 && n >= 4) {
+            IOLockLock(l);
+            int donateIdx = XF_SLOTS - 1;
+            while (en < 2 && donateIdx >= 2) {
+                const xf_u32 donated = gXf.base[donateIdx];
+                if (donated) {
+                    gXf.base[donateIdx] = 0;
+                    gXf.s[donateIdx].state = 2;
+                    gXfExt.base[en] = donated;
+                    gXfExt.s[en].state = 0;
+                    en++;
+                }
+                donateIdx--;
+            }
+            snprintf(gXfGgtt, sizeof gXfGgtt, "%d slot(s) %08x %08x %08x %08x; scratch %llx; %d/%d ranges free; %llu ms; map %s",
+                     donateIdx + 1, gXf.base[0], gXf.base[1], gXf.base[2], gXf.base[3], gXf.scratch, uni, cand, ns / 1000000ull, map);
+            IOLockUnlock(l);
+        }
         snprintf(gXfExtGgtt, sizeof gXfExtGgtt, "%d slot(s) %08x %08x %08x %08x; %d/%d free",
                  en, gXfExt.base[0], gXfExt.base[1], gXfExt.base[2], gXfExt.base[3], euni, ecand);
         IOLockUnlock(el);
@@ -163,6 +223,7 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
     if (!v && gXeFlip) {
         gXeFlip = 0;
         nvXeFlipAsyncDrain();
+        nvSurfClearAllScaledCompanions();
         if (gXfIdleCall) thread_call_cancel(gXfIdleCall);
         if (IOLock *l = gXfLock) {
             IOLockLock(l);
@@ -190,6 +251,44 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
             nvxeflip_sysctl, "I", "1 = the Intel panel scans WindowServer's composited surface directly (no copy; "
             "places the slots first); 0 = copy every frame (default)");
+static int nvxeflip_panel_park_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v) {
+        __atomic_store_n(&gXeFlipPanelPark, 1, __ATOMIC_RELEASE);
+        nvXeFlipAsyncDrain();
+        nvSurfClearAllScaledCompanions();
+        if (gXfIdleCall) thread_call_cancel(gXfIdleCall);
+        if (IOLock *l = gXfLock) {
+            IOLockLock(l);
+            if (gXf.bar && gXf.boot && gXf.front != gXf.boot) {
+                if (xfHomeWithCopy(NVAccel::gAccel))
+                    OSAddAtomic64(1, &gCntXfHomes);
+            }
+            for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
+            gXf.boot = 0;
+            gXf.front = 0;
+            gXf.wm_saved = 0;
+            gXf.scaler_on = 0;
+            IOLockUnlock(l);
+        }
+    } else {
+        if (IOLock *l = gXfLock) {
+            IOLockLock(l);
+            gXf.boot = 0;
+            gXf.front = 0;
+            gXf.wm_saved = 0;
+            gXf.scaler_on = 0;
+            IOLockUnlock(l);
+        }
+        __atomic_store_n(&gXeFlipPanelPark, 0, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip_panel_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+            nvxeflip_panel_park_sysctl, "I", "1 = park/home internal Pipe A xeflip only while keeping external Pipe C zero-copy active; 0 = active");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scaler, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipScaler, 0,
            "1 = enable Display 14 hardware plane scaler for non-native HiDPI surfaces; 0 = CPU scaled copy fallback");
 SYSCTL_STRING(_debug, OID_AUTO, nvaccel_xeflip_ggtt, CTLFLAG_RD | CTLFLAG_LOCKED, gXfGgtt, sizeof gXfGgtt,
@@ -205,6 +304,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_flip_us, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scale_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfScaleUs, 0, "last anti-aliased SWAR downscale duration, us");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scale_flush, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipScaleFlush, 0, "0 = movntiq+sfence (default, zero-RFO NT stores); 1 = WB+clflushopt+sfence; 2 = WB+clflush+mfence");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_threads, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipThreads, 0, "parallel kernel threads for AA downscaling (1..16, default 16)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_gpu_scale, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipGpuScale, 0, "1 = flip GPU-downscaled companion IOSurface (0 CPU, default 1); 0 = kernel CPU SWAR scale");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_gpu_clflush, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipGpuClflush, 0, "1 = clflushopt GPU companion IOSurface before flip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_gpu_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfGpuFlips, "frames flipped directly from GPU-downscaled companion IOSurface");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_async_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipAsyncFlip, 0, "1 = non-blocking PLANE_SURF write on steady-mode flips (default); 0 = wait SURFLIVE");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_async_worker, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipAsyncWorker, 0, "1 = run xeflip wait+scale+flip on async kernel worker; 0 = synchronous on WindowServer thread");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_pipeline, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipPipeline, 0, "1 = allow 1 xeflip frame in flight ahead of WindowServer completion (default); 0 = wait each frame before signaling");
@@ -222,9 +324,10 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_shutdowns, CTLFLAG_RD | CTLFLAG_LOCK
 
 static void nvXeFlipSysctls(void)
 {
-    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip);          sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scaler);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip);          sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_panel_park); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scaler);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_last_why); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_map_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flip_us);  sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_us); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_flush); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_threads); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_flip); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flips);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_gpu_scale); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_gpu_clflush); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_gpu_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_maps);     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_homes);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_homes); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_kept);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_copied);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_ggtt);
@@ -323,7 +426,7 @@ static void xfIdle(void *, void *)
     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gXfLastFlip, &ns);
     const uint64_t idle = (uint64_t)(gXeFlipIdleMs < 100 ? 100 : gXeFlipIdleMs) * 1000000ull;
     const int curSlot = xf_slot_of(&gXf, gXf.front);
-    if (curSlot >= 0 && xfScaleBufIdxForMd(gXfMd[curSlot]) >= 0) { IOLockUnlock(l); return; }
+    if (curSlot >= 0 && (xfScaleBufIdxForMd(gXfMd[curSlot]) >= 0 || (gXeFlipGpuScale && nvSurfIsScaledCompanionMd(gXfMd[curSlot])))) { IOLockUnlock(l); return; }
     if (gXf.boot && gXf.front != gXf.boot && ns + 2000000ull >= idle) {
         if (xfHomeWithCopy(NVAccel::gAccel)) {
             OSAddAtomic64(1, &gCntXfIdleHomes);
@@ -376,7 +479,7 @@ fail:
 // true: the frame is on the panel (or kept back); false: copy it as before
 static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVDisplayPipe *pipe)
 {
-    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || head != 4 || !s || !a) return false;
+    if (!gXeFlip || __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE) || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || head != 4 || !s || !a) return false;
     if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
     if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return xfNo(-8);
     const unsigned fmt = s->getPixelFormat();
@@ -392,7 +495,12 @@ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface 
     xf_u32 pw = 0, ph = 0, ppitch = 0;
     const int p = xf_pipe_native(bar, &pw, &ph, &ppitch);
     if (p < 0) return xfNo(p);
+    if (gXfExt.placed && p == gXfExtPipe) return xfNo(XF_NO_PIPE);
     if (gXf.boot && gXf.boot_stride) ppitch = (gXf.boot_stride & 0x7ffu) * 64u;
+    if (pw >= 640u && ph >= 480u) {
+        __atomic_store_n(&gXfPanelNativeW, pw, __ATOMIC_RELEASE);
+        __atomic_store_n(&gXfPanelNativeH, ph, __ATOMIC_RELEASE);
+    }
     const bool scaled = (W != pw || H != ph || P != ppitch);
     const bool hwScaleOk = scaled && gXeFlipScaler && (xf_pipe_find(bar, (xf_u32)W, (xf_u32)H, (xf_u32)P, 1) >= 0);
     if (scaled && !hwScaleOk) {
@@ -400,6 +508,86 @@ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface 
             return xfNo(-10);
         nvSurfWaitReady(s->getSurfaceID());
         if (!nvAccelSurfCopyReady(s, head)) { OSAddAtomic64(1, &gCntXfKept); return true; }
+        if (gXeFlipGpuScale) {
+            IOSurface *comp = nvSurfCopyScaledCompanion(s->getSurfaceID());
+            if (comp) {
+                const unsigned long long cw = comp->getWidth(), ch = comp->getHeight(), cp = comp->getBytesPerRow();
+                const unsigned cfmt = comp->getPixelFormat();
+                IOMemoryDescriptor *cmd = comp->getMemoryDescriptor();
+                const unsigned long long cbytes = (unsigned long long)ph * ppitch;
+                if (cw == pw && ch == ph && cp == ppitch && cfmt == fmt && cmd && cmd->getLength() >= cbytes) {
+                    if (gXeFlipGpuClflush) {
+                        if (const void *ckva = pipe->iopMapSurface(comp->getSurfaceID(), cmd, cbytes))
+                            nvXeIopClflushOpt(ckva, (size_t)cbytes);
+                    }
+                    IOLock *cl = xfLock();
+                    if (cl) {
+                        IOLockLock(cl);
+                        gXf.bar = bar; gXf.pte = gXfPte; gXf.pipe = p;
+                        const xf_u64 ckey = (xf_u64)(uintptr_t)cmd;
+                        int ci = xf_lookup(&gXf, ckey);
+                        bool okMap = (ci >= 0);
+                        if (!okMap) {
+                            const xf_u32 cpages = (xf_u32)((cbytes + 4095) >> 12);
+                            if (cpages <= XF_SLOT_PAGES) {
+                                ci = xf_pick(&gXf);
+                                if (ci >= 0) {
+                                    xfRelease(ci);
+                                    if (cmd->prepare() == kIOReturnSuccess) {
+                                        const uint64_t t0 = mach_absolute_time();
+                                        bool whole = true;
+                                        for (xf_u32 k = 0; k < cpages && whole; ) {
+                                            IOByteCount len = 0;
+                                            const addr64_t pa = cmd->getPhysicalSegment((IOByteCount)k << 12, &len, kIOMemoryMapperNone);
+                                            if (!pa || (pa & 0xfff)) { whole = false; break; }
+                                            xf_u32 run = (xf_u32)(len >> 12);
+                                            if (!run) run = 1;
+                                            if (k + run > cpages) run = cpages - k;
+                                            for (xf_u32 seg = 0; seg < run; seg++) gXfPhys[k + seg] = pa + ((addr64_t)seg << 12);
+                                            k += run;
+                                        }
+                                        const int mr = whole ? xf_map(&gXf, ci, ckey, gXfPhys, cpages) : -11;
+                                        if (mr == XF_OK) {
+                                            cmd->retain(); gXfMd[ci] = cmd;
+                                            gXfGeo[ci][0] = pw; gXfGeo[ci][1] = ph; gXfGeo[ci][2] = ppitch;
+                                            gXfIs10[ci] = is10;
+                                            gXfMapUs = (int)nvXeUs(t0);
+                                            OSAddAtomic64(1, &gCntXfMaps);
+                                            okMap = true;
+                                        } else {
+                                            cmd->complete();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (okMap) {
+                            gXfIs10[ci] = is10;
+                            gXfScaleUs = 0;
+                            const uint64_t t1 = mach_absolute_time();
+                            const bool canAsync = gXeFlipAsyncFlip && gXf.boot && gXf.front != gXf.boot &&
+                                                  !gXf.scaler_on && gXf.cur_w == pw && gXf.cur_h == ph && gXf.cur_pitch == ppitch && gXf.cur_10bit == is10;
+                            const int fr = canAsync ? xf_flip_async(&gXf, ci) : xf_flip_scaled(&gXf, ci, pw, ph, ppitch, is10);
+                            gXfFlipUs = (int)nvXeUs(t1);
+                            if (fr == XF_OK) { gXfFb = fb; gXfLastFlip = mach_absolute_time(); }
+                            IOLockUnlock(cl);
+                            ((OSObject *)comp)->release();
+                            if (fr == XF_OK) {
+                                OSAddAtomic64(1, &gCntXfFlips);
+                                const SInt64 gn = OSAddAtomic64(1, &gCntXfGpuFlips);
+                                if (gn < 3 || gn == 600) ALOG("xeflip: GPU-scaled frame #%lld %llux%llu -> %ux%u (slot %d, flip %d us)",
+                                                              (long long)gn + 1, W, H, pw, ph, ci, gXfFlipUs);
+                                xfArmIdle();
+                                return true;
+                            }
+                            return xfNo(fr);
+                        }
+                        IOLockUnlock(cl);
+                    }
+                }
+                ((OSObject *)comp)->release();
+            }
+        }
         IOLock *l = xfLock();
         if (!l) return xfNo(-8);
         IOLockLock(l);
@@ -620,12 +808,23 @@ static bool nvXeFlipAsyncEnsureWorker(void)
     OSCompareAndSwap(1, 0, &gXfAsInit);
     return false;
 }
+static int xfExtUsableCount(void)
+{
+    int ok = 0;
+    if (gXfExt.placed) {
+        for (int i = 0; i < XF_SLOTS; i++)
+            if (gXfExt.base[i] && gXfExt.s[i].state != 2) ok++;
+    }
+    return ok;
+}
 static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
 {
-    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || !s || !a || !gXfExt.placed) return false;
+    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || !s || !a || !gXfExt.placed || xfExtUsableCount() < 2) return false;
     if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
     if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return false;
-    if (s->getPixelFormat() != 0x42475241u) return false;
+    const unsigned fmt = s->getPixelFormat();
+    const int is10 = (fmt == 0x6c313072u) ? 1 : 0;
+    if (fmt != 0x42475241u && !is10) return false;
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     if (!W || !H || P < 4 * W || (P & 63)) return false;
     IOMemoryDescriptor *md = s->getMemoryDescriptor();
@@ -646,7 +845,10 @@ static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
     IOLock *el = xfExtLock();
     if (!el) return false;
     IOLockLock(el);
-    if (gXfExt.pipe != extPipe || (gXfExt.boot && (gXfExt.panel_w != pw || gXfExt.panel_h != ph))) {
+    const xf_u32 hwSurf = xf_rd(bar, XF_PLANE_SURF(extPipe)) & ~0xfffu;
+    const xf_u32 hwLive = xf_rd(bar, XF_PLANE_SURFLIVE(extPipe)) & ~0xfffu;
+    const bool pipeReset = (gXfExt.boot && hwSurf != gXfExt.front && hwLive == hwSurf && xf_slot_of(&gXfExt, hwLive) < 0);
+    if (pipeReset || gXfExt.pipe != extPipe || (gXfExt.boot && (gXfExt.panel_w != pw || gXfExt.panel_h != ph))) {
         for (int j = 0; j < XF_SLOTS; j++) xfExtRelease(j);
         gXfExt.boot = 0; gXfExt.front = 0; gXfExt.wm_saved = 0; gXfExt.scaler_on = 0;
     }
@@ -675,11 +877,13 @@ static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
         if (mr != XF_OK) { md->complete(); IOLockUnlock(el); return false; }
         md->retain(); gXfExtMd[i] = md;
         gXfExtGeo[i][0] = W; gXfExtGeo[i][1] = H; gXfExtGeo[i][2] = P;
-        gXfExtIs10[i] = 0;
+        gXfExtIs10[i] = is10;
     }
+    gXfExtIs10[i] = is10;
     const bool canAsync = gXeFlipAsyncFlip && gXfExt.boot && gXfExt.front != gXfExt.boot &&
-                          gXfExt.cur_w == (xf_u32)W && gXfExt.cur_h == (xf_u32)H && gXfExt.cur_pitch == (xf_u32)P;
-    const int r = canAsync ? xf_flip_async(&gXfExt, i) : xf_flip_scaled(&gXfExt, i, (xf_u32)W, (xf_u32)H, (xf_u32)P, 0);
+                          gXfExt.cur_w == (xf_u32)W && gXfExt.cur_h == (xf_u32)H && gXfExt.cur_pitch == (xf_u32)P &&
+                          gXfExt.cur_10bit == is10;
+    const int r = canAsync ? xf_flip_async(&gXfExt, i) : xf_flip_scaled(&gXfExt, i, (xf_u32)W, (xf_u32)H, (xf_u32)P, is10);
     if (r == XF_OK) gXfExtFb = fb;
     IOLockUnlock(el);
     if (r == XF_OK) { OSAddAtomic64(1, &gCntXfExtFlips); return true; }
@@ -689,6 +893,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
 {
     if (__atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE)) return false;
     if (head == 1) return nvXeFlipExtRunSync(a, fb, s);
+    if (head == 4 && __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE)) return false;
     if (!gXeFlip || !gXeFlipAsyncWorker || head != 4 || !s || !a || !fb || !pipe ||
         (s->getPixelFormat() != 0x42475241u && s->getPixelFormat() != 0x6c313072u) || !gXf.boot || gXf.front == gXf.boot)
         return nvXeFlipRunSync(a, fb, head, s, pipe);
@@ -733,6 +938,7 @@ static void nvXeFlipShutdown(bool permanent)
     }
     gXeFlip = 0;
     nvXeFlipAsyncDrain();
+    nvSurfClearAllScaledCompanions();
     if (gXfIdleCall) thread_call_cancel(gXfIdleCall);
     if (gXfWakeCall) thread_call_cancel(gXfWakeCall);
     IOLock *l = gXfLock;
@@ -741,6 +947,12 @@ static void nvXeFlipShutdown(bool permanent)
         if (xfHomeWithCopy(NVAccel::gAccel)) {
             for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
             xf_forget(&gXf);
+            if (!permanent) {
+                for (int i = 0; i < XF_SLOTS; i++) {
+                    if (gXf.base[i]) { gXf.s[i].state = 0; gXf.s[i].pages = 0; }
+                }
+                gXf.boot = 0; gXf.front = 0; gXf.wm_saved = 0; gXf.scaler_on = 0;
+            }
         }
         IOLockUnlock(l);
     }
@@ -750,6 +962,12 @@ static void nvXeFlipShutdown(bool permanent)
         if (gXfExt.bar && gXfExt.boot) (void)xf_home(&gXfExt);
         for (int i = 0; i < XF_SLOTS; i++) xfExtRelease(i);
         xf_forget(&gXfExt);
+        if (!permanent) {
+            for (int i = 0; i < XF_SLOTS; i++) {
+                if (gXfExt.base[i]) { gXfExt.s[i].state = 0; gXfExt.s[i].pages = 0; }
+            }
+            gXfExt.boot = 0; gXfExt.front = 0; gXfExt.wm_saved = 0; gXfExt.scaler_on = 0;
+        }
         IOLockUnlock(el);
     }
     OSIncrementAtomic(&gXfShutdownCount);

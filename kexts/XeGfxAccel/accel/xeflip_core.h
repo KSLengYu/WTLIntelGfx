@@ -359,9 +359,13 @@ static int xf_lookup(struct xf *x, xf_u64 key)
 static int xf_pick(struct xf *x)
 {
 	int i, best = -1;
+	xf_u32 live = 0;
 
+	if (x->bar && x->pipe >= 0 && x->pipe < 4)
+		live = xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu;
 	for (i = 0; i < XF_SLOTS; i++) {
-		if (x->s[i].state == 2 || xf_slot_addr(x, i) == x->front)
+		xf_u32 addr = xf_slot_addr(x, i);
+		if (x->s[i].state == 2 || addr == x->front || (live && addr == live))
 			continue;
 		if (best < 0 || x->s[i].lru < x->s[best].lru)
 			best = i;
@@ -602,7 +606,7 @@ static int xf_home(struct xf *x)
  * (stale data), '#' real entries, 's' a slot.
  */
 #define XF_PLACE_LO		0x08000000u
-#define XF_PLACE_HI		0xf0000000u
+#define XF_PLACE_HI		0xfa000000u
 #define XF_PLACE_MID		0xb8000000u
 #define XF_PLACE_MAX		((XF_PLACE_HI - XF_PLACE_LO) / XF_SLOT_STRIDE)
 #define XF_MAP_CHUNKS		64

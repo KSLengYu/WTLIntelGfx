@@ -81,6 +81,8 @@
 #define D_PIPE_MISC_A		0x70030u
 #define D_PIPE_CHICKEN_A	0x70038u
 #define D_PIPE_FRMCOUNT_A	0x70040u
+#define D_CUR_CTL_A		0x70080u
+#define D_CUR_BASE_A		0x70084u
 #define D_CUR_WM0_A		0x70140u
 #define D_CUR_WM_TRANS_A	0x70168u
 #define D_CUR_BUF_CFG_A		0x7017cu
@@ -199,6 +201,8 @@ struct xg_disp_s3_state {
 	u8 tcon_ctl;
 	u8 tcon_nits[4];
 	u8 has_tcon;
+	u8 edp_bl[8];
+	u8 has_edp_bl;
 
 	/* Transcoder A / Pipe A / VRR / Watermarks / Plane 1A */
 	u32 trans_clk_sel;
@@ -225,6 +229,9 @@ struct xg_disp_s3_state {
 	u32 ggtt_surf;
 	u32 ggtt_pages;
 	u64 *ggtt_ptes;
+
+	/* Runtime MUX state */
+	u8 mux_parked;
 };
 
 static struct xg_disp_s3_state s3d;
@@ -716,6 +723,10 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
 		}
 	}
 
+	/* Snapshot VESA eDP backlight DPCD 0x720..0x727 (dGPU drivers switch 0x720/0x721/0x724) */
+	if (dpcd_rd(mmio, 0x720u, s3d.edp_bl, 8) == 8)
+		s3d.has_edp_bl = 1;
+
 	/* Snapshot GOP framebuffer GGTT PTEs so S3 wake restores the exact boot scanout */
 	stride = (s3d.plane_stride & 0x7ffu) * 64u;
 	h = ((s3d.plane_size >> 16) & 0xfffu) + 1u;
@@ -742,9 +753,10 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
 	}
 
 	s3d.valid = true;
-	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp115=%02x pll0=%02x%02x%02x%02x)\n",
+	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp107=%02x dp10a=%02x dp115=%02x bl=%u pll0=%02x%02x%02x%02x)\n",
 	       s3d.plane_surf, s3d.ggtt_pages, s3d.vtotal, s3d.cdclk_ctl, s3d.cdclk_pll_enable,
-	       s3d.lane_count_set, s3d.link_rate_set,
+	       s3d.lane_count_set, s3d.downspread_ctrl, s3d.edp_cfg_set, s3d.link_rate_set,
+	       (unsigned)s3d.has_edp_bl,
 	       s3d.c10_pll[0], s3d.c10_pll[1], s3d.c10_pll[2], s3d.c10_pll[3]);
 	pci_dev_put(pdev);
 	return 0;
@@ -756,7 +768,7 @@ xg_i915_display_s3_suspend(void)
 	struct drm_i915_private *i915;
 	struct pci_dev *pdev;
 	volatile u8 *mmio;
-	u8 tnits[4];
+	u8 tnits[4], dp107 = 0;
 	int i;
 
 	if (!s3d.valid)
@@ -774,8 +786,11 @@ xg_i915_display_s3_suspend(void)
 			s3d.plane_wm[i] = d_rd(mmio, D_PLANE_WM0_1_A + (u32)i * 4u);
 		s3d.plane_wm_trans = d_rd(mmio, D_PLANE_WM_TRANS_1_A);
 		s3d.plane_buf_cfg = d_rd(mmio, D_PLANE_BUF_CFG_1_A);
-		if (s3d.has_tcon && dpcd_rd(mmio, 0x354u, tnits, 4) == 4)
+		if (s3d.has_tcon && dpcd_rd(mmio, 0x354u, tnits, 4) == 4 &&
+		    (tnits[0] | tnits[1] | tnits[2] | tnits[3]) != 0)
 			memcpy(s3d.tcon_nits, tnits, 4);
+		if (dpcd_rd(mmio, 0x107u, &dp107, 1) == 1)
+			s3d.downspread_ctrl = dp107;
 	}
 	pci_dev_put(pdev);
 }
@@ -808,53 +823,75 @@ xg_i915_display_s3_resume(void)
 		return 0;
 	}
 
-	/* 1. Core, Power Wells, CDCLK, DBUF, MBUS, PMdemand */
-	d_wr(mmio, D_DC_STATE_EN, 0);
-	d_wr(mmio, D_NDE_RSTWRN_OPT, s3d.nde_rstwrn_opt);
-	d_wr(mmio, D_GEN8_CHICKEN_DCPR_1, s3d.chicken_dcpr_1);
-	d_wr(mmio, D_SOUTH_CHICKEN1, s3d.south_chicken1);
-	d_wr(mmio, D_RAWCLK_FREQ, s3d.rawclk_freq);
+	/* 1. Core, Power Wells, CDCLK, DBUF, MBUS, PMdemand (skip already-live blocks for runtime MUX return) */
+	bool need_pmdemand = false;
+	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x1u) || !(d_rd(mmio, D_CDCLK_PLL_ENABLE) & (1u << 30))) {
+		d_wr(mmio, D_DC_STATE_EN, 0);
+		d_wr(mmio, D_NDE_RSTWRN_OPT, s3d.nde_rstwrn_opt);
+		d_wr(mmio, D_GEN8_CHICKEN_DCPR_1, s3d.chicken_dcpr_1);
+		d_wr(mmio, D_SOUTH_CHICKEN1, s3d.south_chicken1);
+		d_wr(mmio, D_RAWCLK_FREQ, s3d.rawclk_freq);
+		need_pmdemand = true;
+	}
 
 	/* Enable PW_1 */
-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x2u);
-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x1u, 0x1u, 5000);
-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 26, 1u << 26, 5000);
+	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x1u)) {
+		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x2u);
+		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x1u, 0x1u, 5000);
+		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 26, 1u << 26, 5000);
+		need_pmdemand = true;
+	}
 
-	/* Enable CDCLK PLL + squash + CDCLK_CTL */
-	d_wr(mmio, D_CDCLK_SQUASH_CTL, 0);
-	val = s3d.cdclk_pll_enable & 0xffu;
-	d_wr(mmio, D_CDCLK_PLL_ENABLE, val);
-	d_wr(mmio, D_CDCLK_PLL_ENABLE, val | (1u << 31));
-	(void)d_wait_mask(mmio, D_CDCLK_PLL_ENABLE, 1u << 30, 1u << 30, 5000);
-	d_wr(mmio, D_CDCLK_SQUASH_CTL, s3d.cdclk_squash_ctl);
-	d_wr(mmio, D_CDCLK_CTL, s3d.cdclk_ctl);
+	/* Enable CDCLK PLL + squash + CDCLK_CTL (never glitch an already-locked PLL) */
+	if (!(d_rd(mmio, D_CDCLK_PLL_ENABLE) & (1u << 30))) {
+		d_wr(mmio, D_CDCLK_SQUASH_CTL, 0);
+		val = s3d.cdclk_pll_enable & 0xffu;
+		d_wr(mmio, D_CDCLK_PLL_ENABLE, val);
+		d_wr(mmio, D_CDCLK_PLL_ENABLE, val | (1u << 31));
+		(void)d_wait_mask(mmio, D_CDCLK_PLL_ENABLE, 1u << 30, 1u << 30, 5000);
+		d_wr(mmio, D_CDCLK_SQUASH_CTL, s3d.cdclk_squash_ctl);
+		d_wr(mmio, D_CDCLK_CTL, s3d.cdclk_ctl);
+		need_pmdemand = true;
+	}
 
 	/* MBUS & DBUF */
-	d_wr(mmio, D_MBUS_CTL, s3d.mbus_ctl);
-	d_wr(mmio, D_MBUS_ABOX_CTL0, s3d.mbus_abox[0]);
-	d_wr(mmio, D_MBUS_ABOX_CTL1, s3d.mbus_abox[1]);
-	d_wr(mmio, D_MBUS_ABOX_CTL2, s3d.mbus_abox[2]);
-	d_wr(mmio, D_DBUF_CTL_S0, s3d.dbuf_ctl_s0 | (1u << 31));
-	(void)d_wait_mask(mmio, D_DBUF_CTL_S0, 1u << 30, 1u << 30, 5000);
-	if (s3d.dbuf_ctl_s1 & (1u << 31)) {
+	if (!(d_rd(mmio, D_DBUF_CTL_S0) & (1u << 30))) {
+		d_wr(mmio, D_MBUS_CTL, s3d.mbus_ctl);
+		d_wr(mmio, D_MBUS_ABOX_CTL0, s3d.mbus_abox[0]);
+		d_wr(mmio, D_MBUS_ABOX_CTL1, s3d.mbus_abox[1]);
+		d_wr(mmio, D_MBUS_ABOX_CTL2, s3d.mbus_abox[2]);
+		d_wr(mmio, D_DBUF_CTL_S0, s3d.dbuf_ctl_s0 | (1u << 31));
+		(void)d_wait_mask(mmio, D_DBUF_CTL_S0, 1u << 30, 1u << 30, 5000);
+		need_pmdemand = true;
+	}
+	if ((s3d.dbuf_ctl_s1 & (1u << 31)) && !(d_rd(mmio, D_DBUF_CTL_S1) & (1u << 30))) {
 		d_wr(mmio, D_DBUF_CTL_S1, s3d.dbuf_ctl_s1 | (1u << 31));
 		(void)d_wait_mask(mmio, D_DBUF_CTL_S1, 1u << 30, 1u << 30, 5000);
+		need_pmdemand = true;
 	}
 
 	/* Enable PW_2 and PW_A */
-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x8u);
-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x4u, 0x4u, 5000);
-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 25, 1u << 25, 5000);
-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x800u);
-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x400u, 0x400u, 5000);
-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 21, 1u << 21, 5000);
+	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x4u)) {
+		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x8u);
+		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x4u, 0x4u, 5000);
+		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 25, 1u << 25, 5000);
+		need_pmdemand = true;
+	}
+	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x400u)) {
+		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x800u);
+		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x400u, 0x400u, 5000);
+		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 21, 1u << 21, 5000);
+		need_pmdemand = true;
+	}
 
-	/* Program PMdemand */
-	(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
-	d_wr(mmio, D_PMDEMAND_REQ0, s3d.pmdemand[0]);
-	d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] & ~(1u << 31));
-	d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] | (1u << 31));
-	(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
+	/* Program PMdemand only when core/power wells were re-initialized */
+	if (need_pmdemand) {
+		(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
+		d_wr(mmio, D_PMDEMAND_REQ0, s3d.pmdemand[0]);
+		d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] & ~(1u << 31));
+		d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] | (1u << 31));
+		(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
+	}
 
 	/* 2. Panel Power Sequencer (PPS) & AUX A */
 	d_wr(mmio, D_PP_ON_DELAYS, s3d.pp_on_delays);
@@ -951,6 +988,7 @@ xg_i915_display_s3_resume(void)
 	/* Write DPCD link config (NEVER write 0x100 when eDP 1.4 uses 0x115!) */
 	(void)dpcd_wr1(mmio, 0x107u, s3d.downspread_ctrl);
 	(void)dpcd_wr1(mmio, 0x108u, s3d.coding_set);
+	(void)dpcd_wr1(mmio, 0x10au, s3d.edp_cfg_set);
 	if (s3d.link_bw_set != 0) {
 		(void)dpcd_wr1(mmio, 0x100u, s3d.link_bw_set);
 		(void)dpcd_wr1(mmio, 0x101u, s3d.lane_count_set);
@@ -1034,6 +1072,7 @@ xg_i915_display_s3_resume(void)
 	d_wr(mmio, D_DP_TP_CTL_A, (s3d.dp_tp_ctl & ~(7u << 8)) | (3u << 8) | (1u << 31));
 	(void)d_rd(mmio, D_DP_TP_CTL_A);
 	(void)dpcd_wr1(mmio, 0x102u, 0x00u);
+	(void)dpcd_wr1(mmio, 0x10au, s3d.edp_cfg_set);
 
 	/* 5. Transcoder A, Pipe A, VRR, Watermarks, GGTT PTEs, Primary Plane 1A */
 	d_wr(mmio, D_PIPE_SRCSZ_A, s3d.pipe_srcsz);
@@ -1101,13 +1140,22 @@ xg_i915_display_s3_resume(void)
 	/* Clear temporary VDD force while keeping PANEL_POWER_ON | BACKLIGHT_ENABLE */
 	d_wr(mmio, D_PP_CONTROL, s3d.pp_control);
 
-	/* Restore Intel TCON AUX backlight */
+	/* Restore boot VESA eDP backlight DPCD before Intel TCON nits control */
+	if (s3d.has_edp_bl)
+		(void)dpcd_wr(mmio, 0x720u, s3d.edp_bl, 8);
+
+	/* Restore Intel TCON AUX backlight (9 bytes clears dGPU OUI device string at 0x303..0x308) */
 	if (s3d.has_tcon) {
-		static const u8 oui[3] = { 0x00u, 0xaau, 0x01u };
+		static const u8 oui[9] = { 0x00u, 0xaau, 0x01u, 0, 0, 0, 0, 0, 0 };
 		u8 ctl = 0;
-		(void)dpcd_wr(mmio, 0x300u, oui, 3);
+		(void)dpcd_wr(mmio, 0x300u, oui, 9);
 		msleep(30);
-		(void)dpcd_wr(mmio, 0x354u, s3d.tcon_nits, 4);
+		if (s3d.mux_parked) {
+			static const u8 zero_nits[4] = { 0, 0, 0, 0 };
+			(void)dpcd_wr(mmio, 0x354u, zero_nits, 4);
+		} else {
+			(void)dpcd_wr(mmio, 0x354u, s3d.tcon_nits, 4);
+		}
 		if (dpcd_rd(mmio, 0x344u, &ctl, 1) == 1 && !(ctl & 0x10u))
 			(void)dpcd_wr1(mmio, 0x344u, (u8)(ctl | 0x10u));
 	}
@@ -1125,6 +1173,142 @@ xg_i915_display_s3_resume(void)
 	       d_rd(mmio, D_PLANE_SURF_1_A),
 	       d_rd(mmio, D_CUR_BUF_CFG_A),
 	       d_rd(mmio, D_PLANE_BUF_CFG_1_A));
+	if (cr_ok && eq_ok && frm1 != frm0)
+		s3d.mux_parked = 0;
 	pci_dev_put(pdev);
 	return (cr_ok && eq_ok && frm1 != frm0) ? 0 : -EIO;
+}
+
+int
+xg_i915_display_mux_status(void)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	volatile u8 *mmio;
+	int mask = 0;
+
+	if (s3d.valid)
+		mask |= 0x01;
+	if (s3d.has_tcon)
+		mask |= 0x10;
+	if (s3d.mux_parked)
+		mask |= 0x20;
+	i915 = xg_disp_find_i915(&pdev);
+	if (!i915)
+		return mask;
+	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
+	if (mmio) {
+		if (d_rd(mmio, D_TRANS_CONF_A) & 0x80000000u)
+			mask |= 0x02;
+		if (d_rd(mmio, D_DDI_BUF_CTL_A) & 0x80000000u)
+			mask |= 0x04;
+		if (d_rd(mmio, D_PP_STATUS) & 0x80000000u)
+			mask |= 0x08;
+	}
+	pci_dev_put(pdev);
+	return mask;
+}
+
+int
+xg_i915_display_mux_teardown(void)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	volatile u8 *mmio;
+	u32 frm0, v;
+	int i;
+
+	if (!s3d.valid)
+		return -EINVAL;
+	xg_i915_display_s3_suspend();
+	i915 = xg_disp_find_i915(&pdev);
+	if (!i915)
+		return -ENODEV;
+	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
+	if (!mmio) {
+		pci_dev_put(pdev);
+		return -ENODEV;
+	}
+	if (!(d_rd(mmio, D_TRANS_CONF_A) & 0x80000000u)) {
+		s3d.mux_parked = 1;
+		printf("xegfx: display mux teardown skipped (Transcoder A already off)\n");
+		pci_dev_put(pdev);
+		return 0;
+	}
+
+	/* 0. Blank OLED backlight to 0 nits before tearing down eDP & switching MUX */
+	if (s3d.has_tcon) {
+		static const u8 zero_nits[4] = { 0, 0, 0, 0 };
+		(void)dpcd_wr(mmio, 0x354u, zero_nits, 4);
+		msleep(10);
+	}
+
+	/* 1. Disable Cursor A & Primary Plane 1A, wait up to 1 frame (25 ms) */
+	if (d_rd(mmio, D_CUR_CTL_A) != 0) {
+		d_wr(mmio, D_CUR_CTL_A, 0);
+		d_wr(mmio, D_CUR_BASE_A, 0);
+	}
+	frm0 = d_rd(mmio, D_PIPE_FRMCOUNT_A);
+	v = d_rd(mmio, D_PLANE_CTL_1_A);
+	if (v & 0x80000000u) {
+		d_wr(mmio, D_PLANE_CTL_1_A, v & ~0x80000000u);
+		d_wr(mmio, D_PLANE_SURF_1_A, d_rd(mmio, D_PLANE_SURF_1_A));
+		for (i = 0; i < 25; i++) {
+			if (d_rd(mmio, D_PIPE_FRMCOUNT_A) != frm0)
+				break;
+			msleep(1);
+		}
+	}
+
+	/* 2. Disable VRR & Transcoder A */
+	v = d_rd(mmio, D_TRANS_VRR_CTL_A);
+	if (v & 0x80000000u) {
+		d_wr(mmio, D_TRANS_VRR_CTL_A, v & ~0x80000000u);
+		(void)d_wait_mask(mmio, D_TRANS_VRR_CTL_A, 1u << 30, 0, 20000);
+	}
+	d_wr(mmio, D_TRANS_CONF_A, d_rd(mmio, D_TRANS_CONF_A) & ~0x80000000u);
+	(void)d_wait_mask(mmio, D_TRANS_CONF_A, 1u << 30, 0, 50000);
+
+	/* 3. Disable TRANS_DDI_FUNC_CTL_A */
+	d_wr(mmio, D_TRANS_DDI_FUNC_CTL_A, d_rd(mmio, D_TRANS_DDI_FUNC_CTL_A) & ~0x80000000u);
+
+	/* 4. Disable DDI_BUF_CTL_A and wait PHY_IDLE == 1 */
+	d_wr(mmio, D_DDI_BUF_CTL_A, d_rd(mmio, D_DDI_BUF_CTL_A) & ~0x80000000u);
+	(void)d_wait_mask(mmio, D_PORT_BUF_CTL1_A, 1u << 7, 1u << 7, 5000);
+
+	/* 5. Disable D2D link, then DP_TP_CTL_A (matches Display 14 xgd_teardown_traced order) */
+	d_wr(mmio, D_PORT_BUF_CTL1_A, d_rd(mmio, D_PORT_BUF_CTL1_A) & ~(1u << 29));
+	(void)d_wait_mask(mmio, D_PORT_BUF_CTL1_A, 1u << 28, 0, 5000);
+	d_wr(mmio, D_DP_TP_CTL_A, d_rd(mmio, D_DP_TP_CTL_A) & ~0x80000000u);
+
+	/* 6. Clear TRANS_CLK_SEL_A and PCLK_PLL_REQUEST */
+	d_wr(mmio, D_TRANS_CLK_SEL_A, 0);
+	d_wr(mmio, D_PORT_CLOCK_CTL_A, d_rd(mmio, D_PORT_CLOCK_CTL_A) & ~(1u << 31));
+	(void)d_wait_mask(mmio, D_PORT_CLOCK_CTL_A, 1u << 30, 0, 10000);
+
+	/* 7. C10 PHY powerdown, lane reset assert, refclk release */
+	c10_powerdown_change(mmio, 0x3u);
+	d_wr(mmio, D_PORT_BUF_CTL2_A, d_rd(mmio, D_PORT_BUF_CTL2_A) | (3u << 30));
+	(void)d_wait_mask(mmio, D_PORT_BUF_CTL2_A, 3u << 28, 3u << 28, 5000);
+	d_wr(mmio, D_PORT_CLOCK_CTL_A, d_rd(mmio, D_PORT_CLOCK_CTL_A) & ~(1u << 29));
+	(void)d_wait_mask(mmio, D_PORT_CLOCK_CTL_A, 1u << 28, 0, 5000);
+
+	/* 8. Preserve D_PP_CONTROL so panel VDD/BL remain up across the MUX switch */
+	s3d.mux_parked = 1;
+	printf("xegfx: display mux teardown done (tconf=%08x ddi=%08x pbuf1=%08x pclk=%08x ppst=%08x)\n",
+	       d_rd(mmio, D_TRANS_CONF_A),
+	       d_rd(mmio, D_DDI_BUF_CTL_A),
+	       d_rd(mmio, D_PORT_BUF_CTL1_A),
+	       d_rd(mmio, D_PORT_CLOCK_CTL_A),
+	       d_rd(mmio, D_PP_STATUS));
+	pci_dev_put(pdev);
+	return 0;
+}
+
+int
+xg_i915_display_mux_bringup(void)
+{
+	if (!s3d.valid)
+		return -EINVAL;
+	return xg_i915_display_s3_resume();
 }

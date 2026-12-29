@@ -672,6 +672,8 @@ XeGfxIntelExtFramebuffer::start(IOService *provider)
 	rebuildModesLocked();
 	if (fActive)
 		publishTimingLocked(fInfo.active_mode);
+	else if (fModeCount > 0)
+		publishTimingLocked(fModes[0].timing);
 	updateStatusLocked();
 	IOLockUnlock(fLock);
 
@@ -1104,6 +1106,10 @@ XeGfxIntelExtFramebuffer::getAttribute(IOSelect attr, uintptr_t *value)
 		if (value) *value = 1;
 		return kIOReturnSuccess;
 	}
+	if (attr == kIOHardwareCursorAttribute) {
+		if (value) *value = 0;
+		return kIOReturnSuccess;
+	}
 	return IOFramebuffer::getAttribute(attr, value);
 }
 
@@ -1285,18 +1291,31 @@ XeGfxIntelExtFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wait,
 		if (!r || r->version != NVRM_VRAM_ABI_VERSION)
 			return kIOReturnBadArgument;
 		IOLockLock(fLock);
-		if (!fInfo.scanout_kva || !fInfo.width || !fInfo.height || !fInfo.pitch) {
+		if (!fInfo.scanout_kva) {
+			IOLockUnlock(fLock);
+			return kIOReturnNotReady;
+		}
+		uint32_t w = fInfo.width;
+		uint32_t h = fInfo.height;
+		uint32_t p = fInfo.pitch;
+		if (!w || !h || !p) {
+			w = 1920u;
+			h = 1080u;
+			p = (w * 4u + 63u) & ~63u;
+		}
+		unsigned long long bytes = (unsigned long long)p * h;
+		if (fInfo.scanout_bytes && bytes > fInfo.scanout_bytes) {
 			IOLockUnlock(fLock);
 			return kIOReturnNotReady;
 		}
 		r->handle = fInfo.scanout_md;
 		r->kva = fInfo.scanout_kva;
 		r->phys = fInfo.scanout_phys ? fInfo.scanout_phys : (0x100000000ULL + (uint64_t)fInfo.surf_ggtt);
-		r->actualSize = (unsigned long long)fInfo.pitch * fInfo.height;
-		r->size = r->actualSize;
-		r->width = fInfo.width;
-		r->height = fInfo.height;
-		r->pitch = fInfo.pitch;
+		r->actualSize = bytes;
+		r->size = bytes;
+		r->width = w;
+		r->height = h;
+		r->pitch = p;
 		IOLockUnlock(fLock);
 		return kIOReturnSuccess;
 	}
