@@ -1000,17 +1000,86 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
+static _Atomic uint32_t g_hostbuf_reap_inflight;
+static BOOL nvmtl_hostbuf_reap_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_XE_SYNC_HOSTBUF_FREE");
+        on = (nvmtl_vk_vendor() == 0x8086 && !(e && e[0] == '1')) ? 1 : 0;
+    }
+    return on != 0;
+}
+static dispatch_queue_t nvmtl_hostbuf_reap_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.nvmtl.hostbuf-reap", attr);
+    });
+    return q;
+}
+static BOOL nvmtl_hostbuf_reap_async(nvk_buffer *hb, IOSurfaceRef surf, BOOL surfOwned) {
+    if (!nvmtl_hostbuf_reap_enabled() || !hb || !hb->buf) return NO;
+    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= 64u) return NO;
+    nvk_buffer copy = *hb;
+    memset(hb, 0, sizeof *hb);
+    IOSurfaceRef holdSurf = NULL;
+    if (surf) {
+        if (surfOwned) holdSurf = surf;
+        else { CFRetain(surf); holdSurf = surf; }
+    }
+    atomic_fetch_add_explicit(&g_hostbuf_reap_inflight, 1u, memory_order_relaxed);
+    dispatch_async(nvmtl_hostbuf_reap_queue(), ^{
+        nvk_buffer tmp = copy;
+        nvmtl_vk_buffer_destroy(&tmp);
+        if (holdSurf) CFRelease(holdSurf);
+        atomic_fetch_sub_explicit(&g_hostbuf_reap_inflight, 1u, memory_order_relaxed);
+    });
+    return YES;
+}
+static BOOL nvmtl_imported_buf_reap_async(nvk_buffer *b, nvk_buffer *shadow,
+                                          uint64_t *hostAlias, uint64_t *hostAliasLen,
+                                          void (^deallocBlock)(void *, NSUInteger),
+                                          void *dptr, NSUInteger dlen) {
+    if (!nvmtl_hostbuf_reap_enabled()) return NO;
+    const BOOL bImp = b && b->buf && b->imported;
+    const BOOL sImp = shadow && shadow->buf && shadow->imported;
+    if (!bImp && !sImp) return NO;
+    if (atomic_load_explicit(&g_hostbuf_reap_inflight, memory_order_relaxed) >= 64u) return NO;
+    nvk_buffer bCopy = {0}, sCopy = {0};
+    if (bImp) { bCopy = *b; memset(b, 0, sizeof *b); }
+    if (sImp) { sCopy = *shadow; memset(shadow, 0, sizeof *shadow); }
+    uint64_t alias = 0, aliasLen = 0;
+    if (hostAlias && hostAliasLen && *hostAlias) {
+        alias = *hostAlias; aliasLen = *hostAliasLen;
+        *hostAlias = 0; *hostAliasLen = 0;
+    }
+    atomic_fetch_add_explicit(&g_hostbuf_reap_inflight, 1u, memory_order_relaxed);
+    dispatch_async(nvmtl_hostbuf_reap_queue(), ^{
+        if (bCopy.buf) { nvk_buffer tmp = bCopy; nvmtl_vk_buffer_destroy(&tmp); }
+        if (sCopy.buf) { nvk_buffer tmp = sCopy; nvmtl_vk_buffer_destroy(&tmp); }
+        if (alias) mach_vm_deallocate(mach_task_self(), alias & ~(uint64_t)vm_page_mask, aliasLen);
+        if (deallocBlock) deallocBlock(dptr, dlen);
+        atomic_fetch_sub_explicit(&g_hostbuf_reap_inflight, 1u, memory_order_relaxed);
+    });
+    return YES;
+}
 - (void)dealloc {
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
-    nvmtl_host_alias_free(self);   // <xegfx> before the deallocator: the caller may free the pages there
+    void *dptr = _hostPtr ?: (_shadow.imported ? _shadow.map : _b.map);
+    NSUInteger dlen = (NSUInteger)(_hostLen ?: (_shadow.imported ? _shadow.size : _b.size));
+    void (^d)(void *, NSUInteger) = _hostDealloc;
+    _hostDealloc = nil;
+    const BOOL asyncReaped = nvmtl_imported_buf_reap_async(&_b, &_shadow, &_hostAlias, &_hostAliasLen, d, dptr, dlen);
+    if (_b.buf) nvmtl_vk_buffer_retire(&_b);
+    if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    if (!asyncReaped) nvmtl_host_alias_free(self);   // <xegfx> before the deallocator: the caller may free the pages there
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+    if (!asyncReaped && d) d(dptr, dlen); }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -1041,9 +1110,57 @@ static int nvmtl_ws_ro_tile4_on(void) {
     }
     return on;
 }
+#define NVMTL_RO_TILE4_HARD_MAX 32u
+#define NVMTL_RO_TILE4_GRACE_NS 50000000ull
+typedef struct {
+    __unsafe_unretained NVMTLTexture *tex;
+    size_t bytes;
+} nvmtl_ro_tile4_ent;
 static os_unfair_lock g_ro_tile4_lk = OS_UNFAIR_LOCK_INIT;
 static uint32_t g_ro_tile4_cnt;
 static size_t g_ro_tile4_bytes;
+static nvmtl_ro_tile4_ent g_ro_tile4_ents[NVMTL_RO_TILE4_HARD_MAX];
+static uint32_t g_ro_tile4_ent_n;
+static uint32_t nvmtl_ro_tile4_max_slots(void) {
+    static uint32_t v;
+    if (!v) {
+        const char *e = getenv("NVMTL_XE_RO_TILE4_MAX");
+        long n = e ? strtol(e, NULL, 10) : 16;
+        v = (n < 1) ? 1u : (n > (long)NVMTL_RO_TILE4_HARD_MAX ? NVMTL_RO_TILE4_HARD_MAX : (uint32_t)n);
+    }
+    return v;
+}
+static size_t nvmtl_ro_tile4_max_bytes(void) {
+    static size_t v;
+    if (!v) {
+        const char *e = getenv("NVMTL_XE_RO_TILE4_MB");
+        long mb = e ? strtol(e, NULL, 10) : 192;
+        if (mb < 16) mb = 16;
+        if (mb > 2048) mb = 2048;
+        v = (size_t)mb * 1024u * 1024u;
+    }
+    return v;
+}
+static void nvmtl_ro_tile4_reg_remove_locked(NVMTLTexture *r) {
+    for (uint32_t i = 0; i < g_ro_tile4_ent_n; i++) {
+        if (g_ro_tile4_ents[i].tex == r) {
+            g_ro_tile4_ents[i] = g_ro_tile4_ents[--g_ro_tile4_ent_n];
+            g_ro_tile4_ents[g_ro_tile4_ent_n].tex = nil;
+            g_ro_tile4_ents[g_ro_tile4_ent_n].bytes = 0;
+            return;
+        }
+    }
+}
+static void nvmtl_ro_tile4_reg_add_locked(NVMTLTexture *r, size_t bytes) {
+    for (uint32_t i = 0; i < g_ro_tile4_ent_n; i++) {
+        if (g_ro_tile4_ents[i].tex == r) { g_ro_tile4_ents[i].bytes = bytes; return; }
+    }
+    if (g_ro_tile4_ent_n < NVMTL_RO_TILE4_HARD_MAX) {
+        g_ro_tile4_ents[g_ro_tile4_ent_n].tex = r;
+        g_ro_tile4_ents[g_ro_tile4_ent_n].bytes = bytes;
+        g_ro_tile4_ent_n++;
+    }
+}
 static void nvmtl_ws_ro_tile4_invalidate(NVMTLTexture *r) {
     if (!r) return;
     r->_roTile4Valid = NO;
@@ -1054,6 +1171,7 @@ static void nvmtl_ws_ro_tile4_release(NVMTLTexture *r) {
     nvk_image img = {0};
     BOOL had = NO;
     os_unfair_lock_lock(&g_ro_tile4_lk);
+    nvmtl_ro_tile4_reg_remove_locked(r);
     if (r->_roTile4.img) {
         img = r->_roTile4;
         memset(&r->_roTile4, 0, sizeof r->_roTile4);
@@ -1064,30 +1182,86 @@ static void nvmtl_ws_ro_tile4_release(NVMTLTexture *r) {
     }
     r->_roTile4Valid = NO;
     r->_roTile4Streak = 0;
+    r->_roTile4UseNs = 0;
     os_unfair_lock_unlock(&g_ro_tile4_lk);
     if (had) nvmtl_vk_image_destroy(&img);
 }
 static void *nvmtl_ws_ro_tile4_populate(NVMTLCommandBuffer *cb, NVMTLTexture *r, uint32_t curSeed) {
     if (!cb || !cb->_c.cb || cb->_c.in_rp || !r || !r->_surf) return NULL;
     if (r->_roTile4Streak < 4u || IOSurfaceGetSeed(r->_surf) != curSeed) return NULL;
-    if (!r->_roTile4.img) {
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL hasImg = NO;
+    os_unfair_lock_lock(&g_ro_tile4_lk);
+    hasImg = (r->_roTile4.img != NULL);
+    if (hasImg) r->_roTile4UseNs = nowNs;
+    os_unfair_lock_unlock(&g_ro_tile4_lk);
+    if (!hasImg) {
         const size_t est = (size_t)r->_i.w * r->_i.h * 4u;
+        const uint32_t maxSlots = nvmtl_ro_tile4_max_slots();
+        const size_t maxBytes = nvmtl_ro_tile4_max_bytes();
+        nvk_image evicted[NVMTL_RO_TILE4_HARD_MAX];
+        uint32_t evN = 0;
         BOOL allowed = NO;
         os_unfair_lock_lock(&g_ro_tile4_lk);
-        if (g_ro_tile4_cnt < 4u && g_ro_tile4_bytes + est <= 128u * 1024u * 1024u) {
-            g_ro_tile4_cnt++;
-            g_ro_tile4_bytes += est;
-            allowed = YES;
+        if (r->_roTile4.img) {
+            r->_roTile4UseNs = nowNs;
+            hasImg = YES;
+        } else {
+            while (g_ro_tile4_cnt >= maxSlots || g_ro_tile4_bytes + est > maxBytes) {
+                uint32_t vicIdx = NVMTL_RO_TILE4_HARD_MAX;
+                uint64_t oldest = UINT64_MAX;
+                for (uint32_t i = 0; i < g_ro_tile4_ent_n; i++) {
+                    NVMTLTexture *cand = g_ro_tile4_ents[i].tex;
+                    if (!cand || cand == r || !cand->_roTile4.img) continue;
+                    const uint64_t useNs = cand->_roTile4UseNs;
+                    if (nowNs >= useNs && nowNs - useNs < NVMTL_RO_TILE4_GRACE_NS) continue;
+                    if (useNs < oldest) { oldest = useNs; vicIdx = i; }
+                }
+                if (vicIdx >= NVMTL_RO_TILE4_HARD_MAX) break;
+                NVMTLTexture *vic = g_ro_tile4_ents[vicIdx].tex;
+                const size_t vsz = g_ro_tile4_ents[vicIdx].bytes
+                    ? g_ro_tile4_ents[vicIdx].bytes
+                    : (vic->_roTile4.alloc ? vic->_roTile4.alloc : (size_t)vic->_roTile4.w * vic->_roTile4.h * 4u);
+                evicted[evN++] = vic->_roTile4;
+                memset(&vic->_roTile4, 0, sizeof vic->_roTile4);
+                vic->_roTile4Valid = NO;
+                vic->_roTile4Streak = 0;
+                vic->_roTile4UseNs = 0;
+                if (g_ro_tile4_cnt > 0) g_ro_tile4_cnt--;
+                g_ro_tile4_bytes = (g_ro_tile4_bytes >= vsz) ? (g_ro_tile4_bytes - vsz) : 0;
+                g_ro_tile4_ents[vicIdx] = g_ro_tile4_ents[--g_ro_tile4_ent_n];
+                g_ro_tile4_ents[g_ro_tile4_ent_n].tex = nil;
+                g_ro_tile4_ents[g_ro_tile4_ent_n].bytes = 0;
+            }
+            if (g_ro_tile4_cnt < maxSlots && g_ro_tile4_bytes + est <= maxBytes) {
+                g_ro_tile4_cnt++;
+                g_ro_tile4_bytes += est;
+                allowed = YES;
+            }
         }
         os_unfair_lock_unlock(&g_ro_tile4_lk);
+        for (uint32_t i = 0; i < evN; i++) nvmtl_vk_image_destroy(&evicted[i]);
         if (allowed) {
             nvk_image img = {0};
             if (nvmtl_vk_image_create_typed(r->_i.w, r->_i.h, r->_i.fmt, 4u, 0, 1u, 0, 2u, 1u, &img) == 0) {
                 const size_t actual = img.alloc ? img.alloc : est;
+                BOOL discard = NO;
                 os_unfair_lock_lock(&g_ro_tile4_lk);
-                g_ro_tile4_bytes = (g_ro_tile4_bytes >= est) ? (g_ro_tile4_bytes - est + actual) : actual;
-                r->_roTile4 = img;
+                if (!r->_roTile4.img) {
+                    g_ro_tile4_bytes = (g_ro_tile4_bytes >= est) ? (g_ro_tile4_bytes - est + actual) : actual;
+                    r->_roTile4 = img;
+                    r->_roTile4UseNs = nowNs;
+                    nvmtl_ro_tile4_reg_add_locked(r, actual);
+                    hasImg = YES;
+                } else {
+                    if (g_ro_tile4_cnt > 0) g_ro_tile4_cnt--;
+                    g_ro_tile4_bytes = (g_ro_tile4_bytes >= est) ? (g_ro_tile4_bytes - est) : 0;
+                    r->_roTile4UseNs = nowNs;
+                    hasImg = YES;
+                    discard = YES;
+                }
                 os_unfair_lock_unlock(&g_ro_tile4_lk);
+                if (discard) nvmtl_vk_image_destroy(&img);
             } else {
                 os_unfair_lock_lock(&g_ro_tile4_lk);
                 if (g_ro_tile4_cnt > 0) g_ro_tile4_cnt--;
@@ -1096,14 +1270,29 @@ static void *nvmtl_ws_ro_tile4_populate(NVMTLCommandBuffer *cb, NVMTLTexture *r,
             }
         }
     }
-    if (r->_roTile4.img && nvmtl_vk_cmd_copy_image_for_sample(&cb->_c, &r->_i, &r->_roTile4) == 0) {
-        r->_roTile4Seed = curSeed;
-        r->_roTile4Valid = YES;
-        static unsigned n;
-        if (n++ < 8)
-            nvlog_raw("ro-tile4: cached static app surface %u %ux%u seed %u",
-                      (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, curSeed);
-        return r->_roTile4.view;
+    if (hasImg) {
+        nvk_image dst = {0};
+        os_unfair_lock_lock(&g_ro_tile4_lk);
+        if (r->_roTile4.img) { dst = r->_roTile4; r->_roTile4UseNs = nowNs; }
+        os_unfair_lock_unlock(&g_ro_tile4_lk);
+        if (dst.img && nvmtl_vk_cmd_copy_image_for_sample(&cb->_c, &r->_i, &dst) == 0) {
+            void *view = NULL;
+            os_unfair_lock_lock(&g_ro_tile4_lk);
+            if (r->_roTile4.img == dst.img) {
+                r->_roTile4Seed = curSeed;
+                r->_roTile4Valid = YES;
+                r->_roTile4UseNs = nowNs;
+                view = r->_roTile4.view;
+            }
+            os_unfair_lock_unlock(&g_ro_tile4_lk);
+            if (view) {
+                static unsigned n;
+                if (n++ < 8)
+                    nvlog("ro-tile4: cached static app surface %u %ux%u seed %u",
+                          (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, curSeed);
+                return view;
+            }
+        }
     }
     return NULL;
 }
@@ -1128,11 +1317,21 @@ static void *nvmtl_ws_ro_tile4_sample_view(NVMTLCommandBuffer *cb, NVMTLTexture 
     NVMTLTexture *r = nt->_parent ?: nt;
     if (nt->_fmt != r->_fmt || !r->_surf || !r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn) return NULL;
     if (r->_i.mips > 1 || r->_i.layers > 1 || r->_i.mtl_type != 2 || r->_i.bpp != 4) return NULL;
-    if (r->_i.fmt != VK_FORMAT_B8G8R8A8_UNORM && r->_i.fmt != VK_FORMAT_R8G8B8A8_UNORM) return NULL;
+    if (r->_i.fmt != VK_FORMAT_B8G8R8A8_UNORM && r->_i.fmt != VK_FORMAT_R8G8B8A8_UNORM &&
+        r->_i.fmt != VK_FORMAT_B8G8R8A8_SRGB && r->_i.fmt != VK_FORMAT_R8G8B8A8_SRGB) return NULL;
     if (IOSurfaceGetPlaneCount(r->_surf) > 1) return NULL;
     if ((uint64_t)r->_i.w * r->_i.h < 1024ull * 768ull || r->_i.w > 4096u || r->_i.h > 4096u) return NULL;
     const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
-    if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed) return r->_roTile4.view;
+    if (r->_roTile4Valid) {
+        void *hit = NULL;
+        os_unfair_lock_lock(&g_ro_tile4_lk);
+        if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed) {
+            r->_roTile4UseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            hit = r->_roTile4.view;
+        }
+        os_unfair_lock_unlock(&g_ro_tile4_lk);
+        if (hit) return hit;
+    }
     if (curSeed == r->_roTile4LastSeed) {
         if (r->_roTile4Streak < 65535u) r->_roTile4Streak++;
         if (r->_roTile4Streak >= 4u) {
@@ -1141,7 +1340,7 @@ static void *nvmtl_ws_ro_tile4_sample_view(NVMTLCommandBuffer *cb, NVMTLTexture 
             for (uint8_t k = 0; k < cb->_roTile4PendN; k++) {
                 if (cb->_roTile4Pend[k] == r) { cb->_roTile4PendSeed[k] = curSeed; return NULL; }
             }
-            if (cb->_roTile4PendN < 4u) {
+            if (cb->_roTile4PendN < 8u) {
                 cb->_roTile4Pend[cb->_roTile4PendN] = r;
                 cb->_roTile4PendSeed[cb->_roTile4PendN] = curSeed;
                 cb->_roTile4PendN++;
@@ -1530,7 +1729,15 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && _hostLin.img) nvmtl_vk_image_destroy(&_hostLin);
     if (!_parent) nvmtl_ws_ro_tile4_release(self);
-    if (!_parent && _hostState > 0) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostState = 0; }
+    if (!_parent && _hostState > 0) {
+        if (nvmtl_hostbuf_reap_async(&_hostBuf, _surf, _surfOwned)) {
+            _hostState = 0;
+            _surfOwned = NO;
+        } else {
+            nvmtl_vk_buffer_destroy(&_hostBuf);
+            _hostState = 0;
+        }
+    }
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }

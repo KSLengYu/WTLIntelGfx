@@ -26,6 +26,303 @@
  #else
        ret = ioctl(fd, request, arg);
  #endif
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -3401,10 +3401,10 @@
+          OPT(nir_opt_copy_prop);
+ 
+          nir_load_store_vectorize_options ubo_options = {
+-            .modes = nir_var_mem_ubo,
++            .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
+             .callback = brw_nir_should_vectorize_mem,
+             .cb_data = &vectorize_cb_data,
+-            .robust_modes = options.robust_modes & nir_var_mem_ubo,
++            .robust_modes = options.robust_modes & (nir_var_mem_ubo | nir_var_mem_ssbo),
+          };
+ 
+          OPT(nir_opt_load_store_vectorize, &ubo_options);
+--- a/src/intel/compiler/intel_nir_blockify_uniform_loads.c
++++ b/src/intel/compiler/intel_nir_blockify_uniform_loads.c
+@@ -7,24 +7,54 @@
+ #include "intel_nir.h"
+ #include "isl/isl.h"
+ #include "nir_builder.h"
++#include <stdlib.h>
+ 
+ static bool
++intel_xe_ssbo_blockify_enabled(void)
++{
++#ifdef __APPLE__
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("ANV_XE_NO_SSBO_BLOCKIFY");
++      enabled = !(e && e[0] == '1');
++   }
++   return enabled == 1;
++#else
++   return false;
++#endif
++}
++
++static bool
+ rebase_const_offset_ubo_loads_intr(nir_builder *b,
+                                    nir_intrinsic_instr *intrin,
+                                    void *cb_data)
+ {
+-   if (intrin->intrinsic != nir_intrinsic_load_ubo_uniform_block_intel)
++   const bool is_ubo =
++      intrin->intrinsic == nir_intrinsic_load_ubo_uniform_block_intel;
++   const bool is_ssbo =
++      intrin->intrinsic == nir_intrinsic_load_ssbo_uniform_block_intel;
++   if (!is_ubo &&
++       !(is_ssbo && intel_xe_ssbo_blockify_enabled() &&
++         (nir_intrinsic_access(intrin) &
++          (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
++         (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)))
+       return false;
+ 
+    if (!nir_src_is_const(intrin->src[1]))
+       return false;
+ 
+    const unsigned type_bytes = intrin->def.bit_size / 8;
++   if (!is_ubo &&
++       (intrin->def.bit_size != 32 || nir_intrinsic_align_mul(intrin) < 4))
++      return false;
++
+    const unsigned cacheline_bytes = 64;
+    const unsigned block_components =
+       MIN2(cacheline_bytes / type_bytes, NIR_MAX_VEC_COMPONENTS);
+ 
+    const unsigned orig_offset = nir_src_as_uint(intrin->src[1]);
++   if (!is_ubo && (orig_offset % type_bytes) != 0)
++      return false;
+    const unsigned new_offset = ROUND_DOWN_TO(orig_offset, cacheline_bytes);
+ 
+    const unsigned orig_def_components = intrin->def.num_components;
+@@ -41,7 +71,11 @@
+     */
+    intrin->def.num_components = block_components;
+    intrin->num_components = block_components;
+-   nir_intrinsic_set_range(intrin, block_components * type_bytes);
++   if (is_ubo)
++      nir_intrinsic_set_range(intrin, block_components * type_bytes);
++   else
++      nir_intrinsic_set_align_mul(intrin,
++         MIN2(nir_intrinsic_align_mul(intrin), cacheline_bytes));
+    nir_intrinsic_set_align_offset(intrin, 0);
+ 
+    /* We're running this pass before the constant offset extraction, so it
+@@ -153,46 +187,175 @@
+       if (nir_src_is_divergent(&intrin->src[1]))
+          return false;
+ 
+-      if (intrin->def.bit_size != 32)
+-         return false;
++      const bool is_ubo = intrin->intrinsic == nir_intrinsic_load_ubo;
++      const unsigned access = nir_intrinsic_access(intrin);
++      const bool ro_reorder =
++         (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
++         (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      const unsigned bit_size = intrin->def.bit_size;
++      const unsigned ncomp = intrin->def.num_components;
+ 
+-      /* Without the LSC, we can only do block loads of at least 4dwords (1
+-       * oword).
+-       */
+-      if (!devinfo->has_lsc && intrin->def.num_components < 4)
+-         return false;
++      if (bit_size == 32) {
++         /* Without the LSC, we can only do block loads of at least 4dwords (1
++          * oword).
++          */
++         if (!devinfo->has_lsc && ncomp < 4)
++            return false;
+ 
+-      b->cursor = nir_before_instr(&intrin->instr);
++         b->cursor = nir_before_instr(&intrin->instr);
+ 
+-      nir_def *new_value =
+-         intrin->intrinsic == nir_intrinsic_load_ubo ?
+-         nir_load_ubo_uniform_block_intel(
+-            b,
+-            intrin->def.num_components,
+-            intrin->def.bit_size,
+-            intrin->src[0].ssa,
+-            intrin->src[1].ssa,
+-            .access = nir_intrinsic_access(intrin),
+-            .align_mul = nir_intrinsic_align_mul(intrin),
+-            .align_offset = nir_intrinsic_align_offset(intrin),
+-            .base = 0,
+-            .range = nir_intrinsic_range(intrin)) :
+-         nir_load_ssbo_uniform_block_intel(
+-            b,
+-            intrin->def.num_components,
+-            intrin->def.bit_size,
+-            intrin->src[0].ssa,
+-            intrin->src[1].ssa,
+-            .access = nir_intrinsic_access(intrin),
+-            .align_mul = nir_intrinsic_align_mul(intrin),
+-            .align_offset = nir_intrinsic_align_offset(intrin),
+-            .base = 0);
+-      new_value->loop_invariant = intrin->def.loop_invariant;
+-      new_value->divergent = false;
++         nir_def *new_value =
++            is_ubo ?
++            nir_load_ubo_uniform_block_intel(
++               b,
++               ncomp,
++               32,
++               intrin->src[0].ssa,
++               intrin->src[1].ssa,
++               .access = access,
++               .align_mul = nir_intrinsic_align_mul(intrin),
++               .align_offset = nir_intrinsic_align_offset(intrin),
++               .base = 0,
++               .range = nir_intrinsic_range(intrin)) :
++            nir_load_ssbo_uniform_block_intel(
++               b,
++               ncomp,
++               32,
++               intrin->src[0].ssa,
++               intrin->src[1].ssa,
++               .access = access,
++               .align_mul = nir_intrinsic_align_mul(intrin),
++               .align_offset = nir_intrinsic_align_offset(intrin),
++               .base = 0);
++         new_value->loop_invariant = intrin->def.loop_invariant;
++         new_value->divergent = false;
+ 
+-      nir_def_replace(&intrin->def, new_value);
+-      return true;
++         nir_def_replace(&intrin->def, new_value);
++         return true;
++      }
+ 
++      if (!devinfo->has_lsc || !intel_xe_ssbo_blockify_enabled())
++         return false;
++      if (!is_ubo && !ro_reorder)
++         return false;
++
++      if (bit_size == 16) {
++         const unsigned align_mul = nir_intrinsic_align_mul(intrin);
++         unsigned align_off = nir_intrinsic_align_offset(intrin);
++         unsigned sub_word = 0;
++         unsigned ndwords = 0;
++         nir_def *off_ssa = intrin->src[1].ssa;
++
++         b->cursor = nir_before_instr(&intrin->instr);
++
++         if (nir_src_is_const(intrin->src[1])) {
++            const uint64_t byte_off = nir_src_as_uint(intrin->src[1]);
++            if (align_mul < 4 || (byte_off & 1u) != 0)
++               return false;
++            const uint64_t aligned_off = byte_off & ~3ull;
++            sub_word = (unsigned)((byte_off & 3ull) >> 1);
++            ndwords = DIV_ROUND_UP(sub_word + ncomp, 2);
++            if (ndwords > NIR_MAX_VEC_COMPONENTS)
++               return false;
++            align_off = (unsigned)(aligned_off % align_mul);
++            if (aligned_off != byte_off)
++               off_ssa = nir_imm_intN_t(b, aligned_off, off_ssa->bit_size);
++         } else {
++            if (nir_intrinsic_align(intrin) < 4 || (ncomp & 1u) != 0)
++               return false;
++            ndwords = ncomp / 2;
++         }
++
++         nir_def *block_val =
++            is_ubo ?
++            nir_load_ubo_uniform_block_intel(
++               b,
++               ndwords,
++               32,
++               intrin->src[0].ssa,
++               off_ssa,
++               .access = access,
++               .align_mul = align_mul,
++               .align_offset = align_off,
++               .base = 0,
++               .range = ndwords * 4) :
++            nir_load_ssbo_uniform_block_intel(
++               b,
++               ndwords,
++               32,
++               intrin->src[0].ssa,
++               off_ssa,
++               .access = access,
++               .align_mul = align_mul,
++               .align_offset = align_off,
++               .base = 0);
++         block_val->loop_invariant = intrin->def.loop_invariant;
++         block_val->divergent = false;
++
++         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned i = 0; i < ncomp; i++) {
++            const unsigned h = sub_word + i;
++            nir_def *dw = nir_channel(b, block_val, h / 2);
++            comps[i] = (h & 1u) ? nir_unpack_32_2x16_split_y(b, dw)
++                                : nir_unpack_32_2x16_split_x(b, dw);
++         }
++         nir_def *new_value = nir_vec(b, comps, ncomp);
++         new_value->loop_invariant = intrin->def.loop_invariant;
++         new_value->divergent = false;
++
++         nir_def_replace(&intrin->def, new_value);
++         return true;
++      }
++
++      if (bit_size == 64) {
++         if (nir_intrinsic_align(intrin) < 4 || ncomp * 2 > NIR_MAX_VEC_COMPONENTS)
++            return false;
++
++         const unsigned ndwords = ncomp * 2;
++         b->cursor = nir_before_instr(&intrin->instr);
++
++         nir_def *block_val =
++            is_ubo ?
++            nir_load_ubo_uniform_block_intel(
++               b,
++               ndwords,
++               32,
++               intrin->src[0].ssa,
++               intrin->src[1].ssa,
++               .access = access,
++               .align_mul = nir_intrinsic_align_mul(intrin),
++               .align_offset = nir_intrinsic_align_offset(intrin),
++               .base = 0,
++               .range = ndwords * 4) :
++            nir_load_ssbo_uniform_block_intel(
++               b,
++               ndwords,
++               32,
++               intrin->src[0].ssa,
++               intrin->src[1].ssa,
++               .access = access,
++               .align_mul = nir_intrinsic_align_mul(intrin),
++               .align_offset = nir_intrinsic_align_offset(intrin),
++               .base = 0);
++         block_val->loop_invariant = intrin->def.loop_invariant;
++         block_val->divergent = false;
++
++         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned i = 0; i < ncomp; i++) {
++            comps[i] = nir_pack_64_2x32_split(b,
++               nir_channel(b, block_val, i * 2),
++               nir_channel(b, block_val, i * 2 + 1));
++         }
++         nir_def *new_value = nir_vec(b, comps, ncomp);
++         new_value->loop_invariant = intrin->def.loop_invariant;
++         new_value->divergent = false;
++
++         nir_def_replace(&intrin->def, new_value);
++         return true;
++      }
++
++      return false;
++
+    case nir_intrinsic_load_shared:
+       /* Block loads on shared memory are not supported before Icelake. */
+       if (devinfo->ver < 11)
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
 @@ -34,6 +34,8 @@

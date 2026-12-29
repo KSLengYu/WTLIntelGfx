@@ -1284,8 +1284,8 @@ static void bpark_census(const char *what)
           (unsigned long long)atomic_load(&g_bpark_evicted), (unsigned long long)atomic_load(&g_bpark_drained),
           g_bpark_n, (unsigned long long)g_bpark_bytes);
 }
-#define NVMTL_MPARK_N     128u
-#define NVMTL_MPARK_BYTES (384ull << 20)
+#define NVMTL_MPARK_N     256u
+#define NVMTL_MPARK_BYTES (640ull << 20)
 #define NVMTL_MPARK_MIN1  (64u << 10)
 #define NVMTL_MPARK_MAX1  (64ull << 20)
 typedef struct { VkDeviceMemory mem; void *map; size_t size; uint32_t mt; uint8_t dev_addr; } nvmtl_mpark_ent;
@@ -1312,9 +1312,10 @@ static size_t mpark_bucket_size(size_t need)
 {
     static const size_t kB[] = {
         64u << 10, 128u << 10, 256u << 10, 384u << 10,
-        512u << 10, 1u << 20, 1536u << 10, 2u << 20, 3u << 20,
-        4u << 20, 6u << 20, 8u << 20, 12u << 20,
-        16u << 20, 24u << 20, 32u << 20, 48u << 20, 64u << 20
+        512u << 10, 1u << 20, 1536u << 10, 2u << 20,
+        3u << 20, 4u << 20, 6u << 20, 8u << 20,
+        12u << 20, 16u << 20, 24u << 20, 32u << 20,
+        48u << 20, 64u << 20
     };
     for (unsigned i = 0; i < (unsigned)(sizeof(kB) / sizeof(kB[0])); i++)
         if (kB[i] >= need) return kB[i];
@@ -1322,7 +1323,8 @@ static size_t mpark_bucket_size(size_t need)
 }
 static size_t mpark_max_fit(size_t bucket)
 {
-    return bucket >= (1u << 20) ? bucket + (bucket >> 1) : bucket * 2u;
+    const size_t cap = bucket * 2u;
+    return cap > NVMTL_MPARK_MAX1 ? NVMTL_MPARK_MAX1 : cap;
 }
 static int mpark_take(size_t min_size, size_t max_size, uint32_t mt, int need_dev_addr, int want_map,
                       VkDeviceMemory *out_mem, void **out_map, size_t *out_size)

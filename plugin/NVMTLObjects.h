@@ -52,7 +52,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   BOOL _hostMultiUse;   // multi-plane zero-copy IOSurface: hold IOSurfaceIncrementUseCount while in NVMTLResSet
   BOOL _hostShadow; size_t _hostRow, _hostOff;
   nvk_image _hostLin;
-  nvk_image _roTile4; uint32_t _roTile4Seed, _roTile4LastSeed; uint16_t _roTile4Streak; BOOL _roTile4Valid;
+  nvk_image _roTile4; uint64_t _roTile4UseNs; uint32_t _roTile4Seed, _roTile4LastSeed; uint16_t _roTile4Streak; BOOL _roTile4Valid;
   BOOL _wantTile4, _gpuOnlyTile4, _wsScanout, _wsCapture;
   uint8_t _snapDirty; int32_t _snapDx0, _snapDy0, _snapDx1, _snapDy1;
   BOOL _stex;
@@ -148,7 +148,7 @@ extern id gNVMTLMainDevice;
   NSMutableArray *_waits;
   NVMTLTexture *_shadowTex; uint8_t _shadowDirty; BOOL _shadowMulti;
   int32_t _shadowDx0, _shadowDy0, _shadowDx1, _shadowDy1;
-  NVMTLTexture *_roTile4Pend[4]; uint32_t _roTile4PendSeed[4]; uint8_t _roTile4PendN;
+  NVMTLTexture *_roTile4Pend[8]; uint32_t _roTile4PendSeed[8]; uint8_t _roTile4PendN;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
