@@ -150,10 +150,14 @@ static void h264_parse_sps(XeDecParser *p, const uint8_t *nal, size_t len) {
         }
     }
 
-    s->log2_max_frame_num_minus4 = (uint8_t)br_ue(&br);
+    uint32_t log2_max_fn_m4 = br_ue(&br);
+    if (log2_max_fn_m4 > 12) { slot->valid = false; return; }
+    s->log2_max_frame_num_minus4 = (uint8_t)log2_max_fn_m4;
     s->pic_order_cnt_type = (StdVideoH264PocType)br_ue(&br);
     if (s->pic_order_cnt_type == STD_VIDEO_H264_POC_TYPE_0) {
-        s->log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)br_ue(&br);
+        uint32_t log2_max_poc_m4 = br_ue(&br);
+        if (log2_max_poc_m4 > 12) { slot->valid = false; return; }
+        s->log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)log2_max_poc_m4;
     } else if (s->pic_order_cnt_type == STD_VIDEO_H264_POC_TYPE_1) {
         s->flags.delta_pic_order_always_zero_flag = br_u1(&br);
         s->offset_for_non_ref_pic = br_se(&br);
@@ -276,17 +280,23 @@ static void h264_parse_pps(XeDecParser *p, const uint8_t *nal, size_t len) {
     pp->flags.entropy_coding_mode_flag = br_u1(&br);
     pp->flags.bottom_field_pic_order_in_frame_present_flag = br_u1(&br);
     uint32_t num_slice_groups_minus1 = br_ue(&br);
+    if (num_slice_groups_minus1 > 7) { slot->valid = false; return; }
     if (num_slice_groups_minus1 > 0) {
         uint32_t map_type = br_ue(&br);
         if (map_type == 0) {
-            for (uint32_t i = 0; i <= num_slice_groups_minus1; i++) br_ue(&br);
+            for (uint32_t i = 0; i <= num_slice_groups_minus1 && br_bits_left(&br) > 0; i++) br_ue(&br);
         } else if (map_type == 2) {
-            for (uint32_t i = 0; i < num_slice_groups_minus1; i++) { br_ue(&br); br_ue(&br); }
+            for (uint32_t i = 0; i < num_slice_groups_minus1 && br_bits_left(&br) > 0; i++) { br_ue(&br); br_ue(&br); }
         } else if (map_type == 3 || map_type == 4 || map_type == 5) {
             br_u1(&br); br_ue(&br);
         } else if (map_type == 6) {
             uint32_t psg = br_ue(&br);
             int bits = xedec_ceil_log2(num_slice_groups_minus1 + 1);
+            size_t left = br_bits_left(&br);
+            if (bits <= 0 || psg >= 139264u || (size_t)(psg + 1u) > left / (size_t)bits) {
+                slot->valid = false;
+                return;
+            }
             for (uint32_t i = 0; i <= psg; i++) br_u(&br, bits);
         }
     }
@@ -725,14 +735,16 @@ typedef struct {
 static void h265_compute_st_rps(const StdVideoH265ShortTermRefPicSet *sets, int idx, int num_sps,
                                 const StdVideoH265ShortTermRefPicSet *slice_rps, H265StRpsComputed *out) {
     /* Maintain full computed table up to idx so inter-RPS prediction resolves cleanly */
+    memset(out, 0, sizeof(*out));
+    if (idx < 0 || idx > 64 || num_sps < 0 || num_sps > 64) return;
     H265StRpsComputed tbl[65];
     memset(tbl, 0, sizeof(tbl));
     for (int i = 0; i <= idx; i++) {
         const StdVideoH265ShortTermRefPicSet *r = (i == num_sps && slice_rps) ? slice_rps : &sets[i];
         H265StRpsComputed *dst = &tbl[i];
         if (r->flags.inter_ref_pic_set_prediction_flag) {
+            if (r->delta_idx_minus1 >= (uint32_t)i) { memset(dst, 0, sizeof(*dst)); continue; }
             int ref_idx = i - 1 - (int)r->delta_idx_minus1;
-            if (ref_idx < 0 || ref_idx >= i) { memset(dst, 0, sizeof(*dst)); continue; }
             const H265StRpsComputed *ref = &tbl[ref_idx];
             int32_t d_rps = (1 - 2 * (int)r->flags.delta_rps_sign) * (int32_t)(r->abs_delta_rps_minus1 + 1);
             int k0 = 0, k1 = 0;
@@ -777,8 +789,8 @@ static void h265_compute_st_rps(const StdVideoH265ShortTermRefPicSet *sets, int 
             for (int j = 0; j < k0; j++) { dst->delta_poc[j] = dp0[j]; dst->used[j] = u0[j]; }
             for (int j = 0; j < k1; j++) { dst->delta_poc[k0 + j] = dp1[j]; dst->used[k0 + j] = u1[j]; }
         } else {
-            dst->num_neg = r->num_negative_pics;
-            dst->num_pos = r->num_positive_pics;
+            dst->num_neg = r->num_negative_pics > 16 ? 16 : r->num_negative_pics;
+            dst->num_pos = r->num_positive_pics > (16 - dst->num_neg) ? (16 - dst->num_neg) : r->num_positive_pics;
             dst->num_pics = dst->num_neg + dst->num_pos;
             int32_t prev = 0;
             for (int j = 0; j < dst->num_neg && j < 16; j++) {
@@ -798,14 +810,17 @@ static void h265_compute_st_rps(const StdVideoH265ShortTermRefPicSet *sets, int 
 }
 
 static void h265_parse_st_rps(XeBitReader *br, int idx, int num_st_rps, StdVideoH265ShortTermRefPicSet *sets) {
+    if (idx < 0 || idx > 64 || num_st_rps < 0 || num_st_rps > 64) return;
     StdVideoH265ShortTermRefPicSet *r = &sets[idx];
     memset(r, 0, sizeof(*r));
     if (idx != 0) r->flags.inter_ref_pic_set_prediction_flag = br_u1(br);
     if (r->flags.inter_ref_pic_set_prediction_flag) {
         if (idx == num_st_rps) r->delta_idx_minus1 = br_ue(br);
-        int ref_idx = idx - 1 - (int)r->delta_idx_minus1;
         H265StRpsComputed ref = {0};
-        if (ref_idx >= 0) h265_compute_st_rps(sets, ref_idx, num_st_rps, NULL, &ref);
+        if (r->delta_idx_minus1 < (uint32_t)idx) {
+            int ref_idx = idx - 1 - (int)r->delta_idx_minus1;
+            h265_compute_st_rps(sets, ref_idx, num_st_rps, NULL, &ref);
+        }
         r->flags.delta_rps_sign = br_u1(br);
         r->abs_delta_rps_minus1 = (uint16_t)br_ue(br);
         for (int j = 0; j <= ref.num_pics && j < 16; j++) {
@@ -815,8 +830,12 @@ static void h265_parse_st_rps(XeBitReader *br, int idx, int num_st_rps, StdVideo
             if (use)  r->use_delta_flag |= (1U << j);
         }
     } else {
-        r->num_negative_pics = (uint8_t)br_ue(br);
-        r->num_positive_pics = (uint8_t)br_ue(br);
+        uint32_t nneg = br_ue(br);
+        uint32_t npos = br_ue(br);
+        if (nneg > 15) nneg = 15;
+        if (npos > 15 - nneg) npos = 15 - nneg;
+        r->num_negative_pics = (uint8_t)nneg;
+        r->num_positive_pics = (uint8_t)npos;
         for (int j = 0; j < r->num_negative_pics && j < 16; j++) {
             r->delta_poc_s0_minus1[j] = (uint16_t)br_ue(br);
             if (br_u1(br)) r->used_by_curr_pic_s0_flag |= (1U << j);
@@ -865,6 +884,7 @@ static void h265_parse_sps(XeDecParser *p, const uint8_t *nal, size_t len) {
 
     uint8_t vps_id = (uint8_t)br_u(&br, 4);
     uint8_t max_sub = (uint8_t)br_u(&br, 3);
+    if (max_sub >= (uint8_t)STD_VIDEO_H265_SUBLAYERS_LIST_SIZE) return;
     uint8_t nesting = (uint8_t)br_u1(&br);
     StdVideoH265ProfileTierLevel ptl = {0};
     h265_parse_ptl(&br, max_sub, &ptl);
@@ -894,7 +914,9 @@ static void h265_parse_sps(XeDecParser *p, const uint8_t *nal, size_t len) {
     }
     s->bit_depth_luma_minus8 = (uint8_t)br_ue(&br);
     s->bit_depth_chroma_minus8 = (uint8_t)br_ue(&br);
-    s->log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)br_ue(&br);
+    uint32_t log2_max_poc_m4 = br_ue(&br);
+    if (log2_max_poc_m4 > 12) { slot->valid = false; return; }
+    s->log2_max_pic_order_cnt_lsb_minus4 = (uint8_t)log2_max_poc_m4;
     s->flags.sps_sub_layer_ordering_info_present_flag = br_u1(&br);
     int st = s->flags.sps_sub_layer_ordering_info_present_flag ? 0 : max_sub;
     for (int i = st; i <= max_sub && i < (int)STD_VIDEO_H265_SUBLAYERS_LIST_SIZE; i++) {
@@ -924,9 +946,11 @@ static void h265_parse_sps(XeDecParser *p, const uint8_t *nal, size_t len) {
         s->log2_diff_max_min_pcm_luma_coding_block_size = (uint8_t)br_ue(&br);
         s->flags.pcm_loop_filter_disabled_flag = br_u1(&br);
     }
-    s->num_short_term_ref_pic_sets = (uint8_t)br_ue(&br);
-    for (int i = 0; i < s->num_short_term_ref_pic_sets && i < 64; i++) {
-        h265_parse_st_rps(&br, i, s->num_short_term_ref_pic_sets, slot->rps);
+    uint32_t num_st_rps = br_ue(&br);
+    if (num_st_rps > 64) { slot->valid = false; return; }
+    s->num_short_term_ref_pic_sets = (uint8_t)num_st_rps;
+    for (int i = 0; i < (int)num_st_rps; i++) {
+        h265_parse_st_rps(&br, i, (int)num_st_rps, slot->rps);
     }
     s->flags.long_term_ref_pics_present_flag = br_u1(&br);
     if (s->flags.long_term_ref_pics_present_flag) {
@@ -1143,7 +1167,7 @@ int xedec_h265_parse_sample(XeDecParser *p, const uint8_t *buf, size_t len,
     while (pos + p->nal_len_size <= len) {
         uint32_t nlen = read_be_n(buf + pos, p->nal_len_size);
         pos += p->nal_len_size;
-        if (nlen == 0 || pos + nlen > len) break;
+        if (nlen < 2 || pos + nlen > len) break;
         const uint8_t *nal = buf + pos;
         pos += nlen;
 
@@ -1231,6 +1255,7 @@ int xedec_h265_parse_sample(XeDecParser *p, const uint8_t *buf, size_t len,
                 if (!st_rps_sps_flag) {
                     size_t rps_start_bit = br.bit_pos;
                     rps_idx = sps->std.num_short_term_ref_pic_sets;
+                    if (rps_idx > 64) continue;
                     H265SpsSlot *mut_sps = &p->h265_sps[sps_id];
                     h265_parse_st_rps(&br, rps_idx, rps_idx, mut_sps->rps);
                     slice_rps = mut_sps->rps[rps_idx];
@@ -1240,6 +1265,7 @@ int xedec_h265_parse_sample(XeDecParser *p, const uint8_t *buf, size_t len,
                         int bits = xedec_ceil_log2(sps->std.num_short_term_ref_pic_sets);
                         rps_idx = (int)br_u(&br, bits);
                     }
+                    if (rps_idx < 0 || rps_idx >= sps->std.num_short_term_ref_pic_sets || rps_idx > 64) continue;
                     num_bits_st_rps = 0;
                 }
 

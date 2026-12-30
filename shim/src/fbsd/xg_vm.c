@@ -956,7 +956,14 @@ vm_page_unwire(vm_page_t m, uint8_t queue)
 		vm_page_free(m);
 }
 
-int xg_vm_batch_pages = 64;
+int xg_vm_batch_pages = 16;
+
+#define	XG_VM_BATCH_MIN_ORDER	4
+#define	XG_VM_BATCH_COOLDOWN_S	60
+
+static volatile u_int xg_vm_batch_eff = 16;
+static volatile u_int xg_vm_batch_last_cap = 16;
+static volatile u_int xg_vm_batch_backoff_until = 0;
 
 /* a new zero-filled page at pindex; the object is write locked, WAITFAIL may drop it to wait */
 static vm_page_t
@@ -964,13 +971,43 @@ xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_i
 {
 	vm_page_t m = NULL;
 	u_long got_n = 1, k;
-	int bcap = atomic_load_int(&xg_vm_batch_pages);
+	int raw_bcap = atomic_load_int(&xg_vm_batch_pages);
+	u_int bcap, eff;
 
-	if (bcap > 64)
+	if (raw_bcap < 1)
+		bcap = 1;
+	else if (raw_bcap > 64)
 		bcap = 64;
-	if (bcap >= 16 && object->type == OBJT_SWAP && (req & VM_ALLOC_NOFREE) == 0 &&
-	    pindex < object->size && object->size - pindex >= 16) {
-		u_long batch = (u_long)MIN((vm_pindex_t)bcap, object->size - pindex);
+	else
+		bcap = (u_int)raw_bcap;
+	if (bcap != atomic_load_int(&xg_vm_batch_last_cap)) {
+		atomic_store_rel_int(&xg_vm_batch_last_cap, bcap);
+		atomic_store_rel_int(&xg_vm_batch_eff, bcap);
+		atomic_store_rel_int(&xg_vm_batch_backoff_until, 0);
+	}
+	eff = atomic_load_int(&xg_vm_batch_eff);
+	if (eff > bcap)
+		eff = bcap;
+	if (eff < bcap) {
+		u_int now = (u_int)ticks;
+		u_int until = atomic_load_int(&xg_vm_batch_backoff_until);
+
+		if (until == 0 || (int)(now - until) >= 0) {
+			u_int next_until = now + (u_int)(XG_VM_BATCH_COOLDOWN_S * hz);
+
+			if (next_until == 0)
+				next_until = 1;
+			if (atomic_cmpset_int(&xg_vm_batch_backoff_until, until, next_until)) {
+				u_int step = eff < XG_VM_BATCH_MIN_ORDER ? XG_VM_BATCH_MIN_ORDER : MIN(bcap, eff * 2);
+
+				atomic_store_rel_int(&xg_vm_batch_eff, step);
+				eff = step;
+			}
+		}
+	}
+	if (eff >= XG_VM_BATCH_MIN_ORDER && object->type == OBJT_SWAP && (req & VM_ALLOC_NOFREE) == 0 &&
+	    pindex < object->size && object->size - pindex >= XG_VM_BATCH_MIN_ORDER) {
+		u_long batch = (u_long)MIN((vm_pindex_t)eff, object->size - pindex);
 		struct pctrie_iter chk;
 		vm_page_t nx;
 
@@ -978,17 +1015,30 @@ xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_i
 		nx = vm_radix_iter_lookup_ge(&chk, pindex);
 		if (nx != NULL && nx->pindex < pindex + batch)
 			batch = (u_long)(nx->pindex - pindex);
-		if (batch >= 16) {
-			u_long try_n = 16;
+		if (batch >= XG_VM_BATCH_MIN_ORDER) {
+			u_long try_n = XG_VM_BATCH_MIN_ORDER;
 
 			while (try_n * 2 <= batch)
 				try_n *= 2;
-			for (; try_n >= 16; try_n >>= 1) {
+			for (; try_n >= XG_VM_BATCH_MIN_ORDER; try_n >>= 1) {
 				m = vm_page_alloc_noobj_contig_domain(0, VM_ALLOC_ZERO, try_n, 0,
 				    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
 				if (m != NULL) {
 					got_n = try_n;
 					break;
+				}
+				{
+					u_int next_eff = (try_n > XG_VM_BATCH_MIN_ORDER) ? (u_int)(try_n >> 1) : 1;
+					u_int next_until = (u_int)ticks + (u_int)(XG_VM_BATCH_COOLDOWN_S * hz);
+					u_int cur_eff = atomic_load_int(&xg_vm_batch_eff);
+
+					if (next_until == 0)
+						next_until = 1;
+					atomic_store_rel_int(&xg_vm_batch_backoff_until, next_until);
+					while (next_eff < cur_eff) {
+						if (atomic_fcmpset_int(&xg_vm_batch_eff, &cur_eff, next_eff))
+							break;
+					}
 				}
 			}
 		}

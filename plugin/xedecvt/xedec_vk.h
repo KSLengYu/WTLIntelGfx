@@ -27,8 +27,15 @@ bool xedec_vk_session_set_params(XeVkSession *s, const VkVideoSessionParametersC
 bool xedec_vk_decode_frame(XeVkSession *s, const XeDecParsedFrame *frame, int32_t *out_slot);
 
 /* Read back decoded layer `slot` into `dst_pb` (NV12 or P010), cropping (crop_x, crop_y, crop_w, crop_h). */
+bool xedec_vk_copy_to_rb(XeVkSession *s, int rb_idx, int32_t slot);
+bool xedec_vk_rb_to_pixelbuffer(XeVkSession *s, int rb_idx, int32_t bit_depth,
+                                int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+                                CVPixelBufferRef dst_pb);
 bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_depth,
                                       int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
                                       CVPixelBufferRef dst_pb);
+bool xedec_vk_readback_to_pixelbuffer_idx(XeVkSession *s, int rb_idx, int32_t slot, int32_t bit_depth,
+                                          int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+                                          CVPixelBufferRef dst_pb);
 
 #endif /* XEDEC_VK_H */

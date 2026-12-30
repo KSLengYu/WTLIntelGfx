@@ -127,7 +127,7 @@ SYSCTL_INT(_debug, OID_AUTO, xegfx_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_K
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.20", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -1967,12 +1967,7 @@ static int nvaccel_c10_vdr_sysctl SYSCTL_HANDLER_ARGS
         va_end(ap);
         if (n > 0) pos = (pos + n < (int)sizeof buf) ? (pos + n) : (int)sizeof buf - 1;
     };
-    for (int lane = 0; lane < 2; lane++) {
-        volatile uint32_t *tmr = &r[(0x640d8 + lane * 4) / 4];
-        *tmr = (*tmr & ~0xffffffu) | 0xa000u;
-    }
     int ctrl0 = nvXeC10Read(r, 0, 0xC70);
-    if (ctrl0 >= 0 && !(ctrl0 & 0x04)) (void)nvXeC10WriteCommitted(r, 0, 0xC70, (uint8_t)(ctrl0 | 0x04));
     app("L0: pll=");
     for (int i = 0; i < 20; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 0, (uint16_t)(0xC00 + i)));
     app(" cmn0=%02x cmn3=%02x tx0=%02x tx1=%02x ctrl1=%02x cw=%02x ovrd=%02x",
@@ -1986,7 +1981,6 @@ static int nvaccel_c10_vdr_sysctl SYSCTL_HANDLER_ARGS
     app(" tx1c2=%02x tx2c2=%02x", nvXeC10Read(r, 0, 0x402), nvXeC10Read(r, 0, 0x602));
 
     int ctrl1 = nvXeC10Read(r, 1, 0xC70);
-    if (ctrl1 >= 0 && !(ctrl1 & 0x04)) (void)nvXeC10WriteCommitted(r, 1, 0xC70, (uint8_t)(ctrl1 | 0x04));
     app(" | L1: ctrl1=%02x cw=%02x ovrd=%02x tx1o=", ctrl1, nvXeC10Read(r, 1, 0xD02), nvXeC10Read(r, 1, 0xD71));
     for (int i = 0; i < 4; i++) app("%s%02x", i ? "," : "", nvXeC10Read(r, 1, (uint16_t)(0xD80 + i)));
     app(" tx2o=");

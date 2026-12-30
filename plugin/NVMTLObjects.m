@@ -1164,8 +1164,10 @@ static void nvmtl_ro_tile4_reg_add_locked(NVMTLTexture *r, size_t bytes) {
 }
 static void nvmtl_ws_ro_tile4_invalidate(NVMTLTexture *r) {
     if (!r) return;
+    os_unfair_lock_lock(&g_ro_tile4_lk);
     r->_roTile4Valid = NO;
     r->_roTile4Streak = 0;
+    os_unfair_lock_unlock(&g_ro_tile4_lk);
 }
 static void nvmtl_ws_ro_tile4_release(NVMTLTexture *r) {
     if (!r) return;
@@ -1307,50 +1309,52 @@ static void nvmtl_ws_ro_tile4_flush_pending(NVMTLCommandBuffer *cb) {
         cb->_roTile4Pend[k] = nil;
         cb->_roTile4PendSeed[k] = 0;
         if (!cb->_c.cb || cb->_c.in_rp || !r || !r->_surf) continue;
-        if (!r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn) continue;
-        if (r->_roTile4Streak < 4u) continue;
-        if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == seed) continue;
+        if (!r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || r->_nvForeign) continue;
+        BOOL skip = NO;
+        os_unfair_lock_lock(&g_ro_tile4_lk);
+        if (r->_roTile4Streak < 4u || (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == seed)) skip = YES;
+        os_unfair_lock_unlock(&g_ro_tile4_lk);
+        if (skip) continue;
         (void)nvmtl_ws_ro_tile4_populate(cb, r, seed);
     }
 }
 static void *nvmtl_ws_ro_tile4_sample_view(NVMTLCommandBuffer *cb, NVMTLTexture *nt) {
     if (!nvmtl_ws_ro_tile4_on() || !cb || !nt || nt->_ownView || nt->_swzView) return NULL;
     NVMTLTexture *r = nt->_parent ?: nt;
-    if (nt->_fmt != r->_fmt || !r->_surf || !r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn) return NULL;
+    if (nt->_fmt != r->_fmt || !r->_surf || !r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || r->_nvForeign) return NULL;
     if (r->_i.mips > 1 || r->_i.layers > 1 || r->_i.mtl_type != 2 || r->_i.bpp != 4) return NULL;
     if (r->_i.fmt != VK_FORMAT_B8G8R8A8_UNORM && r->_i.fmt != VK_FORMAT_R8G8B8A8_UNORM &&
         r->_i.fmt != VK_FORMAT_B8G8R8A8_SRGB && r->_i.fmt != VK_FORMAT_R8G8B8A8_SRGB) return NULL;
     if (IOSurfaceGetPlaneCount(r->_surf) > 1) return NULL;
     if ((uint64_t)r->_i.w * r->_i.h < 1024ull * 768ull || r->_i.w > 4096u || r->_i.h > 4096u) return NULL;
     const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
-    if (r->_roTile4Valid) {
-        void *hit = NULL;
-        os_unfair_lock_lock(&g_ro_tile4_lk);
-        if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed) {
-            r->_roTile4UseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            hit = r->_roTile4.view;
-        }
-        os_unfair_lock_unlock(&g_ro_tile4_lk);
-        if (hit) return hit;
-    }
-    if (curSeed == r->_roTile4LastSeed) {
+    void *hit = NULL;
+    BOOL doPopulate = NO;
+    os_unfair_lock_lock(&g_ro_tile4_lk);
+    if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed) {
+        r->_roTile4UseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        hit = r->_roTile4.view;
+    } else if (curSeed == r->_roTile4LastSeed) {
         if (r->_roTile4Streak < 65535u) r->_roTile4Streak++;
-        if (r->_roTile4Streak >= 4u) {
-            if (cb->_c.cb && !cb->_c.in_rp)
-                return nvmtl_ws_ro_tile4_populate(cb, r, curSeed);
-            for (uint8_t k = 0; k < cb->_roTile4PendN; k++) {
-                if (cb->_roTile4Pend[k] == r) { cb->_roTile4PendSeed[k] = curSeed; return NULL; }
-            }
-            if (cb->_roTile4PendN < 8u) {
-                cb->_roTile4Pend[cb->_roTile4PendN] = r;
-                cb->_roTile4PendSeed[cb->_roTile4PendN] = curSeed;
-                cb->_roTile4PendN++;
-            }
-        }
+        if (r->_roTile4Streak >= 4u) doPopulate = YES;
     } else {
         r->_roTile4LastSeed = curSeed;
         r->_roTile4Streak = 1u;
         r->_roTile4Valid = NO;
+    }
+    os_unfair_lock_unlock(&g_ro_tile4_lk);
+    if (hit) return hit;
+    if (doPopulate) {
+        if (cb->_c.cb && !cb->_c.in_rp)
+            return nvmtl_ws_ro_tile4_populate(cb, r, curSeed);
+        for (uint8_t k = 0; k < cb->_roTile4PendN; k++) {
+            if (cb->_roTile4Pend[k] == r) { cb->_roTile4PendSeed[k] = curSeed; return NULL; }
+        }
+        if (cb->_roTile4PendN < 8u) {
+            cb->_roTile4Pend[cb->_roTile4PendN] = r;
+            cb->_roTile4PendSeed[cb->_roTile4PendN] = curSeed;
+            cb->_roTile4PendN++;
+        }
     }
     return NULL;
 }
@@ -1623,7 +1627,7 @@ static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint
         else if (pass == 2) { if (errno != EPERM && errno != EACCES && errno != ENOENT) break; dir = "/Library/GPUBundles/nvmtl/spvcache"; }
         size_t dl = strlen(dir); const char *sep = (dl && dir[dl - 1] == '/') ? "" : "/";
         snprintf(dst, sizeof dst, "%s%snvmtl-frame-%d-%.23s%ux%u.bgra", dir, sep, (int)getpid(), tag, w, h); snprintf(tmp, sizeof tmp, "%s.tmp", dst);
-        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     }
     if (fd < 0) { static int said; if (!said++) nvlog("G13 frame dump: cannot open %s (errno %d)", tmp, errno); return; }
     uint32_t hdr[4] = { 0x3146564e , w, h, (uint32_t)row };
@@ -1812,11 +1816,16 @@ static bool nvmtl_surfin_import(void) {
     if (on < 0) { const char *u = getenv("NVMTL_SURFIN_UPLOAD"); on = !(u && !strcmp(u, "cpu")); }
     return on;
 }
+static bool nvmtl_xe_planar_clflush(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_XE_PLANAR_CLFLUSH"); on = (e && !strcmp(e, "1")) ? 1 : 0; }
+    return on;
+}
 - (void)nvmtlSurfaceIn {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
     if (r->_hostImg) {
-        if (IOSurfaceGetPlaneCount(r->_surf) > 1) {
+        if (IOSurfaceGetPlaneCount(r->_surf) > 1 && nvmtl_xe_planar_clflush()) {
             @synchronized (nvmtl_surface_sync(r)) {
                 uint32_t seed = 0;
                 if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
@@ -1835,6 +1844,43 @@ static bool nvmtl_surfin_import(void) {
                         r->_surfSynced = YES;
                     }
                     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+                }
+            }
+        } else if (nvmtl_xe_foreign_sync_on() && !r->_wsScanout && r->_plane == 0 && IOSurfaceGetPlaneCount(r->_surf) <= 1) {
+            if (!r->_nvForeign) {
+                const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+                BOOL probe = (!r->_surfSynced || curSeed != r->_surfSeed || r->_nvProbeCount < 4);
+                if (!probe) {
+                    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    if (nowNs - r->_nvProbeNs >= 250000000ull) {
+                        r->_nvProbeNs = nowNs;
+                        probe = YES;
+                    }
+                }
+                if (!probe) return;
+                if (r->_nvProbeCount < 4) {
+                    r->_nvProbeCount++;
+                    if (r->_nvProbeCount == 4) r->_nvProbeNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                }
+                const int fBusy = nvmtl_busy_foreign(r->_surf, r->_plane);
+                const uint32_t fVgen = fBusy ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
+                if (!fBusy && fVgen == 0) {
+                    r->_surfSeed = curSeed;
+                    r->_surfSynced = YES;
+                    return;
+                }
+                r->_nvForeign = YES;
+            }
+            @synchronized (nvmtl_surface_sync(r)) {
+                nvmtl_busy_wait(r->_surf, r->_plane);
+                const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+                const uint32_t curVgen = nvmtl_vram_gen(r->_surf, r->_plane);
+                if (!r->_surfSynced || curSeed != r->_surfSeed || curVgen != r->_surfGen) {
+                    if (curVgen != 0) nvmtl_foreign_pageoff(r->_surf);
+                    nvmtl_ws_ro_tile4_invalidate(r);
+                    r->_surfSeed = IOSurfaceGetSeed(r->_surf);
+                    r->_surfGen = curVgen;
+                    r->_surfSynced = YES;
                 }
             }
         } else {
@@ -2467,6 +2513,19 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
     }
 }
 @implementation NVMTLFunction
+- (NSDictionary *)nvmtlForeignStitchInfo {
+    NVMTLLibrary *lib = [_lib isKindOfClass:[NVMTLLibrary class]] ? (NVMTLLibrary *)_lib : nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:6];
+    if (_fname) d[@"fname"] = _fname;
+    if (_specName.length) d[@"specName"] = _specName;
+    if (_fcv) d[@"fcv"] = _fcv;
+    if (lib) {
+        d[@"libObj"] = lib;
+        if (lib->_raw.length) d[@"raw"] = lib->_raw;
+        if (lib->_rawPath.length) d[@"rawPath"] = lib->_rawPath;
+    }
+    return d;
+}
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
     static char key;
     NSDictionary *cached = objc_getAssociatedObject(self, &key);
@@ -3284,7 +3343,9 @@ static inline void nvmtl_use_resource(NVMTLCommandBuffer *cb, id<MTLResource> r,
     if ((u & MTLResourceUsageRead) && [r isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *t = (NVMTLTexture *)r;
         NVMTLTexture *root = t->_parent ? t->_parent : t;
-        if (root->_hostMultiUse) nvmtl_surface_in_for_cb(cb, t);
+        if (root->_hostMultiUse || root->_nvForeign ||
+            (root->_surf && root->_hostImg && !root->_wsScanout && root->_plane == 0 && nvmtl_xe_foreign_sync_on()))
+            nvmtl_surface_in_for_cb(cb, t);
     }
 }
 
@@ -4376,8 +4437,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) {
-        if (t[k]) [self setFragmentTexture:t[k] atIndex:r.location + k];
-        else if (r.location + k < 64) _selfTexMask &= ~(1ULL << (r.location + k));
+        [self setFragmentTexture:t[k] atIndex:r.location + k];
     }
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {

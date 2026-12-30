@@ -14,6 +14,8 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <os/log.h>
 #include <pthread.h>
@@ -231,10 +233,26 @@ bool xeenc_vk_global_init(void) {
     /* Sandboxed daemons (e.g. avconferenced) block /tmp and ~/.cache; redirect Mesa runtime/cache to a writable path */
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     if (!xdg || !*xdg || access(xdg, W_OK | X_OK) != 0) {
-        const char *cands[3] = { getenv("TMPDIR"), "/private/var/tmp/AVConference", "/private/var/tmp" };
-        for (int i = 0; i < 3; i++) {
-            if (cands[i] && *cands[i] && access(cands[i], W_OK | X_OK) == 0) {
-                setenv("XDG_RUNTIME_DIR", cands[i], 1);
+        char tmpbuf[PATH_MAX], ucbuf[PATH_MAX];
+        const char *cands[5] = { getenv("TMPDIR"), NULL, NULL, "/private/var/tmp/AVConference", "/private/var/tmp" };
+        size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, tmpbuf, sizeof tmpbuf);
+        if (tn > 0 && tn <= sizeof tmpbuf) cands[1] = tmpbuf;
+        tn = confstr(_CS_DARWIN_USER_CACHE_DIR, ucbuf, sizeof ucbuf);
+        if (tn > 0 && tn <= sizeof ucbuf) cands[2] = ucbuf;
+        for (int i = 0; i < 5; i++) {
+            if (!cands[i] || !*cands[i]) continue;
+            char base[PATH_MAX], sub[PATH_MAX];
+            size_t len = strlcpy(base, cands[i], sizeof base);
+            if (len == 0 || len >= sizeof base) continue;
+            while (len > 1 && base[len - 1] == '/') base[--len] = '\0';
+            if (snprintf(sub, sizeof sub, "%s/xdg-runtime", base) < (int)sizeof sub) {
+                if ((mkdir(sub, 0700) == 0 || errno == EEXIST) && access(sub, W_OK | X_OK) == 0) {
+                    setenv("XDG_RUNTIME_DIR", sub, 1);
+                    break;
+                }
+            }
+            if (access(base, W_OK | X_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", base, 1);
                 break;
             }
         }
@@ -942,7 +960,7 @@ void xeenc_vk_update_rc(XeEncVkSession *s, int32_t bitrate, int32_t max_bitrate,
     int32_t base_br = s->rc_last_bitrate > 0 ? s->rc_last_bitrate : s->cfg.bitrate;
     bool br_drop = (base_br > 0 && bitrate > 0 && bitrate < base_br);
     bool max_drop = (s->cfg.max_bitrate > 0 && max_bitrate > 0 && max_bitrate < s->cfg.max_bitrate);
-    bool br_major_up = (base_br <= 0) ? (bitrate > 0) : (bitrate > base_br && (bitrate - base_br) * 5 >= base_br);
+    bool br_major_up = (base_br <= 0) ? (bitrate > 0) : (bitrate > base_br && (int64_t)(bitrate - base_br) * 5 >= (int64_t)base_br);
     s->cfg.bitrate = bitrate;
     s->cfg.max_bitrate = max_bitrate;
     s->cfg.cbr = cbr;
@@ -970,6 +988,7 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
     uint32_t h = (uint32_t)CVPixelBufferGetHeight(pb);
     if (w > s->coded_w) w = s->coded_w;
     if (h > s->coded_h) h = s->coded_h;
+    if (w < 2U || h < 2U) return false;
 
     if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
 
@@ -982,7 +1001,7 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
         size_t sstride = CVPixelBufferGetBytesPerRow(pb);
         uint8_t *dy = (uint8_t *)s->stg_map;
         uint8_t *duv = dy + y_plane_sz;
-        if (!src) { CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); return false; }
+        if (!src || sstride < (size_t)w * 4U) { CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); return false; }
         for (uint32_t r = 0; r < ch; r++) {
             uint32_t sr = (r < h) ? r : (h - 1U);
             const uint8_t *row = src + (size_t)sr * sstride;
@@ -1006,17 +1025,28 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
             }
         }
     } else if (CVPixelBufferGetPlaneCount(pb) >= 2) {
+        bool fmt_ok = s->cfg.is_10bit
+            ? (pfmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || pfmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+            : (pfmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || pfmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        if (!fmt_ok) { CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); return false; }
         const uint8_t *src_y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
         const uint8_t *src_uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
         size_t sy_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
         size_t suv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-        if (!src_y || !src_uv) { CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); return false; }
-
         size_t row_bytes = (size_t)w * pxb;
+        size_t sy_h = CVPixelBufferGetHeightOfPlane(pb, 0);
+        size_t suv_h = CVPixelBufferGetHeightOfPlane(pb, 1);
+        uint32_t uv_h = h / 2U, uv_ch = (uint32_t)(ch / 2U);
+        if (!src_y || !src_uv || sy_stride < row_bytes || suv_stride < row_bytes ||
+            h > sy_h || uv_h > suv_h) {
+            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+            return false;
+        }
+
         size_t pad_bytes = (cw - w) * pxb;
         uint8_t *dy = (uint8_t *)s->stg_map;
         uint8_t *duv = dy + y_plane_sz;
-        uint32_t uv_h = h / 2U, uv_ch = (uint32_t)(ch / 2U);
+        const bool is10 = s->cfg.is_10bit;
         if (ch >= 64U) {
             const size_t bands = 8;
             dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1027,7 +1057,15 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
                     uint32_t sr = (r < h) ? r : (h - 1U);
                     uint8_t *dst = dy + (size_t)r * cw * pxb;
                     memcpy(dst, src_y + (size_t)sr * sy_stride, row_bytes);
-                    if (pad_bytes) memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+                    if (pad_bytes) {
+                        if (is10) {
+                            uint16_t *p16 = (uint16_t *)(dst + row_bytes);
+                            uint16_t lv = ((const uint16_t *)(dst + row_bytes))[-1];
+                            for (size_t i = 0; i < pad_bytes / 2U; i++) p16[i] = lv;
+                        } else {
+                            memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+                        }
+                    }
                 }
                 uint32_t u0 = (uint32_t)((uv_ch * band) / bands);
                 uint32_t u1 = (uint32_t)((uv_ch * (band + 1)) / bands);
@@ -1035,7 +1073,14 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
                     uint32_t sr = (r < uv_h) ? r : (uv_h - 1U);
                     uint8_t *dst = duv + (size_t)r * cw * pxb;
                     memcpy(dst, src_uv + (size_t)sr * suv_stride, row_bytes);
-                    if (pad_bytes) memset(dst + row_bytes, 0x80, pad_bytes);
+                    if (pad_bytes) {
+                        if (is10) {
+                            uint16_t *p16 = (uint16_t *)(dst + row_bytes);
+                            for (size_t i = 0; i < pad_bytes / 2U; i++) p16[i] = 0x8000U;
+                        } else {
+                            memset(dst + row_bytes, 0x80, pad_bytes);
+                        }
+                    }
                 }
             });
         } else {
@@ -1043,13 +1088,28 @@ static bool copy_pb_to_staging(XeEncVkSession *s, CVPixelBufferRef pb) {
                 uint32_t sr = (r < h) ? r : (h - 1U);
                 uint8_t *dst = dy + (size_t)r * cw * pxb;
                 memcpy(dst, src_y + (size_t)sr * sy_stride, row_bytes);
-                if (pad_bytes) memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+                if (pad_bytes) {
+                    if (is10) {
+                        uint16_t *p16 = (uint16_t *)(dst + row_bytes);
+                        uint16_t lv = ((const uint16_t *)(dst + row_bytes))[-1];
+                        for (size_t i = 0; i < pad_bytes / 2U; i++) p16[i] = lv;
+                    } else {
+                        memset(dst + row_bytes, dst[row_bytes - 1], pad_bytes);
+                    }
+                }
             }
             for (uint32_t r = 0; r < uv_ch; r++) {
                 uint32_t sr = (r < uv_h) ? r : (uv_h - 1U);
                 uint8_t *dst = duv + (size_t)r * cw * pxb;
                 memcpy(dst, src_uv + (size_t)sr * suv_stride, row_bytes);
-                if (pad_bytes) memset(dst + row_bytes, 0x80, pad_bytes);
+                if (pad_bytes) {
+                    if (is10) {
+                        uint16_t *p16 = (uint16_t *)(dst + row_bytes);
+                        for (size_t i = 0; i < pad_bytes / 2U; i++) p16[i] = 0x8000U;
+                    } else {
+                        memset(dst + row_bytes, 0x80, pad_bytes);
+                    }
+                }
             }
         }
     } else {

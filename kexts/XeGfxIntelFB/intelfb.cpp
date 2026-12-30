@@ -1922,7 +1922,7 @@ public:
     }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *info) override {
         if (!fHiDpiOn) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, info);
-        if (depth > (g10Bit ? 1 : 0)) return kIOReturnUnsupportedMode;
+        if (depth < 0 || depth > (g10Bit ? 1 : 0)) return kIOReturnUnsupportedMode;
         if (mode == fBootMode && depth == 0) return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, info);
         uint32_t w = 0, h = 0;
         if (mode == fBootMode) { w = fNativeW; h = fNativeH; }

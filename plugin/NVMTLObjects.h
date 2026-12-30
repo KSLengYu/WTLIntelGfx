@@ -50,6 +50,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   nvk_buffer _hostBuf; int8_t _hostState;   // the surface's own pages imported (Intel/AMD); -1 refused
   BOOL _hostImg;   // the image itself lives in those pages: no copies in or out
   BOOL _hostMultiUse;   // multi-plane zero-copy IOSurface: hold IOSurfaceIncrementUseCount while in NVMTLResSet
+  BOOL _nvForeign;
+  uint8_t _nvProbeCount;
+  uint64_t _nvProbeNs;
   BOOL _hostShadow; size_t _hostRow, _hostOff;
   nvk_image _hostLin;
   nvk_image _roTile4; uint64_t _roTile4UseNs; uint32_t _roTile4Seed, _roTile4LastSeed; uint16_t _roTile4Streak; BOOL _roTile4Valid;

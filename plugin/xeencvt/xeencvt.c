@@ -149,7 +149,6 @@ static int num_val(CFTypeRef v, int dflt) {
 
 static CFArrayRef supported_profiles(bool is_hevc) {
     static CFArrayRef lists[2];
-    if (lists[0]) return lists[is_hevc ? 1 : 0];
     static dispatch_once_t d_once;
     dispatch_once(&d_once, ^{
         CFMutableArrayRef h = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
@@ -261,7 +260,12 @@ static void emit_encoded_packet(XeEncInstance *inst, VTEncoderFrameRef frame_ref
         return;
     }
 
-    uint8_t *buf = (uint8_t *)malloc(len + 8);
+    size_t cap = len + (len / 3) + 8;
+    if (cap < len) {
+        g_spi.VTEncoderSessionEmitEncodedFrame(inst->session, frame_ref, kVTAllocationFailedErr, 0, NULL);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         g_spi.VTEncoderSessionEmitEncodedFrame(inst->session, frame_ref, kVTAllocationFailedErr, 0, NULL);
         return;
@@ -284,6 +288,11 @@ static void emit_encoded_packet(XeEncInstance *inst, VTEncoderFrameRef frame_ref
         if (next + 3 > len) next = len;
         uint32_t nsz = (uint32_t)(next - pos);
         if (nsz > 0) {
+            if (out_len > cap || 4 + nsz > cap - out_len) {
+                free(buf);
+                g_spi.VTEncoderSessionEmitEncodedFrame(inst->session, frame_ref, kVTVideoEncoderMalfunctionErr, 0, NULL);
+                return;
+            }
             buf[out_len + 0] = (uint8_t)(nsz >> 24);
             buf[out_len + 1] = (uint8_t)(nsz >> 16);
             buf[out_len + 2] = (uint8_t)(nsz >> 8);

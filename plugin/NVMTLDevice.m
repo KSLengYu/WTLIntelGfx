@@ -546,9 +546,9 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor);
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
-    bool is_dec = nvmtl_is_decode_service(me);
+    bool is_dec = nvmtl_is_decode_service(me) && !getenv("NVMTL_NO_NVDEC");
     bool is_enc = nvmtl_is_encode_service(me);
-    if ((!is_dec && !is_enc) || getenv("NVMTL_NO_NVDEC")) return;
+    if (!is_dec && !is_enc) return;
     const bool prefer_dgpu = nvmtl_prefer_dgpu_video(me);
     /* Register Intel Xe codecs synchronously only when this process is routed to Intel iGPU. */
     bool sync_xedec = false, sync_xeenc = false;
@@ -1370,7 +1370,10 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
-static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
+static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) {
+    static CFStringRef const k[4] = { CFSTR("NVMTLVramAt:p0"), CFSTR("NVMTLVramAt:p1"), CFSTR("NVMTLVramAt:p2"), CFSTR("NVMTLVramAt:p3") };
+    return plane < 4 ? (CFStringRef)CFRetain(k[plane]) : CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
@@ -1404,6 +1407,82 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
+#define NVMTL_BUSY_MAGIC 0x4255535au
+#define NVMTL_BUSY_WAIT_NS  (30ull * 1000 * 1000)
+#define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
+#define NVMTL_BUSY_POLL_US 100
+static CFStringRef nvmtl_busy_key(NSUInteger plane) {
+    static CFStringRef const k[4] = { CFSTR("NVMTLBusyAt:p0"), CFSTR("NVMTLBusyAt:p1"), CFSTR("NVMTLBusyAt:p2"), CFSTR("NVMTLBusyAt:p3") };
+    return plane < 4 ? (CFStringRef)CFRetain(k[plane]) : CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane);
+}
+static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
+{
+    CFStringRef k = nvmtl_busy_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    nvmtl_busy_tag t = { 0, 0, 0, 0, 0, 0 };
+    int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
+    if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
+    if (v) CFRelease(v);
+    ok = ok && t.magic == NVMTL_BUSY_MAGIC;
+    if (ok && out) *out = t;
+    return ok;
+}
+static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
+{
+    nvmtl_busy_tag t;
+    return nvmtl_busy_read(surf, plane, &t) && t.pid != getpid();
+}
+static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
+{
+    nvmtl_busy_tag t;
+    if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
+    for (;;) {
+        usleep(NVMTL_BUSY_POLL_US);
+        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
+    }
+}
+static bool nvmtl_xe_foreign_sync_on(void)
+{
+    static int eligible = -1;
+    int elig = __atomic_load_n(&eligible, __ATOMIC_RELAXED);
+    if (elig < 0) {
+        const char *e = getenv("NVMTL_XE_FOREIGN_SYNC");
+        const char *me = getprogname();
+        const bool is_ws = (me && !strcmp(me, "WindowServer"));
+        if (e && e[0] == '0') elig = 0;
+        else if (e && e[0] == '1') elig = 1;
+        else elig = is_ws ? 1 : 0;
+        __atomic_store_n(&eligible, elig, __ATOMIC_RELAXED);
+    }
+    if (!elig) return false;
+    static int seen_nv = 0;
+    if (__atomic_load_n(&seen_nv, __ATOMIC_RELAXED) != 0) return true;
+    static uint64_t last_chk_ns = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = __atomic_load_n(&last_chk_ns, __ATOMIC_RELAXED);
+    if (prev != 0 && now >= prev && (now - prev) < 500000000ull) return false;
+    if (!__atomic_compare_exchange_n(&last_chk_ns, &prev, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        return __atomic_load_n(&seen_nv, __ATOMIC_RELAXED) != 0;
+    }
+    int dummy = 0;
+    size_t dlen = sizeof(dummy);
+    bool has_nv = (sysctlbyname("debug.nvaccel_surface_gpu", &dummy, &dlen, NULL, 0) == 0) ||
+                  nvmtl_has_nvaccel();
+    if (has_nv) {
+        __atomic_store_n(&seen_nv, 1, __ATOMIC_RELAXED);
+        return true;
+    }
+    return false;
+}
+static inline void nvmtl_foreign_pageoff(IOSurfaceRef surf)
+{
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess)
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex, BOOL wantRender)
 {
@@ -1432,6 +1511,17 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     if (surf && nvmtl_vk_surface_host_on()) {
         const size_t nplanes = IOSurfaceGetPlaneCount(surf);
         const BOOL lockMulti = (nplanes > 1);
+        BOOL nvForeign = NO;
+        uint32_t nvVgen = 0;
+        if (!lockMulti && plane == 0 && nvmtl_xe_foreign_sync_on()) {
+            const int foreignBusy = nvmtl_busy_foreign(surf, plane);
+            if (foreignBusy) nvmtl_busy_wait(surf, plane);
+            nvVgen = nvmtl_vram_gen(surf, plane);
+            if (foreignBusy || nvVgen != 0) {
+                nvForeign = YES;
+                if (nvVgen != 0) nvmtl_foreign_pageoff(surf);
+            }
+        }
         if (!lockMulti || IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
             const uint32_t elemBpp = bpp ? bpp : 4;
             size_t row = nplanes > 0 ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
@@ -1472,7 +1562,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (imported) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &t->_hostBuf, aliasOff, row, &t->_i)) {
                     t->_hostState = 1; t->_hostImg = YES; t->_hostMultiUse = lockMulti; t->_hostRow = row; t->_hostOff = aliasOff;
+                    t->_nvForeign = nvForeign;
                     t->_surfSeed = IOSurfaceGetSeed(surf);
+                    t->_surfGen = nvVgen;
                     t->_surfSynced = lockMulti ? NO : YES;
                     static unsigned n; if (n++ < 8 || n % 2000 == 0)
                         nvlog("surface %u plane %lu %ux%u off %zu pitch %zu -> an image in the surface's own pages (no copies)",
@@ -1986,13 +2078,94 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return mine;
 }
 
+- (id<MTLLibrary>)nvmtlAppleTwinForForeignInfo:(NSDictionary *)info {
+    id libObj = info[@"libObj"];
+    static NSMapTable *foreignTwins;
+    static dispatch_once_t ftOnce;
+    dispatch_once(&ftOnce, ^{
+        foreignTwins = [NSMapTable weakToStrongObjectsMapTable];
+    });
+    if (libObj) {
+        @synchronized (foreignTwins) {
+            id cached = [foreignTwins objectForKey:libObj];
+            if (cached) return cached;
+        }
+    }
+    Class base = class_getSuperclass(object_getClass(self));
+    if (!base) return nil;
+    id apple = nil;
+    NSString *fp = info[@"rawPath"];
+    if (fp.length && class_respondsToSelector(base, @selector(newLibraryWithURL:error:))) {
+        struct objc_super usup = { self, base };
+        NSError *ue = nil;
+        apple = ((id (*)(struct objc_super *, SEL, NSURL *, NSError **))objc_msgSendSuper)(
+                    &usup, @selector(newLibraryWithURL:error:), [NSURL fileURLWithPath:fp], &ue);
+    }
+    NSData *raw = info[@"raw"];
+    if (!apple && !raw.length && fp.length) {
+        raw = [NSData dataWithContentsOfFile:fp options:NSDataReadingMappedIfSafe error:NULL];
+    }
+    if (!apple && raw.length && class_respondsToSelector(base, @selector(newLibraryWithData:error:))) {
+        dispatch_block_t keep = ^{ (void)raw; };
+        dispatch_data_t dd = dispatch_data_create(raw.bytes, raw.length,
+                                                  dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), keep);
+        struct objc_super sup = { self, base };
+        NSError *e = nil;
+        apple = ((id (*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
+                    &sup, @selector(newLibraryWithData:error:), dd, &e);
+        if (!apple && e) {
+            nvlog("apple twin (foreign): super refused %lu B container: %s",
+                  (unsigned long)raw.length, [e localizedDescription].UTF8String ?: "(no reason)");
+        }
+    }
+    if (apple && libObj) {
+        @synchronized (foreignTwins) { [foreignTwins setObject:apple forKey:libObj]; }
+        nvlog("apple twin (foreign): bridged cross-device library -> %s", object_getClassName(apple));
+    }
+    return apple;
+}
+
 - (NSArray *)nvmtlAppleFunctionsFor:(NSArray *)fns what:(const char *)what swapped:(NSUInteger *)swappedOut error:(NSError **)err {
     if (err) *err = nil;
     if (swappedOut) *swappedOut = 0;
     NSMutableArray *subbed = [NSMutableArray arrayWithCapacity:fns.count];
     NSUInteger swapped = 0;
     for (id f in fns) {
-        if (![f isKindOfClass:[NVMTLFunction class]]) { [subbed addObject:f]; continue; }
+        if (![f isKindOfClass:[NVMTLFunction class]]) {
+            if ([f respondsToSelector:@selector(nvmtlForeignStitchInfo)]) {
+                NSDictionary *info = ((id (*)(id, SEL))objc_msgSend)(f, @selector(nvmtlForeignStitchInfo));
+                NSString *fname = info[@"fname"] ?: @"";
+                NSString *specName = info[@"specName"];
+                id fcv = info[@"fcv"];
+                id<MTLLibrary> twin = [self nvmtlAppleTwinForForeignInfo:info];
+                id<MTLFunction> af = nil;
+                if (twin && specName.length) {
+                    MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+                    fd.name = fname; fd.specializedName = specName;
+                    if (fcv) fd.constantValues = fcv;
+                    NSError *fe = nil;
+                    af = [twin newFunctionWithDescriptor:fd error:&fe];
+                }
+                if (twin && !af && fcv) {
+                    NSError *fe = nil;
+                    af = [twin newFunctionWithName:fname constantValues:fcv error:&fe];
+                }
+                if (twin && !af) af = [twin newFunctionWithName:fname];
+                if (!af) {
+                    nvlog("%s: no Apple twin for foreign %s \"%s\" - refusing to avoid compiler crash",
+                          what, object_getClassName(f), fname.UTF8String);
+                    return nvmtl_fail(err, [NSString stringWithFormat:@"%s: cannot bridge foreign function \"%@\"", what, fname]);
+                }
+                [subbed addObject:af]; swapped++; continue;
+            }
+            const char *fcls = object_getClassName(f);
+            if (fcls && strstr(fcls, "MTLFunction") && strncmp(fcls, "_MTL", 4) != 0 && strncmp(fcls, "MTL", 3) != 0) {
+                nvlog("%s: refusing unknown non-Apple function class %s", what, fcls);
+                return nvmtl_fail(err, [NSString stringWithFormat:@"%s: refusing foreign function class %s", what, fcls]);
+            }
+            [subbed addObject:f];
+            continue;
+        }
         NVMTLFunction *ours = (NVMTLFunction *)f;
         NSString *fname = ours->_fname ?: @"";
         id<MTLLibrary> twin = [self nvmtlAppleTwinOf:(NVMTLLibrary *)ours->_lib];
@@ -2086,6 +2259,12 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return mine;
 }
 - (id)nvmtlLinkCI:(SEL)s functions:(id)fns info:(const void *)info error:(NSError **)err {
+    if ([fns isKindOfClass:[NSArray class]] && [(NSArray *)fns count] > 0) {
+        NSUInteger sw = 0;
+        NSArray *sub = [self nvmtlAppleFunctionsFor:(NSArray *)fns what:sel_getName(s) swapped:&sw error:err];
+        if (!sub) return nil;
+        if (sw) fns = sub;
+    }
     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
     id apple = ((id (*)(struct objc_super *, SEL, id, const void *, NSError **))objc_msgSendSuper)(&sup, s, fns, info, err);
     if (!apple) {

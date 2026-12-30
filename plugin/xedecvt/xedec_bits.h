@@ -65,7 +65,7 @@ static inline void br_skip(XeBitReader *br, size_t bits) {
 
 static inline uint32_t br_ue(XeBitReader *br) {
     int lz = 0;
-    while (br_bits_left(br) > 0 && br_u1(br) == 0 && lz < 31) lz++;
+    while (lz < 31 && br_bits_left(br) > 0 && br_u1(br) == 0) lz++;
     if (lz == 0) return 0;
     return ((1U << lz) - 1U) + br_u(br, lz);
 }
@@ -79,7 +79,7 @@ static inline int32_t br_se(XeBitReader *br) {
 /* AV1 unsigned variable-length integer */
 static inline uint32_t br_uvlc(XeBitReader *br) {
     int lz = 0;
-    while (br_bits_left(br) > 0 && !br_u1(br) && lz < 32) lz++;
+    while (lz < 32 && br_bits_left(br) > 0 && !br_u1(br)) lz++;
     if (lz >= 32) return 0xFFFFFFFFU;
     return ((1U << lz) - 1U) + br_u(br, lz);
 }
@@ -129,6 +129,7 @@ static inline size_t xedec_nal_to_rbsp(const uint8_t *nal, size_t nal_len,
 
 static inline bool xedec_buf_reserve(uint8_t **buf, size_t *cap, size_t need) {
     if (need <= *cap) return true;
+    if (need > SIZE_MAX / 2) return false;
     size_t ncap = (*cap == 0) ? 65536 : *cap;
     while (ncap < need) ncap *= 2;
     uint8_t *nb = (uint8_t *)realloc(*buf, ncap);

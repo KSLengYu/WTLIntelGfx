@@ -259,22 +259,24 @@ static void xf_apply_scaler_wm(struct xf *x, xf_u32 src_w, xf_u32 src_h)
 
 	if (!bar || p < 0 || p >= 4 || !x->wm_saved || !x->panel_w || !x->panel_h)
 		return;
+	if (!(x->boot_wm[0] & XF_PLANE_WM_EN))
+		return;
 	ddb_start = x->boot_buf_cfg & 0xfffu;
 	ddb_end = (x->boot_buf_cfg >> 16) & 0xfffu;
 	ddb_blocks = (ddb_end >= ddb_start) ? (ddb_end - ddb_start + 1u) : 0u;
+	if (!ddb_blocks)
+		return;
 	for (l = 1; l < 6; l++)
 		xf_wr(bar, XF_PLANE_WM(p, l), 0);
 	xf_wr(bar, XF_PLANE_WM_SAGV(p), 0);
 	xf_wr(bar, XF_PLANE_WM_SAGV_TR(p), 0);
 	xf_wr(bar, XF_PLANE_WM_TRANS(p), 0);
-	if (!(x->boot_wm[0] & XF_PLANE_WM_EN))
-		return;
 	blocks = x->boot_wm[0] & XF_PLANE_WM_BLOCKS_MASK;
 	lines = (x->boot_wm[0] & XF_PLANE_WM_LINES_MASK) >> XF_PLANE_WM_LINES_SHIFT;
 	num = (xf_u64)(src_w > x->panel_w ? src_w : x->panel_w) * (xf_u64)(src_h > x->panel_h ? src_h : x->panel_h);
 	den = (xf_u64)x->panel_w * (xf_u64)x->panel_h;
 	blocks = (xf_u32)((blocks * num + den - 1ull) / den) + 4u;
-	max_blocks = (ddb_blocks > 4u) ? (ddb_blocks - 4u) : XF_PLANE_WM_BLOCKS_MASK;
+	max_blocks = (ddb_blocks > 4u) ? (ddb_blocks - 4u) : ddb_blocks;
 	if (max_blocks > XF_PLANE_WM_BLOCKS_MASK)
 		max_blocks = XF_PLANE_WM_BLOCKS_MASK;
 	if (blocks > max_blocks)
@@ -490,7 +492,7 @@ static void xf_restore_native_plane(struct xf *x)
 	xf_wr(bar, XF_PS_WIN_POS(p), 0);
 	xf_wr(bar, XF_PS_WIN_SZ(p), 0);
 	xf_restore_boot_wm(x);
-	xf_apply_plane_fmt(x, 0);
+	xf_apply_plane_fmt(x, (((x->boot_ctl >> 23) & 0x1fu) == 4u) ? 1 : 0);
 	xf_wr(bar, XF_PLANE_STRIDE(p), x->boot_stride);
 	xf_wr(bar, XF_PLANE_POS(p), 0);
 	xf_wr(bar, XF_PLANE_SIZE(p), ((x->panel_h - 1u) << 16) | (x->panel_w - 1u));
@@ -559,8 +561,8 @@ static int xf_flip_scaled(struct xf *x, int i, xf_u32 src_w, xf_u32 src_h, xf_u3
 		return XF_OK;
 	}
 	xf_restore_native_plane(x);
-	(void)xf_show(x, x->boot);
-	x->front = x->boot;
+	if (xf_show(x, x->boot))
+		x->front = x->boot;
 	return XF_NO_LATCH;
 }
 

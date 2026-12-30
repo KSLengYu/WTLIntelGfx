@@ -236,6 +236,7 @@ static int vp9_parse_single_frame(XeDecParser *p, const uint8_t *buf, size_t len
     uint32_t header_size_in_bytes = br_u(&br, 16);
     br_byte_align(&br);
     uint32_t uncomp_hdr_size = (uint32_t)br_bytes_read(&br);
+    if (uncomp_hdr_size > len || header_size_in_bytes > len - uncomp_hdr_size) return -1;
 
     if (width != p->cur_width || height != p->cur_height || (int32_t)cc.BitDepth != p->bit_depth) {
         p->cur_width = width;
@@ -594,7 +595,7 @@ static int av1_parse_uncompressed_header(XeDecParser *p, const uint8_t *obu_byte
     memset(&frame->u.av1, 0, sizeof(frame->u.av1));
     *show_existing_slot = 0xff;
 
-    for (int i = 0; i < 8; i++) frame->u.av1.vk_pic.referenceNameSlotIndices[i] = -1;
+    for (int i = 0; i < 7; i++) frame->u.av1.vk_pic.referenceNameSlotIndices[i] = -1;
     sp->pTileInfo = &frame->u.av1.tile_info;
     sp->pQuantization = &frame->u.av1.quant;
     sp->pSegmentation = &frame->u.av1.seg;
@@ -771,20 +772,24 @@ static int av1_parse_uncompressed_header(XeDecParser *p, const uint8_t *obu_byte
         while ((int)tc_log2 < max_log2_tc && br_u1(&br)) tc_log2++;
         int tile_w_sb = ((int)sb_cols + (1 << tc_log2) - 1) >> tc_log2;
         ti->TileCols = 0;
-        for (uint32_t s_c = 0; s_c < sb_cols; s_c += tile_w_sb) {
-            uint32_t end_c = (s_c + tile_w_sb < sb_cols) ? (s_c + tile_w_sb) : sb_cols;
+        for (uint32_t s_c = 0; s_c < sb_cols && ti->TileCols < 64; s_c += (uint32_t)tile_w_sb) {
+            uint32_t end_c = (s_c + (uint32_t)tile_w_sb < sb_cols) ? (s_c + (uint32_t)tile_w_sb) : sb_cols;
             frame->u.av1.mi_col_starts[ti->TileCols] = (uint16_t)(s_c * sb_size);
             frame->u.av1.wid_in_sbs_minus_1[ti->TileCols] = (uint16_t)(end_c - s_c - 1);
             ti->TileCols++;
         }
         frame->u.av1.mi_col_starts[ti->TileCols] = (uint16_t)mi_cols;
         int min_log2_tr = 0;
-        while ((int)tr_log2 < av1_tile_log2(1, (int)sb_rows) && (int)tr_log2 < max_log2_ta && br_u1(&br)) tr_log2++;
+        int max_log2_tr = av1_tile_log2(1, sb_rows < 64 ? (int)sb_rows : 64);
+        int rem_log2_ta = max_log2_ta - (int)tc_log2;
+        if (rem_log2_ta < max_log2_tr) max_log2_tr = rem_log2_ta;
+        if (max_log2_tr < 0) max_log2_tr = 0;
+        while ((int)tr_log2 < max_log2_tr && br_u1(&br)) tr_log2++;
         (void)min_log2_tr;
         int tile_h_sb = ((int)sb_rows + (1 << tr_log2) - 1) >> tr_log2;
         ti->TileRows = 0;
-        for (uint32_t s_r = 0; s_r < sb_rows; s_r += tile_h_sb) {
-            uint32_t end_r = (s_r + tile_h_sb < sb_rows) ? (s_r + tile_h_sb) : sb_rows;
+        for (uint32_t s_r = 0; s_r < sb_rows && ti->TileRows < 64; s_r += (uint32_t)tile_h_sb) {
+            uint32_t end_r = (s_r + (uint32_t)tile_h_sb < sb_rows) ? (s_r + (uint32_t)tile_h_sb) : sb_rows;
             frame->u.av1.mi_row_starts[ti->TileRows] = (uint16_t)(s_r * sb_size);
             frame->u.av1.ht_in_sbs_minus_1[ti->TileRows] = (uint16_t)(end_r - s_r - 1);
             ti->TileRows++;
@@ -1098,6 +1103,7 @@ static int av1_parse_tile_group(const uint8_t *tg_bytes, size_t tg_len, uint32_t
         br_byte_align(&br);
     }
     size_t pos = br_bytes_read(&br);
+    if (pos >= tg_len || tg_start > tg_end || tg_end >= num_tiles) return -1;
     uint32_t tsb = frame->u.av1.tile_info.tile_size_bytes_minus_1 + 1;
     for (uint32_t t = tg_start; t <= tg_end && t < XEDEC_MAX_TILES; t++) {
         uint32_t tsize = 0;

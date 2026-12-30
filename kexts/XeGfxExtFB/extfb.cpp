@@ -968,7 +968,7 @@ XeGfxIntelExtFramebuffer::getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect, IOO
 	if (!data || !length || blockNumber < 1)
 		return kIOReturnUnsupported;
 	IOLockLock(fLock);
-	if (blockNumber * 128u > fInfo.edid_len) {
+	if (blockNumber > fInfo.edid_len / 128u) {
 		IOLockUnlock(fLock);
 		return kIOReturnUnsupported;
 	}

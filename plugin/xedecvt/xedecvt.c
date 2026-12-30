@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,20 @@ bool xedec_load_vt_spi(XeVTSPI *spi) {
            spi->VTDecoderSessionSetPixelBufferAttributes && spi->VTDecoderSessionEmitDecodedFrame;
 }
 
+#define XEDEC_RB_SLOTS 2
+
+typedef struct {
+    VTVideoDecoderFrame frame_ref;
+    CVPixelBufferRef    pb;
+    int32_t             slot;
+    int32_t             bit_depth;
+    int32_t             crop_x, crop_y, crop_w, crop_h;
+    int                 rb_idx;
+    OSStatus            status;
+    VTDecodeInfoFlags   emit_flags;
+    bool                do_readback;
+} XeOutJob;
+
 typedef struct {
     VTVideoDecoderSession session;
     XeDecCodec            codec;
@@ -58,7 +73,114 @@ typedef struct {
     uint32_t              sess_prof;
     bool                  pb_attrs_set;
     pthread_mutex_t       lock;
+    pthread_mutex_t       out_lock;
+    pthread_cond_t        out_cv;
+    pthread_t             out_thr;
+    bool                  out_thr_on;
+    bool                  out_stop;
+    XeOutJob              out_q[XEDEC_RB_SLOTS];
+    int                   out_qh, out_qt, out_q_count;
+    int                   rb_inflight[XEDEC_RB_SLOTS];
+    int                   next_rb_idx;
+    bool                  cur_async;
+    bool                  cur_queued_async;
 } XeDecInstance;
+
+static void *xe_out_thread(void *arg) {
+    XeDecInstance *inst = (XeDecInstance *)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_mutex_lock(&inst->out_lock);
+    for (;;) {
+        while (inst->out_q_count == 0 && !inst->out_stop) {
+            pthread_cond_wait(&inst->out_cv, &inst->out_lock);
+        }
+        if (inst->out_q_count == 0) break;
+        XeOutJob j = inst->out_q[inst->out_qh];
+        pthread_mutex_unlock(&inst->out_lock);
+
+        bool ok = true;
+        if (j.do_readback) {
+            ok = xedec_vk_rb_to_pixelbuffer(inst->vk, j.rb_idx, j.bit_depth,
+                                            j.crop_x, j.crop_y, j.crop_w, j.crop_h, j.pb);
+            pthread_mutex_lock(&inst->out_lock);
+            if (j.rb_idx >= 0 && j.rb_idx < XEDEC_RB_SLOTS && inst->rb_inflight[j.rb_idx] > 0) {
+                inst->rb_inflight[j.rb_idx]--;
+            }
+            pthread_cond_broadcast(&inst->out_cv);
+            pthread_mutex_unlock(&inst->out_lock);
+        }
+
+        OSStatus est = ok ? j.status : kVTVideoDecoderMalfunctionErr;
+        VTDecodeInfoFlags efl = ok ? j.emit_flags : kVTDecodeInfo_FrameDropped;
+        g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, j.frame_ref, est, efl, ok ? j.pb : NULL);
+        if (j.pb) CVPixelBufferRelease(j.pb);
+
+        pthread_mutex_lock(&inst->out_lock);
+        inst->out_qh = (inst->out_qh + 1) % XEDEC_RB_SLOTS;
+        inst->out_q_count--;
+        pthread_cond_broadcast(&inst->out_cv);
+    }
+    pthread_mutex_unlock(&inst->out_lock);
+    return NULL;
+}
+
+static void xe_out_wait_rb(XeDecInstance *inst, int rb_idx) {
+    if (rb_idx < 0 || rb_idx >= XEDEC_RB_SLOTS) return;
+    pthread_mutex_lock(&inst->out_lock);
+    while (inst->rb_inflight[rb_idx] > 0) {
+        pthread_cond_wait(&inst->out_cv, &inst->out_lock);
+    }
+    pthread_mutex_unlock(&inst->out_lock);
+}
+
+static void xe_out_drain(XeDecInstance *inst) {
+    pthread_mutex_lock(&inst->out_lock);
+    while (inst->out_q_count > 0) {
+        pthread_cond_wait(&inst->out_cv, &inst->out_lock);
+    }
+    pthread_mutex_unlock(&inst->out_lock);
+}
+
+static void xe_out_stop_join(XeDecInstance *inst) {
+    pthread_mutex_lock(&inst->out_lock);
+    while (inst->out_q_count > 0) {
+        pthread_cond_wait(&inst->out_cv, &inst->out_lock);
+    }
+    bool join_it = inst->out_thr_on;
+    inst->out_stop = true;
+    pthread_cond_broadcast(&inst->out_cv);
+    pthread_mutex_unlock(&inst->out_lock);
+    if (join_it) {
+        pthread_join(inst->out_thr, NULL);
+        inst->out_thr_on = false;
+    }
+    inst->out_stop = false;
+}
+
+static bool xe_out_push(XeDecInstance *inst, XeOutJob j) {
+    pthread_mutex_lock(&inst->out_lock);
+    if (!inst->out_thr_on) {
+        inst->out_stop = false;
+        if (pthread_create(&inst->out_thr, NULL, xe_out_thread, inst) != 0) {
+            pthread_mutex_unlock(&inst->out_lock);
+            return false;
+        }
+        inst->out_thr_on = true;
+    }
+    while (inst->out_q_count >= XEDEC_RB_SLOTS) {
+        pthread_cond_wait(&inst->out_cv, &inst->out_lock);
+    }
+    if (j.do_readback) {
+        if (j.rb_idx < 0 || j.rb_idx >= XEDEC_RB_SLOTS) j.rb_idx = 0;
+        inst->rb_inflight[j.rb_idx]++;
+    }
+    inst->out_q[inst->out_qt] = j;
+    inst->out_qt = (inst->out_qt + 1) % XEDEC_RB_SLOTS;
+    inst->out_q_count++;
+    pthread_cond_broadcast(&inst->out_cv);
+    pthread_mutex_unlock(&inst->out_lock);
+    return true;
+}
 
 static XeDecCodec map_fourcc(FourCharCode fcc) {
     switch (fcc) {
@@ -143,13 +265,17 @@ static bool ensure_vk_session(XeDecInstance *inst, const XeDecParsedFrame *frame
 
     bool recreate = (!inst->vk || cw > inst->sess_w || ch > inst->sess_h || bd != inst->sess_bd);
     if (recreate) {
+        xe_out_drain(inst);
         if (inst->vk) { xedec_vk_session_destroy(inst->vk); inst->vk = NULL; }
         inst->vk = xedec_vk_session_create(inst->codec, prof, bd, cw, ch, dpb);
         if (!inst->vk) return false;
+        int32_t eff_dpb = dpb;
+        if (eff_dpb < 2) eff_dpb = 4;
+        if (eff_dpb > XEDEC_MAX_DPB_SLOTS) eff_dpb = XEDEC_MAX_DPB_SLOTS;
         inst->sess_w = cw;
         inst->sess_h = ch;
         inst->sess_bd = bd;
-        inst->sess_dpb = dpb;
+        inst->sess_dpb = eff_dpb;
         inst->sess_prof = prof;
     }
 
@@ -213,6 +339,20 @@ static int on_parsed_frame(void *ctx_ptr, XeDecParsedFrame *pf) {
 
     if (ec->flags & kVTDecodeFrame_DoNotOutputFrame) {
         if (!ec->emitted) {
+            if (inst->cur_async && inst->out_thr_on) {
+                XeOutJob dj = {
+                    .frame_ref = ec->frame_ref,
+                    .status = noErr,
+                    .emit_flags = kVTDecodeInfo_FrameDropped,
+                    .do_readback = false,
+                };
+                if (xe_out_push(inst, dj)) {
+                    inst->cur_queued_async = true;
+                    ec->emitted = true;
+                    return 0;
+                }
+            }
+            xe_out_drain(inst);
             g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, ec->frame_ref, noErr,
                                                   kVTDecodeInfo_FrameDropped, NULL);
             ec->emitted = true;
@@ -247,8 +387,50 @@ static int on_parsed_frame(void *ctx_ptr, XeDecParsedFrame *pf) {
         return -1;
     }
 
-    if (!xedec_vk_readback_to_pixelbuffer(inst->vk, slot, pf->bit_depth,
-                                          pf->crop_x, pf->crop_y, pf->crop_w, pf->crop_h, pb)) {
+    if (inst->cur_async) {
+        int rb_idx = inst->next_rb_idx;
+        xe_out_wait_rb(inst, rb_idx);
+        if (!xedec_vk_copy_to_rb(inst->vk, rb_idx, slot)) {
+            CVPixelBufferRelease(pb);
+            ec->status = kVTVideoDecoderMalfunctionErr;
+            return -1;
+        }
+        XeOutJob j = {
+            .frame_ref = ec->frame_ref,
+            .pb = pb,
+            .slot = slot,
+            .bit_depth = pf->bit_depth,
+            .crop_x = pf->crop_x,
+            .crop_y = pf->crop_y,
+            .crop_w = pf->crop_w,
+            .crop_h = pf->crop_h,
+            .rb_idx = rb_idx,
+            .status = noErr,
+            .emit_flags = 0,
+            .do_readback = true,
+        };
+        if (xe_out_push(inst, j)) {
+            inst->next_rb_idx = (rb_idx + 1) % XEDEC_RB_SLOTS;
+            inst->cur_queued_async = true;
+            ec->emitted = true;
+            return 0;
+        }
+        xe_out_drain(inst);
+        if (!xedec_vk_rb_to_pixelbuffer(inst->vk, rb_idx, pf->bit_depth,
+                                        pf->crop_x, pf->crop_y, pf->crop_w, pf->crop_h, pb)) {
+            CVPixelBufferRelease(pb);
+            ec->status = kVTVideoDecoderMalfunctionErr;
+            return -1;
+        }
+        g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, ec->frame_ref, noErr, 0, pb);
+        CVPixelBufferRelease(pb);
+        ec->emitted = true;
+        return 0;
+    }
+
+    xe_out_drain(inst);
+    if (!xedec_vk_readback_to_pixelbuffer_idx(inst->vk, 0, slot, pf->bit_depth,
+                                              pf->crop_x, pf->crop_y, pf->crop_w, pf->crop_h, pb)) {
         CVPixelBufferRelease(pb);
         ec->status = kVTVideoDecoderMalfunctionErr;
         return -1;
@@ -269,9 +451,12 @@ static void xe_base_finalize(CMBaseObjectRef obj) {
     if (slot && *slot) {
         XeDecInstance *inst = *slot;
         pthread_mutex_lock(&inst->lock);
+        xe_out_stop_join(inst);
         if (inst->vk) { xedec_vk_session_destroy(inst->vk); inst->vk = NULL; }
         if (inst->parser) { xedec_parser_destroy(inst->parser); inst->parser = NULL; }
         pthread_mutex_unlock(&inst->lock);
+        pthread_cond_destroy(&inst->out_cv);
+        pthread_mutex_destroy(&inst->out_lock);
         pthread_mutex_destroy(&inst->lock);
         free(inst);
         *slot = NULL;
@@ -343,6 +528,7 @@ static OSStatus xe_dec_start_session(VTVideoDecoderRef dec, VTVideoDecoderSessio
     extract_extradata(desc, codec, &extra, &extra_len);
 
     pthread_mutex_lock(&inst->lock);
+    xe_out_drain(inst);
     inst->session = sess;
     inst->codec = codec;
     if (inst->parser) xedec_parser_destroy(inst->parser);
@@ -373,18 +559,31 @@ static OSStatus xe_dec_decode_frame(VTVideoDecoderRef dec, VTVideoDecoderFrame f
 
     uint8_t stack_buf[65536];
     uint8_t *heap_buf = NULL;
-    uint8_t *data_ptr = stack_buf;
-    if (total_len > sizeof(stack_buf)) {
-        heap_buf = (uint8_t *)malloc(total_len);
-        if (!heap_buf) return kVTAllocationFailedErr;
-        data_ptr = heap_buf;
-    }
-    if (CMBlockBufferCopyDataBytes(bb, 0, total_len, data_ptr) != kCMBlockBufferNoErr) {
-        free(heap_buf);
-        return kVTVideoDecoderBadDataErr;
+    uint8_t *data_ptr = NULL;
+    size_t avail_len = 0;
+    char *direct_ptr = NULL;
+    if (CMBlockBufferGetDataPointer(bb, 0, &avail_len, NULL, &direct_ptr) == kCMBlockBufferNoErr &&
+        direct_ptr && avail_len >= total_len) {
+        data_ptr = (uint8_t *)direct_ptr;
+    } else {
+        data_ptr = stack_buf;
+        if (total_len > sizeof(stack_buf)) {
+            heap_buf = (uint8_t *)malloc(total_len);
+            if (!heap_buf) return kVTAllocationFailedErr;
+            data_ptr = heap_buf;
+        }
+        if (CMBlockBufferCopyDataBytes(bb, 0, total_len, data_ptr) != kCMBlockBufferNoErr) {
+            free(heap_buf);
+            return kVTVideoDecoderBadDataErr;
+        }
     }
 
+    static int sync_env = -1;
+    if (sync_env < 0) sync_env = getenv("XEDEC_SYNC") ? 1 : 0;
+
     pthread_mutex_lock(&inst->lock);
+    inst->cur_async = ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) != 0) && !sync_env;
+    inst->cur_queued_async = false;
     XeFrameEmitCtx ec = {
         .inst = inst,
         .frame_ref = frame,
@@ -395,14 +594,30 @@ static OSStatus xe_dec_decode_frame(VTVideoDecoderRef dec, VTVideoDecoderFrame f
     int r = xedec_parser_parse_sample(inst->parser, data_ptr, total_len, on_parsed_frame, &ec);
     if (!ec.emitted) {
         OSStatus emit_st = (ec.status != noErr) ? ec.status : ((r != 0) ? kVTVideoDecoderBadDataErr : noErr);
-        g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, frame, emit_st,
-                                              kVTDecodeInfo_FrameDropped, NULL);
+        if (emit_st == noErr && inst->cur_async && inst->out_thr_on) {
+            XeOutJob dj = {
+                .frame_ref = frame,
+                .status = emit_st,
+                .emit_flags = kVTDecodeInfo_FrameDropped,
+                .do_readback = false,
+            };
+            if (xe_out_push(inst, dj)) {
+                inst->cur_queued_async = true;
+                ec.emitted = true;
+            }
+        }
+        if (!ec.emitted) {
+            xe_out_drain(inst);
+            g_spi.VTDecoderSessionEmitDecodedFrame(inst->session, frame, emit_st,
+                                                  kVTDecodeInfo_FrameDropped, NULL);
+        }
     }
+    bool queued_async = inst->cur_queued_async;
     OSStatus st = ec.status;
     pthread_mutex_unlock(&inst->lock);
 
     free(heap_buf);
-    if (info_flags_out) *info_flags_out = 0;
+    if (info_flags_out) *info_flags_out = queued_async ? kVTDecodeInfo_Asynchronous : 0;
     return st;
 }
 
@@ -436,7 +651,13 @@ static Boolean xe_dec_can_accept(VTVideoDecoderRef dec, CMFormatDescriptionRef d
     return map_fourcc(CMFormatDescriptionGetMediaSubType(desc)) != XEDEC_CODEC_NONE;
 }
 static OSStatus xe_dec_finish_delayed(VTVideoDecoderRef dec) {
-    (void)dec;
+    XeDecInstance **slot = (XeDecInstance **)g_spi.CMBaseObjectGetDerivedStorage(dec);
+    if (slot && *slot) {
+        XeDecInstance *inst = *slot;
+        pthread_mutex_lock(&inst->lock);
+        xe_out_drain(inst);
+        pthread_mutex_unlock(&inst->lock);
+    }
     return noErr;
 }
 
@@ -487,6 +708,8 @@ OSStatus XeDecVT_CreateInstance(FourCharCode codec, CFAllocatorRef alloc, void *
         return kVTAllocationFailedErr;
     }
     pthread_mutex_init(&inst->lock, NULL);
+    pthread_mutex_init(&inst->out_lock, NULL);
+    pthread_cond_init(&inst->out_cv, NULL);
 
     XeDecInstance **slot = (XeDecInstance **)g_spi.CMBaseObjectGetDerivedStorage(obj);
     *slot = inst;

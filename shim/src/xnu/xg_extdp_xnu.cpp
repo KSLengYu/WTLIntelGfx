@@ -100,8 +100,10 @@ ext_find_kv(const char *cmd, const char *key)
 static void
 ext_flush_wc(void *kva, size_t bytes)
 {
-	unsigned char *p = (unsigned char *)kva;
-	unsigned char *end = p + bytes;
+	if (!kva || !bytes)
+		return;
+	unsigned char *p = (unsigned char *)((uintptr_t)kva & ~(uintptr_t)63);
+	unsigned char *end = (unsigned char *)kva + bytes;
 	for (; p < end; p += 64)
 		__asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
 	__asm__ volatile("sfence" ::: "memory");
@@ -195,6 +197,8 @@ ext_read_vbt_ro(void)
 	map->release();
 }
 
+static void ext_free_scanout_buf(void);
+
 static bool
 ext_ensure_scanout_buf(void)
 {
@@ -242,12 +246,14 @@ ext_ensure_scanout_buf(void)
 		for (xg_u32 k = 0; k < npages; ) {
 			IOByteCount len = 0;
 			addr64_t pa = gExtBuf->getPhysicalSegment((IOByteCount)k << 12, &len, kIOMemoryMapperNone);
-			if (!pa || (pa & 0xFFFu)) {
-				IOLog("XeGfxExtDP: scanout page %u invalid pa=0x%llx\n", k, (unsigned long long)pa);
+			if (!pa || (pa & 0xFFFu) || len < 4096u) {
+				IOLog("XeGfxExtDP: scanout page %u invalid pa=0x%llx len=%llu\n",
+				    k, (unsigned long long)pa, (unsigned long long)len);
+				bzero(gExtPhysPages, sizeof(gExtPhysPages));
+				ext_free_scanout_buf();
 				return false;
 			}
 			xg_u32 run = (xg_u32)(len >> 12);
-			if (!run) run = 1u;
 			if (k + run > npages) run = npages - k;
 			for (xg_u32 s = 0; s < run; s++)
 				gExtPhysPages[k + s] = pa + ((addr64_t)s << 12);

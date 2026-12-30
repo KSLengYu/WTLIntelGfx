@@ -147,7 +147,7 @@ static dispatch_semaphore_t nvmtl_ws_scaled_sem(void) {
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_WS_MAX_SCALED");
         int n = (e && *e) ? atoi(e) : 3;
-        if (n > 0) sem = dispatch_semaphore_create(n > 8 ? 8 : n);
+        if (n > 0) sem = dispatch_semaphore_create(n > NVMTL_WS_COMP_SLOTS ? NVMTL_WS_COMP_SLOTS : n);
     });
     return sem;
 }

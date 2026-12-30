@@ -5,10 +5,165 @@
  */
 #include "xedec_vk.h"
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Sandboxed apps/daemons block sysctl hw.memsize; fall back to Mach host_info so ANV sees physical memory. */
+static long xedec_sysconf(int name) {
+    long v = sysconf(name);
+    if (v > 0 || name != _SC_PHYS_PAGES) return v;
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    host_basic_info_data_t hi;
+    mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
+    if (host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n) != KERN_SUCCESS || !hi.max_mem) return v;
+    long page = getpagesize();
+    return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
+}
+
+static int xedec_rebind_import(const void *inside, const char *symbol, void *repl) {
+    Dl_info di;
+    if (!dladdr(inside, &di) || !di.dli_fbase) return -1;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+    if (mh->magic != MH_MAGIC_64) return -1;
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct symtab_command *st = NULL;
+    const struct dysymtab_command *dst = NULL;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct load_command *c = (const struct load_command *)lc;
+        if (c->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
+            if (!strcmp(sg->segname, SEG_TEXT)) text = sg;
+            else if (!strcmp(sg->segname, SEG_LINKEDIT)) linkedit = sg;
+        } else if (c->cmd == LC_SYMTAB) st = (const struct symtab_command *)c;
+        else if (c->cmd == LC_DYSYMTAB) dst = (const struct dysymtab_command *)c;
+    }
+    if (!text || !linkedit || !st || !dst || !dst->nindirectsyms) return -1;
+    const intptr_t slide = (intptr_t)mh - (intptr_t)text->vmaddr;
+    const uint8_t *lebase = (const uint8_t *)(slide + linkedit->vmaddr - linkedit->fileoff);
+    const struct nlist_64 *syms = (const struct nlist_64 *)(lebase + st->symoff);
+    const char *strs = (const char *)(lebase + st->stroff);
+    const uint32_t *ind = (const uint32_t *)(lebase + dst->indirectsymoff);
+    int changed = 0;
+    lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct load_command *c = (const struct load_command *)lc;
+        if (c->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *sg = (const struct segment_command_64 *)c;
+        if (strncmp(sg->segname, "__DATA", 6)) continue;
+        const struct section_64 *sec = (const struct section_64 *)(sg + 1);
+        for (uint32_t k = 0; k < sg->nsects; k++, sec++) {
+            const uint32_t type = sec->flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+            void **slots = (void **)(slide + sec->addr);
+            for (uint64_t e = 0; e < sec->size / sizeof(void *); e++) {
+                if ((uint64_t)sec->reserved1 + e >= dst->nindirectsyms) break;
+                const uint32_t si = ind[sec->reserved1 + e];
+                if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL ||
+                    (si & INDIRECT_SYMBOL_ABS) || si >= st->nsyms) continue;
+                if (syms[si].n_un.n_strx >= st->strsize) continue;
+                if (strcmp(strs + syms[si].n_un.n_strx, symbol)) continue;
+                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(getpagesize() - 1);
+                if (vm_protect(mach_task_self(), page, getpagesize(), 0,
+                               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+                slots[e] = repl;
+                if (!strcmp(sg->segname, "__DATA_CONST"))
+                    vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ);
+                changed++;
+            }
+        }
+    }
+    return changed;
+}
+
+static void xedec_ensure_xdg_and_cache(void) {
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (!xdg || !*xdg || access(xdg, W_OK | X_OK) != 0) {
+        char tmpbuf[PATH_MAX], ucbuf[PATH_MAX];
+        const char *cands[4] = { getenv("TMPDIR"), NULL, NULL, "/tmp" };
+        size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, tmpbuf, sizeof(tmpbuf));
+        if (n > 0 && n <= sizeof(tmpbuf)) cands[1] = tmpbuf;
+        n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucbuf, sizeof(ucbuf));
+        if (n > 0 && n <= sizeof(ucbuf)) cands[2] = ucbuf;
+        for (int i = 0; i < 4; i++) {
+            if (!cands[i] || !*cands[i]) continue;
+            char base[PATH_MAX], sub[PATH_MAX];
+            size_t len = strlcpy(base, cands[i], sizeof(base));
+            if (len == 0 || len >= sizeof(base)) continue;
+            while (len > 1 && base[len - 1] == '/') base[--len] = '\0';
+            if (snprintf(sub, sizeof(sub), "%s/xdg-runtime", base) < (int)sizeof(sub)) {
+                if ((mkdir(sub, 0700) == 0 || errno == EEXIST) && access(sub, W_OK | X_OK) == 0) {
+                    setenv("XDG_RUNTIME_DIR", sub, 1);
+                    break;
+                }
+            }
+            if (access(base, W_OK | X_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", base, 1);
+                break;
+            }
+        }
+    }
+    if (!getenv("MESA_SHADER_CACHE_DISABLE") && !getenv("XDG_CACHE_HOME")) {
+        const char *scd = getenv("MESA_SHADER_CACHE_DIR");
+        if (!scd || !*scd || access(scd, W_OK | X_OK) != 0) {
+            const char *home = getenv("HOME");
+            bool cache_ok = false;
+            if (home && *home) {
+                char hcache[PATH_MAX];
+                if (snprintf(hcache, sizeof(hcache), "%s/.cache", home) < (int)sizeof(hcache)) {
+                    cache_ok = (access(hcache, W_OK | X_OK) == 0) ||
+                               ((mkdir(hcache, 0700) == 0 || errno == EEXIST) && access(hcache, W_OK | X_OK) == 0);
+                }
+            }
+            if (!cache_ok) {
+                char ucd[PATH_MAX], dir[PATH_MAX];
+                size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof(ucd));
+                if (n > 0 && n <= sizeof(ucd) && snprintf(dir, sizeof(dir), "%snvmtl-mesa", ucd) < (int)sizeof(dir)) {
+                    if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK | X_OK) == 0) {
+                        setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+                        cache_ok = true;
+                    }
+                }
+            }
+            if (!cache_ok) {
+                const char *tmp = getenv("TMPDIR");
+                if (tmp && *tmp) {
+                    char tbase[PATH_MAX], dir[PATH_MAX];
+                    size_t len = strlcpy(tbase, tmp, sizeof(tbase));
+                    if (len > 0 && len < sizeof(tbase)) {
+                        while (len > 1 && tbase[len - 1] == '/') tbase[--len] = '\0';
+                        if (snprintf(dir, sizeof(dir), "%s/mesa_shader_cache", tbase) < (int)sizeof(dir)) {
+                            if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK | X_OK) == 0) {
+                                setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+                                cache_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!cache_ok) setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        }
+    }
+}
+
+static bool xedec_rb_clflush_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("XEDEC_CLFLUSH");
+        on = (e && !strcmp(e, "1")) ? 1 : 0;
+    }
+    return on == 1;
+}
 
 static void xedec_clflush_range(const void *ptr, size_t len) {
     const uint8_t *p = (const uint8_t *)((uintptr_t)ptr & ~(uintptr_t)63);
@@ -87,13 +242,19 @@ static XeVkCtx g_vk = {
     .gfx_q_lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
-static uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req) {
+static uint32_t find_mem_type_exact(uint32_t type_bits, VkMemoryPropertyFlags req) {
     for (uint32_t i = 0; i < g_vk.mem_props.memoryTypeCount; i++) {
         if ((type_bits & (1U << i)) &&
             (g_vk.mem_props.memoryTypes[i].propertyFlags & req) == req) {
             return i;
         }
     }
+    return UINT32_MAX;
+}
+
+static uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req) {
+    uint32_t idx = find_mem_type_exact(type_bits, req);
+    if (idx != UINT32_MAX) return idx;
     for (uint32_t i = 0; i < g_vk.mem_props.memoryTypeCount; i++) {
         if (type_bits & (1U << i)) return i;
     }
@@ -109,6 +270,8 @@ bool xedec_vk_global_init(void) {
     }
     g_vk.inited = true;
 
+    xedec_ensure_xdg_and_cache();
+
     const char *icd_path = getenv("XEDEC_INTEL_ICD");
     if (!icd_path) icd_path = "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib";
     g_vk.icd_handle = dlopen(icd_path, RTLD_NOW | RTLD_LOCAL);
@@ -123,6 +286,7 @@ bool xedec_vk_global_init(void) {
         pthread_mutex_unlock(&g_vk.init_lock);
         return false;
     }
+    xedec_rebind_import((const void *)g_vk.gipa, "_sysconf", (void *)xedec_sysconf);
 
     PFN_vkCreateInstance ci = (PFN_vkCreateInstance)g_vk.gipa(NULL, "vkCreateInstance");
     if (!ci) { pthread_mutex_unlock(&g_vk.init_lock); return false; }
@@ -279,6 +443,7 @@ bool xedec_vk_global_init(void) {
 /* Keep single host-mapped buffers <= 12 MB so drmNmxMmap stays well below XNU's ~20 MB per-mapping cliff */
 #define XEDEC_RB_CHUNK_MAX (12U * 1024U * 1024U)
 #define XEDEC_RB_MAX_CHUNKS 16U
+#define XEDEC_RB_SLOTS 2
 
 typedef struct {
     VkBuffer       buf[XEDEC_RB_MAX_CHUNKS];
@@ -317,16 +482,16 @@ struct XeVkSession {
     void               *bs_map;
     size_t              bs_cap;
 
-    XeRbPlane           rb_y;
-    XeRbPlane           rb_uv;
+    XeRbPlane           rb_y[XEDEC_RB_SLOTS];
+    XeRbPlane           rb_uv[XEDEC_RB_SLOTS];
 
     VkCommandPool       vid_cp;
     VkCommandBuffer     vid_cb;
     VkFence             vid_fence;
 
-    VkCommandPool       gfx_cp;
-    VkCommandBuffer     gfx_cb;
-    VkFence             gfx_fence;
+    VkCommandPool       gfx_cp[XEDEC_RB_SLOTS];
+    VkCommandBuffer     gfx_cb[XEDEC_RB_SLOTS];
+    VkFence             gfx_fence[XEDEC_RB_SLOTS];
 
     bool                session_reset_needed;
 };
@@ -375,7 +540,7 @@ static bool fill_profile(XeDecCodec codec, uint32_t std_prof, int32_t bit_depth,
     return false;
 }
 
-static bool alloc_host_buf(size_t size, VkBufferUsageFlags usage, const void *pnext,
+static bool alloc_host_buf(size_t size, VkBufferUsageFlags usage, const void *pnext, bool prefer_cached,
                            VkBuffer *out_buf, VkDeviceMemory *out_mem, void **out_map) {
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -387,11 +552,19 @@ static bool alloc_host_buf(size_t size, VkBufferUsageFlags usage, const void *pn
     if (g_vk.vkCreateBuffer(g_vk.dev, &bci, NULL, out_buf) != VK_SUCCESS) return false;
     VkMemoryRequirements mr;
     g_vk.vkGetBufferMemoryRequirements(g_vk.dev, *out_buf, &mr);
+    uint32_t mti = UINT32_MAX;
+    if (prefer_cached) {
+        mti = find_mem_type_exact(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (mti == UINT32_MAX) {
+        mti = find_mem_type(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = mr.size,
-        .memoryTypeIndex = find_mem_type(mr.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        .memoryTypeIndex = mti,
     };
     if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, out_mem) != VK_SUCCESS) return false;
     if (g_vk.vkBindBufferMemory(g_vk.dev, *out_buf, *out_mem, 0) != VK_SUCCESS) return false;
@@ -422,7 +595,7 @@ static bool alloc_rb_plane(XeRbPlane *rp, uint32_t total_rows, size_t row_bytes)
         if (rows > max_rows) rows = max_rows;
         size_t sz = (size_t)rows * row_bytes + 4096;
         uint32_t idx = rp->count;
-        if (!alloc_host_buf(sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL,
+        if (!alloc_host_buf(sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL, true,
                             &rp->buf[idx], &rp->mem[idx], &rp->map[idx])) {
             free_rb_plane(rp);
             return false;
@@ -562,26 +735,30 @@ XeVkSession *xedec_vk_session_create(XeDecCodec codec, uint32_t std_profile, int
     if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &s->dpb_view) != VK_SUCCESS) goto fail;
 
     s->bs_cap = 4 * 1024 * 1024;
-    if (!alloc_host_buf(s->bs_cap, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &s->prof_list, &s->bs_buf, &s->bs_mem, &s->bs_map)) goto fail;
+    if (!alloc_host_buf(s->bs_cap, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &s->prof_list, false, &s->bs_buf, &s->bs_mem, &s->bs_map)) goto fail;
 
     size_t px_bytes = (bit_depth > 8) ? 2 : 1;
     size_t row_bytes = (size_t)s->coded_w * px_bytes;
-    if (!alloc_rb_plane(&s->rb_y, (uint32_t)s->coded_h, row_bytes)) goto fail;
-    if (!alloc_rb_plane(&s->rb_uv, (uint32_t)(s->coded_h / 2), row_bytes)) goto fail;
+    for (int r = 0; r < XEDEC_RB_SLOTS; r++) {
+        if (!alloc_rb_plane(&s->rb_y[r], (uint32_t)s->coded_h, row_bytes)) goto fail;
+        if (!alloc_rb_plane(&s->rb_uv[r], (uint32_t)(s->coded_h / 2), row_bytes)) goto fail;
+    }
 
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qf_vid };
     if (g_vk.vkCreateCommandPool(g_vk.dev, &cpci, NULL, &s->vid_cp) != VK_SUCCESS) goto fail;
     VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->vid_cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     if (g_vk.vkAllocateCommandBuffers(g_vk.dev, &cbai, &s->vid_cb) != VK_SUCCESS) goto fail;
 
-    cpci.queueFamilyIndex = g_vk.qf_gfx;
-    if (g_vk.vkCreateCommandPool(g_vk.dev, &cpci, NULL, &s->gfx_cp) != VK_SUCCESS) goto fail;
-    cbai.commandPool = s->gfx_cp;
-    if (g_vk.vkAllocateCommandBuffers(g_vk.dev, &cbai, &s->gfx_cb) != VK_SUCCESS) goto fail;
-
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &s->vid_fence) != VK_SUCCESS) goto fail;
-    if (g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &s->gfx_fence) != VK_SUCCESS) goto fail;
+
+    cpci.queueFamilyIndex = g_vk.qf_gfx;
+    for (int r = 0; r < XEDEC_RB_SLOTS; r++) {
+        if (g_vk.vkCreateCommandPool(g_vk.dev, &cpci, NULL, &s->gfx_cp[r]) != VK_SUCCESS) goto fail;
+        cbai.commandPool = s->gfx_cp[r];
+        if (g_vk.vkAllocateCommandBuffers(g_vk.dev, &cbai, &s->gfx_cb[r]) != VK_SUCCESS) goto fail;
+        if (g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &s->gfx_fence[r]) != VK_SUCCESS) goto fail;
+    }
 
     return s;
 
@@ -593,14 +770,16 @@ fail:
 void xedec_vk_session_destroy(XeVkSession *s) {
     if (!s) return;
     if (s->vid_fence) g_vk.vkDestroyFence(g_vk.dev, s->vid_fence, NULL);
-    if (s->gfx_fence) g_vk.vkDestroyFence(g_vk.dev, s->gfx_fence, NULL);
     if (s->vid_cp) g_vk.vkDestroyCommandPool(g_vk.dev, s->vid_cp, NULL);
-    if (s->gfx_cp) g_vk.vkDestroyCommandPool(g_vk.dev, s->gfx_cp, NULL);
+    for (int r = 0; r < XEDEC_RB_SLOTS; r++) {
+        if (s->gfx_fence[r]) g_vk.vkDestroyFence(g_vk.dev, s->gfx_fence[r], NULL);
+        if (s->gfx_cp[r]) g_vk.vkDestroyCommandPool(g_vk.dev, s->gfx_cp[r], NULL);
+        free_rb_plane(&s->rb_y[r]);
+        free_rb_plane(&s->rb_uv[r]);
+    }
     if (s->bs_map && s->bs_mem) g_vk.vkUnmapMemory(g_vk.dev, s->bs_mem);
     if (s->bs_buf) g_vk.vkDestroyBuffer(g_vk.dev, s->bs_buf, NULL);
     if (s->bs_mem) g_vk.vkFreeMemory(g_vk.dev, s->bs_mem, NULL);
-    free_rb_plane(&s->rb_y);
-    free_rb_plane(&s->rb_uv);
     if (s->dpb_view) g_vk.vkDestroyImageView(g_vk.dev, s->dpb_view, NULL);
     if (s->dpb_img) g_vk.vkDestroyImage(g_vk.dev, s->dpb_img, NULL);
     if (s->dpb_mem) g_vk.vkFreeMemory(g_vk.dev, s->dpb_mem, NULL);
@@ -634,14 +813,23 @@ bool xedec_vk_decode_frame(XeVkSession *s, const XeDecParsedFrame *frame, int32_
     }
     if (!frame->bs_data || frame->bs_size == 0) return false;
     if (frame->bs_size > s->bs_cap) {
-        size_t ncap = (frame->bs_size + 65535) & ~(size_t)65535;
-        g_vk.vkUnmapMemory(g_vk.dev, s->bs_mem);
-        g_vk.vkDestroyBuffer(g_vk.dev, s->bs_buf, NULL);
-        g_vk.vkFreeMemory(g_vk.dev, s->bs_mem, NULL);
-        s->bs_map = NULL; s->bs_buf = VK_NULL_HANDLE; s->bs_mem = VK_NULL_HANDLE;
-        if (!alloc_host_buf(ncap, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &s->prof_list, &s->bs_buf, &s->bs_mem, &s->bs_map)) return false;
-        s->bs_cap = ncap;
+        if (frame->bs_size > SIZE_MAX - 65535u) return false;
+        size_t ncap = (frame->bs_size + 65535u) & ~(size_t)65535u;
+        VkBuffer nbuf = VK_NULL_HANDLE;
+        VkDeviceMemory nmem = VK_NULL_HANDLE;
+        void *nmap = NULL;
+        if (!alloc_host_buf(ncap, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR, &s->prof_list, false, &nbuf, &nmem, &nmap)) {
+            if (nmap && nmem) g_vk.vkUnmapMemory(g_vk.dev, nmem);
+            if (nbuf) g_vk.vkDestroyBuffer(g_vk.dev, nbuf, NULL);
+            if (nmem) g_vk.vkFreeMemory(g_vk.dev, nmem, NULL);
+            return false;
+        }
+        if (s->bs_map && s->bs_mem) g_vk.vkUnmapMemory(g_vk.dev, s->bs_mem);
+        if (s->bs_buf) g_vk.vkDestroyBuffer(g_vk.dev, s->bs_buf, NULL);
+        if (s->bs_mem) g_vk.vkFreeMemory(g_vk.dev, s->bs_mem, NULL);
+        s->bs_buf = nbuf; s->bs_mem = nmem; s->bs_map = nmap; s->bs_cap = ncap;
     }
+    if (!s->bs_map) return false;
     memcpy(s->bs_map, frame->bs_data, frame->bs_size);
     xedec_clflush_range(s->bs_map, frame->bs_size);
 
@@ -809,18 +997,27 @@ bool xedec_vk_decode_frame(XeVkSession *s, const XeDecParsedFrame *frame, int32_
 bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_depth,
                                       int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
                                       CVPixelBufferRef dst_pb) {
-    if (!s || slot < 0 || slot > s->dpb_slots || !dst_pb || !s->dpb_initialized[slot]) return false;
+    return xedec_vk_readback_to_pixelbuffer_idx(s, 0, slot, bit_depth, crop_x, crop_y, crop_w, crop_h, dst_pb);
+}
 
-    size_t px_bytes = (bit_depth > 8) ? 2 : 1;
-    uint32_t cw = (uint32_t)s->coded_w, ch = (uint32_t)s->coded_h;
-    size_t src_stride = (size_t)cw * px_bytes;
+bool xedec_vk_copy_to_rb(XeVkSession *s, int rb_idx, int32_t slot) {
+    if (!s || slot < 0 || slot > s->dpb_slots || !s->dpb_initialized[slot]) return false;
+    if (rb_idx < 0 || rb_idx >= XEDEC_RB_SLOTS) rb_idx = 0;
+
+    XeRbPlane *rb_y = &s->rb_y[rb_idx];
+    XeRbPlane *rb_uv = &s->rb_uv[rb_idx];
+    VkCommandPool gfx_cp = s->gfx_cp[rb_idx];
+    VkCommandBuffer gfx_cb = s->gfx_cb[rb_idx];
+    VkFence gfx_fence = s->gfx_fence[rb_idx];
+
+    uint32_t cw = (uint32_t)s->coded_w;
 
     pthread_mutex_lock(&g_vk.gfx_q_lock);
-    g_vk.vkResetCommandPool(g_vk.dev, s->gfx_cp, 0);
-    g_vk.vkResetFences(g_vk.dev, 1, &s->gfx_fence);
+    g_vk.vkResetCommandPool(g_vk.dev, gfx_cp, 0);
+    g_vk.vkResetFences(g_vk.dev, 1, &gfx_fence);
 
     VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    g_vk.vkBeginCommandBuffer(s->gfx_cb, &cbbi);
+    g_vk.vkBeginCommandBuffer(gfx_cb, &cbbi);
 
     VkImageMemoryBarrier to_src = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -833,30 +1030,30 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
         .image = s->dpb_img,
         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, (uint32_t)slot, 1 },
     };
-    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    g_vk.vkCmdPipelineBarrier(gfx_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 0, NULL, 0, NULL, 1, &to_src);
 
-    for (uint32_t c = 0; c < s->rb_y.count; c++) {
+    for (uint32_t c = 0; c < rb_y->count; c++) {
         VkBufferImageCopy copy = {
             .bufferOffset = 0,
             .bufferRowLength = 0,
             .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, (uint32_t)slot, 1 },
-            .imageOffset = { 0, (int32_t)s->rb_y.row0[c], 0 },
-            .imageExtent = { cw, s->rb_y.rows[c], 1 },
+            .imageOffset = { 0, (int32_t)rb_y->row0[c], 0 },
+            .imageExtent = { cw, rb_y->rows[c], 1 },
         };
-        g_vk.vkCmdCopyImageToBuffer(s->gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->rb_y.buf[c], 1, &copy);
+        g_vk.vkCmdCopyImageToBuffer(gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_y->buf[c], 1, &copy);
     }
-    for (uint32_t c = 0; c < s->rb_uv.count; c++) {
+    for (uint32_t c = 0; c < rb_uv->count; c++) {
         VkBufferImageCopy copy = {
             .bufferOffset = 0,
             .bufferRowLength = 0,
             .bufferImageHeight = 0,
             .imageSubresource = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, (uint32_t)slot, 1 },
-            .imageOffset = { 0, (int32_t)s->rb_uv.row0[c], 0 },
-            .imageExtent = { cw / 2, s->rb_uv.rows[c], 1 },
+            .imageOffset = { 0, (int32_t)rb_uv->row0[c], 0 },
+            .imageExtent = { cw / 2, rb_uv->rows[c], 1 },
         };
-        g_vk.vkCmdCopyImageToBuffer(s->gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->rb_uv.buf[c], 1, &copy);
+        g_vk.vkCmdCopyImageToBuffer(gfx_cb, s->dpb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_uv->buf[c], 1, &copy);
     }
 
     VkImageMemoryBarrier to_dpb = {
@@ -870,26 +1067,45 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
         .image = s->dpb_img,
         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, (uint32_t)slot, 1 },
     };
-    g_vk.vkCmdPipelineBarrier(s->gfx_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+    g_vk.vkCmdPipelineBarrier(gfx_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                               0, 0, NULL, 0, NULL, 1, &to_dpb);
 
-    g_vk.vkEndCommandBuffer(s->gfx_cb);
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->gfx_cb };
-    VkResult sr = g_vk.vkQueueSubmit(g_vk.q_gfx, 1, &si, s->gfx_fence);
+    g_vk.vkEndCommandBuffer(gfx_cb);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &gfx_cb };
+    VkResult sr = g_vk.vkQueueSubmit(g_vk.q_gfx, 1, &si, gfx_fence);
     uint64_t tmo = getenv("XEDEC_DEBUG") ? 1500000000ULL : 5000000000ULL;
-    if (sr == VK_SUCCESS) sr = g_vk.vkWaitForFences(g_vk.dev, 1, &s->gfx_fence, VK_TRUE, tmo);
+    if (sr == VK_SUCCESS) sr = g_vk.vkWaitForFences(g_vk.dev, 1, &gfx_fence, VK_TRUE, tmo);
     pthread_mutex_unlock(&g_vk.gfx_q_lock);
 
     if (sr != VK_SUCCESS) {
-        if (getenv("XEDEC_DEBUG")) fprintf(stderr, "xedec_vk_readback FAILED sr=%d\n", sr);
+        if (getenv("XEDEC_DEBUG")) fprintf(stderr, "xedec_vk_copy_to_rb FAILED sr=%d\n", sr);
         return false;
     }
+    return true;
+}
 
+bool xedec_vk_rb_to_pixelbuffer(XeVkSession *s, int rb_idx, int32_t bit_depth,
+                                int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+                                CVPixelBufferRef dst_pb) {
+    if (!s || !dst_pb) return false;
+    if (rb_idx < 0 || rb_idx >= XEDEC_RB_SLOTS) rb_idx = 0;
+
+    XeRbPlane *rb_y = &s->rb_y[rb_idx];
+    XeRbPlane *rb_uv = &s->rb_uv[rb_idx];
+    (void)bit_depth;
+    size_t px_bytes = (s->bit_depth > 8) ? 2 : 1;
+    uint32_t cw = (uint32_t)s->coded_w, ch = (uint32_t)s->coded_h;
+    size_t src_stride = (size_t)cw * px_bytes;
+
+    if (CVPixelBufferGetPlaneCount(dst_pb) < 2) return false;
     if (CVPixelBufferLockBaseAddress(dst_pb, 0) != kCVReturnSuccess) return false;
     uint8_t *dst_y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst_pb, 0);
     size_t dst_y_stride = CVPixelBufferGetBytesPerRowOfPlane(dst_pb, 0);
     uint8_t *dst_uv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst_pb, 1);
     size_t dst_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(dst_pb, 1);
+    size_t dst_y_h = CVPixelBufferGetHeightOfPlane(dst_pb, 0);
+    size_t dst_uv_h = CVPixelBufferGetHeightOfPlane(dst_pb, 1);
+    if (!dst_y || !dst_uv) { CVPixelBufferUnlockBaseAddress(dst_pb, 0); return false; }
 
     size_t pb_w = CVPixelBufferGetWidth(dst_pb);
     size_t pb_h = CVPixelBufferGetHeight(dst_pb);
@@ -897,22 +1113,42 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
     size_t copy_h = (crop_h > 0 && (size_t)crop_h <= pb_h) ? (size_t)crop_h : pb_h;
     if (crop_x < 0) crop_x = 0;
     if (crop_y < 0) crop_y = 0;
+    if ((uint32_t)crop_x >= cw || (uint32_t)crop_y >= ch) {
+        CVPixelBufferUnlockBaseAddress(dst_pb, 0);
+        return false;
+    }
     if ((size_t)crop_x + copy_w > cw) copy_w = cw - (size_t)crop_x;
     if ((size_t)crop_y + copy_h > ch) copy_h = ch - (size_t)crop_y;
+    if (copy_w * px_bytes > dst_y_stride || copy_h > dst_y_h ||
+        ((copy_w + 1) / 2) * 2 * px_bytes > dst_uv_stride || copy_h / 2 > dst_uv_h) {
+        CVPixelBufferUnlockBaseAddress(dst_pb, 0);
+        return false;
+    }
 
-    for (uint32_t c = 0; c < s->rb_y.count; c++) {
-        uint32_t c0 = s->rb_y.row0[c], c1 = c0 + s->rb_y.rows[c];
+    const bool do_clflush = xedec_rb_clflush_enabled();
+    const bool bulk_y = (crop_x == 0 && src_stride == dst_y_stride && copy_w * px_bytes == src_stride);
+
+    for (uint32_t c = 0; c < rb_y->count; c++) {
+        uint32_t c0 = rb_y->row0[c], c1 = c0 + rb_y->rows[c];
         uint32_t y0 = (uint32_t)crop_y, y1 = (uint32_t)(crop_y + copy_h);
         if (c1 <= y0 || c0 >= y1) continue;
         uint32_t s0 = c0 > y0 ? c0 : y0;
         uint32_t s1 = c1 < y1 ? c1 : y1;
-        xedec_clflush_range((const uint8_t *)s->rb_y.map[c] + (size_t)(s0 - c0) * src_stride,
-                            (size_t)(s1 - s0) * src_stride);
-        const uint8_t *src = (const uint8_t *)s->rb_y.map[c];
-        for (uint32_t y = s0; y < s1; y++) {
-            memcpy(dst_y + (size_t)(y - y0) * dst_y_stride,
-                   src + (size_t)(y - c0) * src_stride + (size_t)crop_x * px_bytes,
-                   copy_w * px_bytes);
+        const uint8_t *src = (const uint8_t *)rb_y->map[c];
+        if (do_clflush) {
+            xedec_clflush_range(src + (size_t)(s0 - c0) * src_stride,
+                                (size_t)(s1 - s0) * src_stride);
+        }
+        if (bulk_y) {
+            memcpy(dst_y + (size_t)(s0 - y0) * dst_y_stride,
+                   src + (size_t)(s0 - c0) * src_stride,
+                   (size_t)(s1 - s0) * src_stride);
+        } else {
+            for (uint32_t y = s0; y < s1; y++) {
+                memcpy(dst_y + (size_t)(y - y0) * dst_y_stride,
+                       src + (size_t)(y - c0) * src_stride + (size_t)crop_x * px_bytes,
+                       copy_w * px_bytes);
+            }
         }
     }
 
@@ -920,22 +1156,38 @@ bool xedec_vk_readback_to_pixelbuffer(XeVkSession *s, int32_t slot, int32_t bit_
     size_t uv_row_bytes = ((copy_w + 1) / 2) * 2 * px_bytes;
     size_t uv_off_x = ((size_t)crop_x / 2) * 2 * px_bytes;
     size_t uv_off_y = (size_t)crop_y / 2;
-    for (uint32_t c = 0; c < s->rb_uv.count; c++) {
-        uint32_t c0 = s->rb_uv.row0[c], c1 = c0 + s->rb_uv.rows[c];
+    const bool bulk_uv = (uv_off_x == 0 && src_stride == dst_uv_stride && uv_row_bytes == src_stride);
+    for (uint32_t c = 0; c < rb_uv->count; c++) {
+        uint32_t c0 = rb_uv->row0[c], c1 = c0 + rb_uv->rows[c];
         uint32_t y0 = (uint32_t)uv_off_y, y1 = (uint32_t)(uv_off_y + uv_h);
         if (c1 <= y0 || c0 >= y1) continue;
         uint32_t s0 = c0 > y0 ? c0 : y0;
         uint32_t s1 = c1 < y1 ? c1 : y1;
-        xedec_clflush_range((const uint8_t *)s->rb_uv.map[c] + (size_t)(s0 - c0) * src_stride,
-                            (size_t)(s1 - s0) * src_stride);
-        const uint8_t *src = (const uint8_t *)s->rb_uv.map[c];
-        for (uint32_t y = s0; y < s1; y++) {
-            memcpy(dst_uv + (size_t)(y - y0) * dst_uv_stride,
-                   src + (size_t)(y - c0) * src_stride + uv_off_x,
-                   uv_row_bytes);
+        const uint8_t *src = (const uint8_t *)rb_uv->map[c];
+        if (do_clflush) {
+            xedec_clflush_range(src + (size_t)(s0 - c0) * src_stride,
+                                (size_t)(s1 - s0) * src_stride);
+        }
+        if (bulk_uv) {
+            memcpy(dst_uv + (size_t)(s0 - y0) * dst_uv_stride,
+                   src + (size_t)(s0 - c0) * src_stride,
+                   (size_t)(s1 - s0) * src_stride);
+        } else {
+            for (uint32_t y = s0; y < s1; y++) {
+                memcpy(dst_uv + (size_t)(y - y0) * dst_uv_stride,
+                       src + (size_t)(y - c0) * src_stride + uv_off_x,
+                       uv_row_bytes);
+            }
         }
     }
 
     CVPixelBufferUnlockBaseAddress(dst_pb, 0);
     return true;
+}
+
+bool xedec_vk_readback_to_pixelbuffer_idx(XeVkSession *s, int rb_idx, int32_t slot, int32_t bit_depth,
+                                          int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+                                          CVPixelBufferRef dst_pb) {
+    if (!xedec_vk_copy_to_rb(s, rb_idx, slot)) return false;
+    return xedec_vk_rb_to_pixelbuffer(s, rb_idx, bit_depth, crop_x, crop_y, crop_w, crop_h, dst_pb);
 }

@@ -78,6 +78,8 @@ static void
 xg_nw_refill(void *p0, void *p1)
 {
 	for (;;) {
+		bool oom = false;
+
 		for (int c = 0; c < XG_NW_CLASSES; c++) {
 			struct xg_nw_class *k = &xg_nw[c];
 
@@ -90,8 +92,10 @@ xg_nw_refill(void *p0, void *p1)
 					break;
 				}
 				xg_nw_unlock(k);
-				if ((b = IOMalloc(xg_nw_size(c))) == NULL)
+				if ((b = IOMalloc(xg_nw_size(c))) == NULL) {
+					oom = true;
 					break;
+				}
 				xg_nw_lock(k);
 				if (k->count < XG_NW_CAP) {
 					k->items[k->count++] = b;
@@ -103,12 +107,16 @@ xg_nw_refill(void *p0, void *p1)
 			}
 		}
 		atomic_store_rel_int(&xg_nw_pending, 0);
+		if (oom)
+			break;
 		bool need_more = false;
 		for (int c = 0; c < XG_NW_CLASSES; c++) {
-			if (xg_nw[c].count < XG_NW_LOW) {
+			xg_nw_lock(&xg_nw[c]);
+			if (xg_nw[c].count < XG_NW_LOW)
 				need_more = true;
+			xg_nw_unlock(&xg_nw[c]);
+			if (need_more)
 				break;
-			}
 		}
 		if (!need_more || !atomic_cmpset_int(&xg_nw_pending, 0, 1))
 			break;

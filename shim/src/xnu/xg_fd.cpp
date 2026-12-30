@@ -331,10 +331,8 @@ xg_fd_remote_open(int slot, int node_type, int oflags, int *minorp)
 	if ((oflags & O_NONBLOCK) != 0)
 		fflags |= FNONBLOCK;
 	error = xg_fd_dev_open(inst, fflags);
-	if (error != 0) {
-		xg_fd_inst_free(inst);
+	if (error != 0)
 		return (xg_fd_errno(error));
-	}
 	*minorp = XG_FD_INST_MINOR(inst, slot);
 	return (0);
 }

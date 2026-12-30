@@ -54,6 +54,7 @@ static VkImageAspectFlags nvmtl_barrier_aspect(const nvk_image *img)
 }
 
 #include <unistd.h>
+#include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <pthread.h>
@@ -719,6 +720,77 @@ static void nvmtl_vkmsg_arm(void)
     }
 }
 
+static void nvmtl_ensure_xdg_runtime_dir(void)
+{
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg && access(xdg, W_OK | X_OK) == 0) return;
+    char tmpbuf[PATH_MAX], ucbuf[PATH_MAX];
+    const char *cands[4] = { getenv("TMPDIR"), NULL, NULL, "/tmp" };
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, tmpbuf, sizeof tmpbuf);
+    if (n > 0 && n <= sizeof tmpbuf) cands[1] = tmpbuf;
+    n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucbuf, sizeof ucbuf);
+    if (n > 0 && n <= sizeof ucbuf) cands[2] = ucbuf;
+    for (int i = 0; i < 4; i++) {
+        if (!cands[i] || !*cands[i]) continue;
+        char base[PATH_MAX], sub[PATH_MAX];
+        size_t len = strlcpy(base, cands[i], sizeof base);
+        if (len == 0 || len >= sizeof base) continue;
+        while (len > 1 && base[len - 1] == '/') base[--len] = '\0';
+        if (snprintf(sub, sizeof sub, "%s/xdg-runtime", base) < (int)sizeof sub) {
+            if ((mkdir(sub, 0700) == 0 || errno == EEXIST) && access(sub, W_OK | X_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", sub, 1);
+                nvlog("vk: XDG_RUNTIME_DIR set to %s for %s", sub, getprogname());
+                return;
+            }
+        }
+        if (access(base, W_OK | X_OK) == 0) {
+            setenv("XDG_RUNTIME_DIR", base, 1);
+            nvlog("vk: XDG_RUNTIME_DIR set to %s for %s", base, getprogname());
+            return;
+        }
+    }
+}
+static void nvmtl_ensure_mesa_cache_dir(void)
+{
+    if (getenv("MESA_SHADER_CACHE_DISABLE") || getenv("XDG_CACHE_HOME") || getenv("NVMTL_NO_MESA_CACHE_DIR")) return;
+    const char *scd = getenv("MESA_SHADER_CACHE_DIR");
+    if (scd && *scd && access(scd, W_OK | X_OK) == 0) return;
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char hcache[PATH_MAX];
+        if (snprintf(hcache, sizeof hcache, "%s/.cache", home) < (int)sizeof hcache) {
+            if (access(hcache, W_OK | X_OK) == 0) return;
+            if ((mkdir(hcache, 0700) == 0 || errno == EEXIST) && access(hcache, W_OK | X_OK) == 0) return;
+        }
+    }
+    char ucd[PATH_MAX], dir[PATH_MAX];
+    const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+    if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
+        if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK | X_OK) == 0) {
+            setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+            nvlog("vk: %s has no writable HOME/.cache (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir);
+            return;
+        }
+    }
+    const char *tmp = getenv("TMPDIR");
+    if (tmp && *tmp) {
+        char tbase[PATH_MAX];
+        size_t len = strlcpy(tbase, tmp, sizeof tbase);
+        if (len > 0 && len < sizeof tbase) {
+            while (len > 1 && tbase[len - 1] == '/') tbase[--len] = '\0';
+            if (snprintf(dir, sizeof dir, "%s/mesa_shader_cache", tbase) < (int)sizeof dir) {
+                if ((mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK | X_OK) == 0) {
+                    setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+                    nvlog("vk: %s using temp Mesa shader cache at %s", getprogname(), dir);
+                    return;
+                }
+            }
+        }
+    }
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    nvlog("vk: %s: no writable Mesa cache dir - disabled disk cache", getprogname());
+}
+
 static int nvmtl_vk_initialize(void)
 {
     if (g_state) return g_state == 1 ? 0 : -1;
@@ -728,19 +800,8 @@ static int nvmtl_vk_initialize(void)
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
     }
-    if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
-        const char *home = getenv("HOME");
-        if (!home || access(home, W_OK) != 0) {
-            char ucd[PATH_MAX], dir[PATH_MAX];
-            const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-            if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
-                mkdir(dir, 0700);
-                if (access(dir, W_OK) == 0) { setenv("MESA_SHADER_CACHE_DIR", dir, 1);
-                    nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir); }
-                else nvlog("vk: %s: no writable Mesa cache dir (%s) - NAK recompiles every start", getprogname(), dir);
-            }
-        }
-    }
+    nvmtl_ensure_xdg_runtime_dir();
+    nvmtl_ensure_mesa_cache_dir();
     if (!pvkGetInstanceProcAddr) {
         g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
         if (g_lib) {

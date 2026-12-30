@@ -127,6 +127,15 @@ static SInt64 gAgdcRescans = 0;
 enum { kAgdcMaxFB = 4 };
 static IOService *gAgdcFB[kAgdcMaxFB];
 static unsigned  gAgdcNFB = 0;
+static IOLock   *gAgdcFBLock = nullptr;
+static IOLock *nvdaAgdcFBLockGet(void)
+{
+    if (!gAgdcFBLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gAgdcFBLock)) IOLockFree(l);
+    }
+    return gAgdcFBLock;
+}
 enum { kAgdcFBMapBytes = 3 + kAgdcMaxFB * 25 + 52 + 1 };
 static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8 (kext 0x31b3), and kAgdcFBMapBytes assumes one digit for n and each slot index");
 static char   gAgdcFBMap[kAgdcFBMapBytes] = "never scanned";
@@ -146,8 +155,16 @@ OSDefineMetaClassAndStructors(NVDADeviceControl, AppleGraphicsDeviceControl)
 
 static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in, unsigned long inSize, unsigned long *out, unsigned long *outSize)
 {
-    IOService *slot[kAgdcMaxFB]; unsigned nh = gAgdcNFB;
-    if (nh == 0 || nh > kAgdcMaxFB) { slot[0] = fb; nh = 1; } else for (unsigned i = 0; i < nh; i++) slot[i] = gAgdcFB[i];
+    IOService *slot[kAgdcMaxFB] = {}; unsigned nh = 0; bool retained = false;
+    IOLock *fbl = nvdaAgdcFBLockGet();
+    if (fbl) IOLockLock(fbl);
+    nh = gAgdcNFB;
+    if (nh == 0 || nh > kAgdcMaxFB) { slot[0] = fb; nh = 1; }
+    else {
+        retained = true;
+        for (unsigned i = 0; i < nh; i++) { slot[i] = gAgdcFB[i]; if (slot[i]) slot[i]->retain(); }
+    }
+    if (fbl) IOLockUnlock(fbl);
     uint32_t t[kAgdcMaxFB][NVK5_TIMING_WORDS]; struct nvk5_head h[kAgdcMaxFB];
     for (unsigned i = 0; i < nh; i++) {
         unsigned long tBytes = 0; bool have = false;
@@ -167,6 +184,7 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
     }
     int why = 0; int32_t idx = -1;
     int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
+    if (retained) for (unsigned i = 0; i < nh; i++) if (slot[i]) slot[i]->release();
     const UInt32 bit = (idx >= 0 && idx < 32) ? (1u << idx) : 0;
     if (bit) OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5Asked);
     if (r == NVK5_R_LINK) {
@@ -260,6 +278,8 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
         if (!out || !outSize || *outSize != sizeof(NVAGDCGPUCapability)) return kIOReturnBadArgument;
         nvdaAgdcRescanForReply(fPci);   // a framebuffer that started after boot has to be in this reply
         NVAGDCGPUCapability *c = (NVAGDCGPUCapability *)out; bzero(c, sizeof *c);
+        IOLock *fbl = nvdaAgdcFBLockGet();
+        if (fbl) IOLockLock(fbl);
         unsigned n = gAgdcNFB;
         if (n == 0 || n > kAgdcMaxFB) {
             c->portMask = 1ull << 1;
@@ -270,6 +290,7 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
             c->countA = c->countB = c->countC = c->countD = n;
             c->maxFramebuffers = n; c->pciDevice = fPci;
         }
+        if (fbl) IOLockUnlock(fbl);
         gAgdcMaxFBOut = (int)c->maxFramebuffers;
         return kIOReturnSuccess;
     }
@@ -294,9 +315,13 @@ static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static thr
 static IOService *gAgdcFBRef = nullptr;
 static void nvdaAgdcDropTable(void)
 {
-    unsigned n = gAgdcNFB; gAgdcNFB = 0;
-    __asm__ __volatile__("" ::: "memory");
-    for (unsigned i = 0; i < kAgdcMaxFB; i++) { IOService *f = gAgdcFB[i]; gAgdcFB[i] = nullptr; if (f) f->release(); }
+    IOService *old[kAgdcMaxFB] = {}; unsigned n = 0;
+    IOLock *fbl = nvdaAgdcFBLockGet();
+    if (fbl) IOLockLock(fbl);
+    n = gAgdcNFB; gAgdcNFB = 0;
+    for (unsigned i = 0; i < kAgdcMaxFB; i++) { old[i] = gAgdcFB[i]; gAgdcFB[i] = nullptr; }
+    if (fbl) IOLockUnlock(fbl);
+    for (unsigned i = 0; i < kAgdcMaxFB; i++) if (old[i]) old[i]->release();
     if (n) snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "released (the last table had %u slot(s))", n);
 }
 static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgdcFBRef = nullptr; } nvdaAgdcDropTable(); }
@@ -319,7 +344,7 @@ static int gAgdcScanLogged = 0;
 #define SCANLOG(fmt, ...) do { if (gAgdcScanLogged < 8) { gAgdcScanLogged++; FBLOG("AGDC scan: " fmt " [%d/8]", ##__VA_ARGS__, gAgdcScanLogged); } } while (0)
 static void nvdaAgdcScan(IOService *pci)
 {
-    nvdaAgdcDropTable(); gAgdcScanLogged = 0;
+    gAgdcScanLogged = 0;
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
 #ifdef NMX_XEGFX
     OSDictionary *m = IOService::serviceMatching(agdcExtDpDesktopEnabled() ? "IOFramebuffer" : AGDC_FB_CLASS);
@@ -327,7 +352,12 @@ static void nvdaAgdcScan(IOService *pci)
     OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS);
 #endif
     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
-    if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
+    if (!it) {
+        nvdaAgdcDropTable();
+        snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)");
+        FBLOG("AGDC: slot table %s", gAgdcFBMap);
+        return;
+    }
     OSObject *o;
     while (seen < 16 && (o = it->getNextObject())) {
         seen++;
@@ -349,11 +379,18 @@ static void nvdaAgdcScan(IOService *pci)
         hole++; SCANLOG("slot %u (id %#llx) sits beyond a hole at slot %u: left out", i, (unsigned long long)tab[i]->getRegistryEntryID(), n);
         tab[i]->release(); tab[i] = nullptr;
     }
-    for (unsigned i = 0; i < n; i++) gAgdcFB[i] = tab[i];
+    IOService *old[kAgdcMaxFB] = {};
+    unsigned long long ids[kAgdcMaxFB] = {};
+    for (unsigned i = 0; i < n; i++) ids[i] = tab[i]->getRegistryEntryID();
+    IOLock *fbl = nvdaAgdcFBLockGet();
+    if (fbl) IOLockLock(fbl);
+    for (unsigned i = 0; i < kAgdcMaxFB; i++) { old[i] = gAgdcFB[i]; gAgdcFB[i] = (i < n) ? tab[i] : nullptr; }
     gAgdcNFB = n;
+    if (fbl) IOLockUnlock(fbl);
+    for (unsigned i = 0; i < kAgdcMaxFB; i++) if (old[i]) old[i]->release();
     int w = snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=%u", n);
     for (unsigned i = 0; i < n && w > 0 && (unsigned)w < sizeof gAgdcFBMap; i++)
-        w += snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " [%u]id %#llx", i, (unsigned long long)gAgdcFB[i]->getRegistryEntryID());
+        w += snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " [%u]id %#llx", i, ids[i]);
     if (w > 0 && (unsigned)w < sizeof gAgdcFBMap && (noidx | range | dup | other | hole))
         snprintf(gAgdcFBMap + w, sizeof gAgdcFBMap - (size_t)w, " (left out: noidx %u range %u dup %u gpu %u hole %u)", noidx, range, dup, other, hole);
     FBLOG("AGDC: slot table %s (%u framebuffer node(s) seen)", gAgdcFBMap, seen);
