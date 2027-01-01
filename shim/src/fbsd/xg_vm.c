@@ -958,7 +958,7 @@ vm_page_unwire(vm_page_t m, uint8_t queue)
 
 int xg_vm_batch_pages = 16;
 
-#define	XG_VM_BATCH_MIN_ORDER	4
+#define	XG_VM_BATCH_MIN_ORDER	16
 #define	XG_VM_BATCH_COOLDOWN_S	60
 
 static volatile u_int xg_vm_batch_eff = 16;

@@ -1148,6 +1148,10 @@ static int gMuxLastErr = 0;
 static int
 xegfx_mux_status_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
+	if (gStage < 4 || gRunning != 0 || gAutoBootActive != 0) {
+		int v = 0;
+		return SYSCTL_OUT(req, &v, sizeof(v));
+	}
 	int v = xg_i915_display_mux_status();
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
@@ -1159,6 +1163,8 @@ xegfx_mux_op_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 
 	if (err || !req->newptr)
 		return err;
+	if (gStage < 4 || gRunning != 0 || gAutoBootActive != 0)
+		return EAGAIN;
 	if (!xg_mux_armed()) {
 		IOLog("XeGfx: xegfx_mux_op=%d refused (boot with xegfxmux=arm)\n", v);
 		return EPERM;
