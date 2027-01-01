@@ -2680,7 +2680,7 @@ static uint64_t nvmtl_xgdr_gpu_mark(uint32_t surfaceID, int pending, uint32_t co
     uint64_t out = 0x80000002u;
     uint32_t n = 1;
     kern_return_t kr = kIOReturnBadArgument;
-    if (companionID && !__atomic_load_n(&s_no3, __ATOMIC_RELAXED)) {
+    if ((pending || companionID) && !__atomic_load_n(&s_no3, __ATOMIC_RELAXED)) {
         uint64_t in3[3] = { surfaceID, pending ? 1u : 0u, companionID };
         kr = IOConnectCallScalarMethod(conn, 1, in3, 3, &out, &n);
         if (kr == kIOReturnBadArgument)

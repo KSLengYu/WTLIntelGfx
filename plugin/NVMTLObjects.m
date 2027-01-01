@@ -1111,7 +1111,7 @@ static int nvmtl_ws_ro_tile4_on(void) {
     }
     return on;
 }
-#define NVMTL_RO_TILE4_HARD_MAX 32u
+#define NVMTL_RO_TILE4_HARD_MAX 64u
 #define NVMTL_RO_TILE4_GRACE_NS 50000000ull
 typedef struct {
     __unsafe_unretained NVMTLTexture *tex;
@@ -1126,7 +1126,7 @@ static uint32_t nvmtl_ro_tile4_max_slots(void) {
     static uint32_t v;
     if (!v) {
         const char *e = getenv("NVMTL_XE_RO_TILE4_MAX");
-        long n = e ? strtol(e, NULL, 10) : 16;
+        long n = e ? strtol(e, NULL, 10) : 48;
         v = (n < 1) ? 1u : (n > (long)NVMTL_RO_TILE4_HARD_MAX ? NVMTL_RO_TILE4_HARD_MAX : (uint32_t)n);
     }
     return v;
@@ -1135,7 +1135,7 @@ static size_t nvmtl_ro_tile4_max_bytes(void) {
     static size_t v;
     if (!v) {
         const char *e = getenv("NVMTL_XE_RO_TILE4_MB");
-        long mb = e ? strtol(e, NULL, 10) : 192;
+        long mb = e ? strtol(e, NULL, 10) : 384;
         if (mb < 16) mb = 16;
         if (mb > 2048) mb = 2048;
         v = (size_t)mb * 1024u * 1024u;
@@ -1189,9 +1189,10 @@ static void nvmtl_ws_ro_tile4_release(NVMTLTexture *r) {
     os_unfair_lock_unlock(&g_ro_tile4_lk);
     if (had) nvmtl_vk_image_destroy(&img);
 }
-static void *nvmtl_ws_ro_tile4_populate(NVMTLCommandBuffer *cb, NVMTLTexture *r, uint32_t curSeed) {
+static void *nvmtl_ws_ro_tile4_populate(NVMTLCommandBuffer *cb, NVMTLTexture *r, uint32_t curSeed, uint32_t curGen) {
     if (!cb || !cb->_c.cb || cb->_c.in_rp || !r || !r->_surf) return NULL;
     if (r->_roTile4Streak < 4u || IOSurfaceGetSeed(r->_surf) != curSeed) return NULL;
+    if (r->_nvForeign && (!r->_surfSynced || r->_surfGen != curGen)) return NULL;
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     BOOL hasImg = NO;
     os_unfair_lock_lock(&g_ro_tile4_lk);
@@ -1283,6 +1284,7 @@ static void *nvmtl_ws_ro_tile4_populate(NVMTLCommandBuffer *cb, NVMTLTexture *r,
             os_unfair_lock_lock(&g_ro_tile4_lk);
             if (r->_roTile4.img == dst.img) {
                 r->_roTile4Seed = curSeed;
+                r->_roTile4Gen = curGen;
                 r->_roTile4Valid = YES;
                 r->_roTile4UseNs = nowNs;
                 view = r->_roTile4.view;
@@ -1306,39 +1308,43 @@ static void nvmtl_ws_ro_tile4_flush_pending(NVMTLCommandBuffer *cb) {
     for (uint8_t k = 0; k < n; k++) {
         NVMTLTexture *r = cb->_roTile4Pend[k];
         const uint32_t seed = cb->_roTile4PendSeed[k];
+        const uint32_t gen = cb->_roTile4PendGen[k];
         cb->_roTile4Pend[k] = nil;
         cb->_roTile4PendSeed[k] = 0;
+        cb->_roTile4PendGen[k] = 0;
         if (!cb->_c.cb || cb->_c.in_rp || !r || !r->_surf) continue;
-        if (!r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || r->_nvForeign) continue;
+        if (!r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || (r->_nvForeign && !r->_surfSynced)) continue;
         BOOL skip = NO;
         os_unfair_lock_lock(&g_ro_tile4_lk);
-        if (r->_roTile4Streak < 4u || (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == seed)) skip = YES;
+        if (r->_roTile4Streak < 4u || (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == seed && r->_roTile4Gen == gen)) skip = YES;
         os_unfair_lock_unlock(&g_ro_tile4_lk);
         if (skip) continue;
-        (void)nvmtl_ws_ro_tile4_populate(cb, r, seed);
+        (void)nvmtl_ws_ro_tile4_populate(cb, r, seed, gen);
     }
 }
 static void *nvmtl_ws_ro_tile4_sample_view(NVMTLCommandBuffer *cb, NVMTLTexture *nt) {
     if (!nvmtl_ws_ro_tile4_on() || !cb || !nt || nt->_ownView || nt->_swzView) return NULL;
     NVMTLTexture *r = nt->_parent ?: nt;
-    if (nt->_fmt != r->_fmt || !r->_surf || !r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || r->_nvForeign) return NULL;
+    if (nt->_fmt != r->_fmt || !r->_surf || !r->_hostImg || r->_hostShadow || r->_wsScanout || r->_vramOn || (r->_nvForeign && !r->_surfSynced)) return NULL;
     if (r->_i.mips > 1 || r->_i.layers > 1 || r->_i.mtl_type != 2 || r->_i.bpp != 4) return NULL;
     if (r->_i.fmt != VK_FORMAT_B8G8R8A8_UNORM && r->_i.fmt != VK_FORMAT_R8G8B8A8_UNORM &&
         r->_i.fmt != VK_FORMAT_B8G8R8A8_SRGB && r->_i.fmt != VK_FORMAT_R8G8B8A8_SRGB) return NULL;
     if (IOSurfaceGetPlaneCount(r->_surf) > 1) return NULL;
-    if ((uint64_t)r->_i.w * r->_i.h < 1024ull * 768ull || r->_i.w > 4096u || r->_i.h > 4096u) return NULL;
+    if (r->_i.w < 64u || r->_i.h < 64u || (uint64_t)r->_i.w * r->_i.h < 65536ull || r->_i.w > 8192u || r->_i.h > 8192u) return NULL;
     const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+    const uint32_t curGen = r->_nvForeign ? r->_surfGen : 0u;
     void *hit = NULL;
     BOOL doPopulate = NO;
     os_unfair_lock_lock(&g_ro_tile4_lk);
-    if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed) {
+    if (r->_roTile4Valid && r->_roTile4.img && r->_roTile4Seed == curSeed && r->_roTile4Gen == curGen) {
         r->_roTile4UseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         hit = r->_roTile4.view;
-    } else if (curSeed == r->_roTile4LastSeed) {
+    } else if (curSeed == r->_roTile4LastSeed && curGen == r->_roTile4LastGen) {
         if (r->_roTile4Streak < 65535u) r->_roTile4Streak++;
         if (r->_roTile4Streak >= 4u) doPopulate = YES;
     } else {
         r->_roTile4LastSeed = curSeed;
+        r->_roTile4LastGen = curGen;
         r->_roTile4Streak = 1u;
         r->_roTile4Valid = NO;
     }
@@ -1346,13 +1352,14 @@ static void *nvmtl_ws_ro_tile4_sample_view(NVMTLCommandBuffer *cb, NVMTLTexture 
     if (hit) return hit;
     if (doPopulate) {
         if (cb->_c.cb && !cb->_c.in_rp)
-            return nvmtl_ws_ro_tile4_populate(cb, r, curSeed);
+            return nvmtl_ws_ro_tile4_populate(cb, r, curSeed, curGen);
         for (uint8_t k = 0; k < cb->_roTile4PendN; k++) {
-            if (cb->_roTile4Pend[k] == r) { cb->_roTile4PendSeed[k] = curSeed; return NULL; }
+            if (cb->_roTile4Pend[k] == r) { cb->_roTile4PendSeed[k] = curSeed; cb->_roTile4PendGen[k] = curGen; return NULL; }
         }
         if (cb->_roTile4PendN < 8u) {
             cb->_roTile4Pend[cb->_roTile4PendN] = r;
             cb->_roTile4PendSeed[cb->_roTile4PendN] = curSeed;
+            cb->_roTile4PendGen[cb->_roTile4PendN] = curGen;
             cb->_roTile4PendN++;
         }
     }
@@ -6257,6 +6264,10 @@ static dispatch_semaphore_t nvmtl_ws_swap_sem(void) {
             } else {
                 r->_wantTile4 = NO;
             }
+        }
+        if (r->_wsScanout && r->_hostShadow && !r->_gpuOnlyTile4 && !r->_wsCapture &&
+            r->_surf && nvmtl_ws_can_tile4_scanout((uint32_t)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h)) {
+            r->_gpuOnlyTile4 = YES;
         }
         if (r->_wsScanout && r->_gpuOnlyTile4 && (!r->_surf || !nvmtl_ws_can_tile4_scanout((uint32_t)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h))) {
             r->_gpuOnlyTile4 = NO;

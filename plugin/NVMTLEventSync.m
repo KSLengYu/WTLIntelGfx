@@ -22,20 +22,57 @@
     BOOL claimed;
     BOOL submitting;
     NSArray<NVMTLBuffer *> *copyInputs;
+    NSArray<NVMTLBuffer *> *hostWriteOutputs;
     BOOL copyInputsPrepared, hasHostCopies, hostCopyInflight;
 }
 @end
 static _Atomic unsigned gsub_inflight;
-static _Atomic unsigned gsub_hostcopy_inflight;
-static inline void nvmtl_hostcopy_release(NVMTLSubmissionPart *part) {
-    if (part && part->hostCopyInflight) {
-        part->hostCopyInflight = NO;
-        atomic_fetch_sub(&gsub_hostcopy_inflight, 1);
-    }
-}
 static BOOL nvmtl_commit_ahead_on(void);
 static BOOL nvmtl_gsub_ahead_on(void);
 static void nvmtl_ahead_kick(void);
+static BOOL nvmtl_hostcopy_conflict(NVMTLSubmissionPart *part) {
+    if (!part || !part->hasHostCopies) return NO;
+    for (NVMTLBuffer *buffer in part->copyInputs) {
+        if (!buffer->_hostPtr || buffer->_hostRO) continue;
+        if (__atomic_load_n(&buffer->_copyWriteInflight, __ATOMIC_ACQUIRE) > 0) return YES;
+        if (__atomic_load_n(&buffer->_copyInflight, __ATOMIC_ACQUIRE) > 0) {
+            if (part->hostWriteOutputs && [part->hostWriteOutputs containsObject:buffer]) return YES;
+            return YES;
+        }
+    }
+    for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+        if (!buffer->_hostPtr || buffer->_hostRO) continue;
+        if (__atomic_load_n(&buffer->_copyInflight, __ATOMIC_ACQUIRE) > 0 ||
+            __atomic_load_n(&buffer->_copyWriteInflight, __ATOMIC_ACQUIRE) > 0)
+            return YES;
+    }
+    return NO;
+}
+static void nvmtl_hostcopy_acquire(NVMTLSubmissionPart *part) {
+    if (!part || part->hostCopyInflight || !part->hasHostCopies) return;
+    part->hostCopyInflight = YES;
+    for (NVMTLBuffer *buffer in part->copyInputs) {
+        if (buffer->_hostPtr && !buffer->_hostRO)
+            __atomic_fetch_add(&buffer->_copyInflight, 1u, __ATOMIC_ACQ_REL);
+    }
+    for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+        if (buffer->_hostPtr && !buffer->_hostRO)
+            __atomic_fetch_add(&buffer->_copyWriteInflight, 1u, __ATOMIC_ACQ_REL);
+    }
+}
+static inline void nvmtl_hostcopy_release(NVMTLSubmissionPart *part) {
+    if (part && part->hostCopyInflight) {
+        part->hostCopyInflight = NO;
+        for (NVMTLBuffer *buffer in part->copyInputs) {
+            if (buffer->_hostPtr && !buffer->_hostRO)
+                __atomic_fetch_sub(&buffer->_copyInflight, 1u, __ATOMIC_ACQ_REL);
+        }
+        for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+            if (buffer->_hostPtr && !buffer->_hostRO)
+                __atomic_fetch_sub(&buffer->_copyWriteInflight, 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+}
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
 static pthread_mutex_t nvmtl_ahead_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -46,7 +83,10 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     part->inflight = NULL;
     const int r = nvmtl_vk_submit_finish(f);
     atomic_fetch_sub(&gsub_inflight, 1);
-    if (r == 0) nvmtl_vk_inflight_free(f);
+    if (r == 0) {
+        nvmtl_vk_inflight_free(f);
+        if (!part->hostCopyInflight && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
+    }
     return r;
 }
 @interface NVMTLPendingSurfaceWrite : NSObject {
@@ -154,9 +194,12 @@ static dispatch_semaphore_t nvmtl_ws_scaled_sem(void) {
 static os_unfair_lock g_ws_unscaled_lk = OS_UNFAIR_LOCK_INIT;
 static NVMTLTexture *g_ws_unscaled_scanout;
 static _Atomic uint32_t g_ws_panel_pw, g_ws_panel_ph;
+static _Atomic uint32_t g_ws_panel_scan_w, g_ws_panel_scan_h;
+static _Atomic uint32_t g_ws_ext_scan_w, g_ws_ext_scan_h;
 static _Atomic uint32_t g_ws_live_scan_w, g_ws_live_scan_h;
 static _Atomic uint32_t g_ws_scanout_sids[16];
 static _Atomic uint32_t g_ws_scanout_w[16], g_ws_scanout_h[16];
+static _Atomic uint32_t g_ws_scanout_pw[16], g_ws_scanout_ph[16];
 static _Atomic uint32_t g_ws_panel_ok[16];
 static _Atomic uint32_t g_ws_scanout_pos;
 static _Atomic uint32_t g_ws_nonscanout_sids[16];
@@ -215,6 +258,8 @@ static void nvmtl_ws_mark_nonscanout(uint32_t sid) {
             atomic_store_explicit(&g_ws_panel_ok[i], 0u, memory_order_release);
             atomic_store_explicit(&g_ws_scanout_w[i], 0u, memory_order_release);
             atomic_store_explicit(&g_ws_scanout_h[i], 0u, memory_order_release);
+            atomic_store_explicit(&g_ws_scanout_pw[i], 0u, memory_order_release);
+            atomic_store_explicit(&g_ws_scanout_ph[i], 0u, memory_order_release);
         }
     }
     os_unfair_lock_lock(&g_ws_unscaled_lk);
@@ -234,32 +279,49 @@ static void nvmtl_ws_mark_nonscanout(uint32_t sid) {
 }
 static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32_t sh) {
     if (!sid || !(st & 0x2u)) return;
-    const uint32_t prev_lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
-    const uint32_t prev_lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
-    if (nvmtl_ws_is_nonscanout(sid)) {
-        if (!(sw >= 640u && sh >= 480u && prev_lw >= 640u && prev_lh >= 480u && (sw != prev_lw || sh != prev_lh)))
-            return;
-    }
-    if (sw >= 640u && sh >= 480u && (prev_lw != sw || prev_lh != sh)) {
-        for (unsigned i = 0; i < 16; i++)
-            atomic_store_explicit(&g_ws_nonscanout_sids[i], 0u, memory_order_release);
-    }
     const uint32_t pw = (uint32_t)((st >> 32) & 0xffffu);
     const uint32_t ph = (uint32_t)((st >> 48) & 0xffffu);
     const uint32_t panelOk = (pw >= 640u && ph >= 480u && pw <= 7680u && ph <= 4320u) ? 1u : 0u;
+    const uint32_t prev_hw = atomic_load_explicit(panelOk ? &g_ws_panel_scan_w : &g_ws_ext_scan_w, memory_order_acquire);
+    const uint32_t prev_hh = atomic_load_explicit(panelOk ? &g_ws_panel_scan_h : &g_ws_ext_scan_h, memory_order_acquire);
+    if (nvmtl_ws_is_nonscanout(sid)) {
+        if (!(sw >= 640u && sh >= 480u && prev_hw >= 640u && prev_hh >= 480u && (sw != prev_hw || sh != prev_hh)))
+            return;
+    }
+    if (sw >= 640u && sh >= 480u && prev_hw >= 640u && prev_hh >= 480u && (prev_hw != sw || prev_hh != sh)) {
+        for (unsigned i = 0; i < 16; i++)
+            atomic_store_explicit(&g_ws_nonscanout_sids[i], 0u, memory_order_release);
+    }
+    int existingIdx = -1;
+    BOOL wasPanelSid = NO;
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_relaxed) == sid) {
+            existingIdx = (int)i;
+            wasPanelSid = (atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != 0u);
+            break;
+        }
+    }
     if (panelOk) {
         atomic_store_explicit(&g_ws_panel_pw, pw, memory_order_release);
         atomic_store_explicit(&g_ws_panel_ph, ph, memory_order_release);
-    } else {
+    } else if (wasPanelSid) {
         atomic_store_explicit(&g_ws_panel_pw, 0u, memory_order_release);
         atomic_store_explicit(&g_ws_panel_ph, 0u, memory_order_release);
     }
     if (sw >= 640u && sh >= 480u) {
+        if (panelOk) {
+            atomic_store_explicit(&g_ws_panel_scan_w, sw, memory_order_release);
+            atomic_store_explicit(&g_ws_panel_scan_h, sh, memory_order_release);
+        } else {
+            atomic_store_explicit(&g_ws_ext_scan_w, sw, memory_order_release);
+            atomic_store_explicit(&g_ws_ext_scan_h, sh, memory_order_release);
+        }
         atomic_store_explicit(&g_ws_live_scan_w, sw, memory_order_release);
         atomic_store_explicit(&g_ws_live_scan_h, sh, memory_order_release);
         for (unsigned i = 0; i < 16; i++) {
             const uint32_t esid = atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire);
             if (!esid || esid == sid) continue;
+            if (atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != panelOk) continue;
             const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
             const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
             if (ew != sw || eh != sh) {
@@ -267,6 +329,8 @@ static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32
                 atomic_store_explicit(&g_ws_panel_ok[i], 0u, memory_order_release);
                 atomic_store_explicit(&g_ws_scanout_w[i], 0u, memory_order_release);
                 atomic_store_explicit(&g_ws_scanout_h[i], 0u, memory_order_release);
+                atomic_store_explicit(&g_ws_scanout_pw[i], 0u, memory_order_release);
+                atomic_store_explicit(&g_ws_scanout_ph[i], 0u, memory_order_release);
             }
         }
         if (panelOk && sw == pw && sh == ph) {
@@ -275,21 +339,59 @@ static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32
             os_unfair_lock_unlock(&g_ws_unscaled_lk);
         }
     }
-    for (unsigned i = 0; i < 16; i++) {
-        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_relaxed) == sid) {
-            atomic_store_explicit(&g_ws_panel_ok[i], panelOk, memory_order_release);
-            if (sw >= 640u && sh >= 480u) {
-                atomic_store_explicit(&g_ws_scanout_w[i], sw, memory_order_release);
-                atomic_store_explicit(&g_ws_scanout_h[i], sh, memory_order_release);
-            }
-            return;
+    if (existingIdx >= 0) {
+        const unsigned i = (unsigned)existingIdx;
+        atomic_store_explicit(&g_ws_panel_ok[i], panelOk, memory_order_release);
+        atomic_store_explicit(&g_ws_scanout_pw[i], panelOk ? pw : 0u, memory_order_release);
+        atomic_store_explicit(&g_ws_scanout_ph[i], panelOk ? ph : 0u, memory_order_release);
+        if (sw >= 640u && sh >= 480u) {
+            atomic_store_explicit(&g_ws_scanout_w[i], sw, memory_order_release);
+            atomic_store_explicit(&g_ws_scanout_h[i], sh, memory_order_release);
         }
+        return;
     }
     const uint32_t idx = atomic_fetch_add_explicit(&g_ws_scanout_pos, 1u, memory_order_relaxed) & 15u;
     atomic_store_explicit(&g_ws_panel_ok[idx], panelOk, memory_order_release);
     atomic_store_explicit(&g_ws_scanout_w[idx], sw, memory_order_release);
     atomic_store_explicit(&g_ws_scanout_h[idx], sh, memory_order_release);
+    atomic_store_explicit(&g_ws_scanout_pw[idx], panelOk ? pw : 0u, memory_order_release);
+    atomic_store_explicit(&g_ws_scanout_ph[idx], panelOk ? ph : 0u, memory_order_release);
     atomic_store_explicit(&g_ws_scanout_sids[idx], sid, memory_order_release);
+}
+static BOOL nvmtl_ws_panel_target_for_scanout(uint32_t sid, uint32_t w, uint32_t h, uint32_t *outPw, uint32_t *outPh) {
+    if (!sid || w < 640u || h < 480u || nvmtl_ws_is_nonscanout(sid)) return NO;
+    for (unsigned i = 0; i < 16; i++) {
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) {
+            if (atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) == 0u) return NO;
+            const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
+            const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
+            if (ew && eh && (ew != w || eh != h)) return NO;
+            uint32_t epw = atomic_load_explicit(&g_ws_scanout_pw[i], memory_order_acquire);
+            uint32_t eph = atomic_load_explicit(&g_ws_scanout_ph[i], memory_order_acquire);
+            if (epw < 640u || eph < 480u) {
+                epw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
+                eph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
+            }
+            const uint32_t psw = atomic_load_explicit(&g_ws_panel_scan_w, memory_order_acquire);
+            const uint32_t psh = atomic_load_explicit(&g_ws_panel_scan_h, memory_order_acquire);
+            if (psw >= 640u && psh >= 480u && (w != psw || h != psh)) return NO;
+            if (epw < 640u || eph < 480u || (w == epw && h == eph)) return NO;
+            if (outPw) *outPw = epw;
+            if (outPh) *outPh = eph;
+            return YES;
+        }
+    }
+    const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
+    const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
+    const uint32_t psw = atomic_load_explicit(&g_ws_panel_scan_w, memory_order_acquire);
+    const uint32_t psh = atomic_load_explicit(&g_ws_panel_scan_h, memory_order_acquire);
+    if (pw >= 640u && ph >= 480u && psw >= 640u && psh >= 480u &&
+        w == psw && h == psh && (w != pw || h != ph)) {
+        if (outPw) *outPw = pw;
+        if (outPh) *outPh = ph;
+        return YES;
+    }
+    return NO;
 }
 static BOOL nvmtl_ws_can_tile4_scanout(uint32_t sid, uint32_t w, uint32_t h) {
     static int allow = -1;
@@ -298,21 +400,13 @@ static BOOL nvmtl_ws_can_tile4_scanout(uint32_t sid, uint32_t w, uint32_t h) {
         allow = !(e && e[0] == '0') ? 1 : 0;
     }
     if (!sid || !allow || !nvmtl_ws_gpu_scale_on()) return NO;
-    const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
-    const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
-    if (pw < 640u || ph < 480u || (w == pw && h == ph)) return NO;
-    const uint32_t lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
-    const uint32_t lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
-    if (lw == pw && lh == ph) return NO;
-    if (lw >= 640u && lh >= 480u && (w != lw || h != lh)) return NO;
+    BOOL known = NO;
     for (unsigned i = 0; i < 16; i++) {
-        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) {
-            const uint32_t ew = atomic_load_explicit(&g_ws_scanout_w[i], memory_order_acquire);
-            const uint32_t eh = atomic_load_explicit(&g_ws_scanout_h[i], memory_order_acquire);
-            return (ew == 0u || (ew == w && eh == h)) && atomic_load_explicit(&g_ws_panel_ok[i], memory_order_acquire) != 0u;
-        }
+        if (atomic_load_explicit(&g_ws_scanout_sids[i], memory_order_acquire) == sid) { known = YES; break; }
     }
-    return NO;
+    if (!known) return NO;
+    uint32_t pw = 0, ph = 0;
+    return nvmtl_ws_panel_target_for_scanout(sid, w, h, &pw, &ph);
 }
 static BOOL nvmtl_ws_is_scanout(uint32_t sid) {
     if (!sid) return NO;
@@ -1018,28 +1112,27 @@ static int nvmtl_skip_empty_on(void) {
     }
     if (!restart && _c.cb) {
         if (nvmtl_ws_gpu_scale_on()) {
-            const uint32_t pw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
-            const uint32_t ph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
-            const uint32_t lw = atomic_load_explicit(&g_ws_live_scan_w, memory_order_acquire);
-            const uint32_t lh = atomic_load_explicit(&g_ws_live_scan_h, memory_order_acquire);
-            if (pw >= 640u && ph >= 480u && lw == pw && lh == ph) {
+            const uint32_t gpw = atomic_load_explicit(&g_ws_panel_pw, memory_order_acquire);
+            const uint32_t gph = atomic_load_explicit(&g_ws_panel_ph, memory_order_acquire);
+            const uint32_t psw = atomic_load_explicit(&g_ws_panel_scan_w, memory_order_acquire);
+            const uint32_t psh = atomic_load_explicit(&g_ws_panel_scan_h, memory_order_acquire);
+            if (gpw >= 640u && gph >= 480u && psw == gpw && psh == gph) {
                 if (g_ws_unscaled_scanout) {
                     os_unfair_lock_lock(&g_ws_unscaled_lk);
                     g_ws_unscaled_scanout = nil;
                     os_unfair_lock_unlock(&g_ws_unscaled_lk);
                 }
-            } else if (pw >= 640u && ph >= 480u) {
+            } else {
                 NVMTLTexture *found = nil;
+                uint32_t pw = 0, ph = 0;
                 for (NVMTLTexture *s in _surfDirty) {
                     NVMTLTexture *r = s->_parent ? s->_parent : s;
                     if (!r->_surf) continue;
                     const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
-                    if (nvmtl_ws_is_nonscanout(sid)) continue;
                     if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
-                    if (r->_i.w == pw && r->_i.h == ph) continue;
-                    if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
                     const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
-                    if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
+                    if (pf != 0x42475241u && pf != 0x6c313072u) continue;
+                    if (nvmtl_ws_panel_target_for_scanout(sid, r->_i.w, r->_i.h, &pw, &ph)) { found = r; break; }
                 }
                 for (NSInteger pi = (NSInteger)_parts.count - 1; !found && pi >= 0; pi--) {
                     NVMTLSubmissionPart *prev = _parts[(NSUInteger)pi];
@@ -1048,12 +1141,10 @@ static int nvmtl_skip_empty_on(void) {
                         NVMTLTexture *r = s->_parent ? s->_parent : s;
                         if (!r->_surf) continue;
                         const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
-                        if (nvmtl_ws_is_nonscanout(sid)) continue;
                         if (!r->_wsScanout && !nvmtl_ws_is_scanout_size(sid, r->_i.w, r->_i.h)) continue;
-                        if (r->_i.w == pw && r->_i.h == ph) continue;
-                        if (lw >= 640u && lh >= 480u && (r->_i.w != lw || r->_i.h != lh)) continue;
                         const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
-                        if (pf == 0x42475241u || pf == 0x6c313072u) { found = r; break; }
+                        if (pf != 0x42475241u && pf != 0x6c313072u) continue;
+                        if (nvmtl_ws_panel_target_for_scanout(sid, r->_i.w, r->_i.h, &pw, &ph)) { found = r; break; }
                     }
                 }
                 if (!_wsDisplaySwap && nvmtl_ws_defer_scale_on()) {
@@ -1078,9 +1169,8 @@ static int nvmtl_skip_empty_on(void) {
                         const uint32_t psid = (uint32_t)IOSurfaceGetID(pendingScan->_surf);
                         const uint32_t ppf = (uint32_t)IOSurfaceGetPixelFormat(pendingScan->_surf);
                         if ((pendingScan->_wsScanout || nvmtl_ws_is_scanout_size(psid, pendingScan->_i.w, pendingScan->_i.h)) &&
-                            (pendingScan->_i.w != pw || pendingScan->_i.h != ph) &&
-                            (lw < 640u || (pendingScan->_i.w == lw && pendingScan->_i.h == lh)) &&
-                            (ppf == 0x42475241u || ppf == 0x6c313072u)) {
+                            (ppf == 0x42475241u || ppf == 0x6c313072u) &&
+                            nvmtl_ws_panel_target_for_scanout(psid, pendingScan->_i.w, pendingScan->_i.h, &pw, &ph)) {
                             found = pendingScan;
                             if (!_resources) _resources = [NVMTLResSet new];
                             [(NVMTLResSet *)_resources addObject:found];
@@ -1088,7 +1178,7 @@ static int nvmtl_skip_empty_on(void) {
                             [_surfDirty addObject:found];
                         }
                     }
-                    if (found) {
+                    if (found && pw >= 640u && ph >= 480u) {
                         const uint32_t sid = (uint32_t)IOSurfaceGetID(found->_surf);
                         const uint32_t pf = (uint32_t)IOSurfaceGetPixelFormat(found->_surf);
                         BOOL cbFull = YES;
@@ -1136,10 +1226,6 @@ static int nvmtl_skip_empty_on(void) {
                         }
                     }
                 }
-            } else if (g_ws_unscaled_scanout) {
-                os_unfair_lock_lock(&g_ws_unscaled_lk);
-                g_ws_unscaled_scanout = nil;
-                os_unfair_lock_unlock(&g_ws_unscaled_lk);
             }
         } else if (g_ws_unscaled_scanout) {
             os_unfair_lock_lock(&g_ws_unscaled_lk);
@@ -1148,7 +1234,7 @@ static int nvmtl_skip_empty_on(void) {
         }
     }
     _shadowTex = nil; _shadowDirty = 0; _shadowMulti = NO;
-    for (uint8_t k = 0; k < _roTile4PendN; k++) { _roTile4Pend[k] = nil; _roTile4PendSeed[k] = 0; }
+    for (uint8_t k = 0; k < _roTile4PendN; k++) { _roTile4Pend[k] = nil; _roTile4PendSeed[k] = 0; _roTile4PendGen[k] = 0; }
     _roTile4PendN = 0;
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
@@ -1422,8 +1508,14 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     // The ahead pass can retry a held part many times: discover its upload
     // backings once, but refresh their bytes only when it actually submits.
     part->copyInputs = nvmtl_submission_copies(part->resources, NO);
+    part->hostWriteOutputs = nvmtl_submission_copies(part->resources, YES);
     for (NVMTLBuffer *buffer in part->copyInputs) {
         if (buffer->_hostPtr && !buffer->_hostRO) { part->hasHostCopies = YES; break; }
+    }
+    if (!part->hasHostCopies) {
+        for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+            if (buffer->_hostPtr && !buffer->_hostRO) { part->hasHostCopies = YES; break; }
+        }
     }
     part->copyInputsPrepared = YES;
 }
@@ -1495,16 +1587,18 @@ static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping, BOOL tryLock) {
                             continue;
                         }
                         nvmtl_prepare_submission_copies(part);
-                        BOOL takeHostCopy = NO;
                         if (part->hasHostCopies) {
                             static int hold = -1;
                             if (hold < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
-                            if (hold && atomic_load(&gsub_hostcopy_inflight) > 0) { roundDone = YES; break; }
-                            takeHostCopy = YES;
+                            if (hold && nvmtl_hostcopy_conflict(part)) {
+                                if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                                [blockedQueues addObject:q];
+                                break;
+                            }
                         }
                         f = nvmtl_vk_inflight_new();
                         if (!f) { roundDone = YES; break; }
-                        if (takeHostCopy) { part->hostCopyInflight = YES; atomic_fetch_add(&gsub_hostcopy_inflight, 1); }
+                        nvmtl_hostcopy_acquire(part);
                         __atomic_store_n(&part->submitting, YES, __ATOMIC_RELEASE);
                         subCb = cb;
                         subPart = part;

@@ -22,7 +22,8 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     NVMTLBuffer *_rowSource; size_t _rowSourceOff, _rowHostPitch, _rowGPUPitch, _rowBytes, _rowCount;
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
-    NSUInteger _dirtyLo, _dirtyHi; } @end
+    NSUInteger _dirtyLo, _dirtyHi;
+    uint32_t _copyInflight, _copyWriteInflight; } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -55,7 +56,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint64_t _nvProbeNs;
   BOOL _hostShadow; size_t _hostRow, _hostOff;
   nvk_image _hostLin;
-  nvk_image _roTile4; uint64_t _roTile4UseNs; uint32_t _roTile4Seed, _roTile4LastSeed; uint16_t _roTile4Streak; BOOL _roTile4Valid;
+  nvk_image _roTile4; uint64_t _roTile4UseNs; uint32_t _roTile4Seed, _roTile4LastSeed, _roTile4Gen, _roTile4LastGen; uint16_t _roTile4Streak; BOOL _roTile4Valid;
   BOOL _wantTile4, _gpuOnlyTile4, _wsScanout, _wsCapture;
   uint8_t _snapDirty; int32_t _snapDx0, _snapDy0, _snapDx1, _snapDy1;
   BOOL _stex;
@@ -151,7 +152,7 @@ extern id gNVMTLMainDevice;
   NSMutableArray *_waits;
   NVMTLTexture *_shadowTex; uint8_t _shadowDirty; BOOL _shadowMulti;
   int32_t _shadowDx0, _shadowDy0, _shadowDx1, _shadowDy1;
-  NVMTLTexture *_roTile4Pend[8]; uint32_t _roTile4PendSeed[8]; uint8_t _roTile4PendN;
+  NVMTLTexture *_roTile4Pend[8]; uint32_t _roTile4PendSeed[8]; uint32_t _roTile4PendGen[8]; uint8_t _roTile4PendN;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
