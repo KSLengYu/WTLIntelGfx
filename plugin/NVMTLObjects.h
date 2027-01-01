@@ -57,7 +57,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   BOOL _hostShadow; size_t _hostRow, _hostOff;
   nvk_image _hostLin;
   nvk_image _roTile4; uint64_t _roTile4UseNs; uint32_t _roTile4Seed, _roTile4LastSeed, _roTile4Gen, _roTile4LastGen; uint16_t _roTile4Streak; BOOL _roTile4Valid;
-  BOOL _wantTile4, _gpuOnlyTile4, _wsScanout, _wsCapture;
+  BOOL _wantTile4, _gpuOnlyTile4, _wsScanout, _wsCapture, _hostShadowNeedFull;
   uint8_t _snapDirty; int32_t _snapDx0, _snapDy0, _snapDx1, _snapDy1;
   BOOL _stex;
   uint64_t _resid;

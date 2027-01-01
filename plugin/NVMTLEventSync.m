@@ -277,11 +277,23 @@ static void nvmtl_ws_mark_nonscanout(uint32_t sid) {
     const uint32_t idx = atomic_fetch_add_explicit(&g_ws_nonscanout_pos, 1u, memory_order_relaxed) & 15u;
     atomic_store_explicit(&g_ws_nonscanout_sids[idx], sid, memory_order_release);
 }
+static inline BOOL nvmtl_ws_panel_aspect_ok(uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph) {
+    if (sw < 640u || sh < 480u || pw < 640u || ph < 480u) return NO;
+    const int64_t lhs = (int64_t)sw * (int64_t)ph;
+    const int64_t rhs = (int64_t)sh * (int64_t)pw;
+    const int64_t diff = (lhs >= rhs) ? (lhs - rhs) : (rhs - lhs);
+    return diff <= (int64_t)(pw > ph ? pw : ph) * 2ll;
+}
 static void nvmtl_ws_note_scanout(uint32_t sid, uint64_t st, uint32_t sw, uint32_t sh) {
     if (!sid || !(st & 0x2u)) return;
     const uint32_t pw = (uint32_t)((st >> 32) & 0xffffu);
     const uint32_t ph = (uint32_t)((st >> 48) & 0xffffu);
-    const uint32_t panelOk = (pw >= 640u && ph >= 480u && pw <= 7680u && ph <= 4320u) ? 1u : 0u;
+    const BOOL rawPanel = (pw >= 640u && ph >= 480u && pw <= 7680u && ph <= 4320u);
+    if (rawPanel && sw >= 640u && sh >= 480u && !nvmtl_ws_panel_aspect_ok(sw, sh, pw, ph)) {
+        nvmtl_ws_mark_nonscanout(sid);
+        return;
+    }
+    const uint32_t panelOk = rawPanel ? 1u : 0u;
     const uint32_t prev_hw = atomic_load_explicit(panelOk ? &g_ws_panel_scan_w : &g_ws_ext_scan_w, memory_order_acquire);
     const uint32_t prev_hh = atomic_load_explicit(panelOk ? &g_ws_panel_scan_h : &g_ws_ext_scan_h, memory_order_acquire);
     if (nvmtl_ws_is_nonscanout(sid)) {
@@ -376,6 +388,7 @@ static BOOL nvmtl_ws_panel_target_for_scanout(uint32_t sid, uint32_t w, uint32_t
             const uint32_t psh = atomic_load_explicit(&g_ws_panel_scan_h, memory_order_acquire);
             if (psw >= 640u && psh >= 480u && (w != psw || h != psh)) return NO;
             if (epw < 640u || eph < 480u || (w == epw && h == eph)) return NO;
+            if (!nvmtl_ws_panel_aspect_ok(w, h, epw, eph)) return NO;
             if (outPw) *outPw = epw;
             if (outPh) *outPh = eph;
             return YES;
@@ -386,7 +399,8 @@ static BOOL nvmtl_ws_panel_target_for_scanout(uint32_t sid, uint32_t w, uint32_t
     const uint32_t psw = atomic_load_explicit(&g_ws_panel_scan_w, memory_order_acquire);
     const uint32_t psh = atomic_load_explicit(&g_ws_panel_scan_h, memory_order_acquire);
     if (pw >= 640u && ph >= 480u && psw >= 640u && psh >= 480u &&
-        w == psw && h == psh && (w != pw || h != ph)) {
+        w == psw && h == psh && (w != pw || h != ph) &&
+        nvmtl_ws_panel_aspect_ok(w, h, pw, ph)) {
         if (outPw) *outPw = pw;
         if (outPh) *outPh = ph;
         return YES;
@@ -740,6 +754,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                             r->_gpuOnlyTile4 && !nvmtl_ws_can_tile4_scanout(sid, r->_i.w, r->_i.h)) {
                             r->_wsScanout = YES;
                             r->_gpuOnlyTile4 = NO;
+                            r->_hostShadowNeedFull = YES;
                             r->_wantTile4 = NO;
                             nvlog("surface %u demoted from GPU-only Tile4 (live kernel scanout st=0x%x)", (unsigned)sid, (unsigned)st);
                         }
@@ -1095,7 +1110,9 @@ static int nvmtl_skip_empty_on(void) {
             if (r->_hostShadow && !r->_gpuOnlyTile4 && r->_hostState > 0 && r->_hostBuf.buf) {
                 uint32_t fx = 0, fy = 0, fw = r->_i.w, fh = r->_i.h;
                 BOOL flush = YES;
-                if (!_shadowMulti && _shadowTex == r) {
+                if (r->_hostShadowNeedFull) {
+                    r->_hostShadowNeedFull = NO;
+                } else if (!_shadowMulti && _shadowTex == r) {
                     if (_shadowDirty == 0) flush = NO;
                     else if (_shadowDirty == 1) {
                         int32_t x0 = _shadowDx0, y0 = _shadowDy0, x1 = _shadowDx1, y1 = _shadowDy1;

@@ -4002,6 +4002,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         tgt->_wantTile4 = NO;
         if (tgt->_gpuOnlyTile4) {
             tgt->_gpuOnlyTile4 = NO;
+            tgt->_hostShadowNeedFull = YES;
             nvlog("surface %u demoted from GPU-only Tile4 (targeted by GPUPass)", (unsigned)tsid);
         }
     }
@@ -6271,6 +6272,7 @@ static dispatch_semaphore_t nvmtl_ws_swap_sem(void) {
         }
         if (r->_wsScanout && r->_gpuOnlyTile4 && (!r->_surf || !nvmtl_ws_can_tile4_scanout((uint32_t)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h))) {
             r->_gpuOnlyTile4 = NO;
+            r->_hostShadowNeedFull = YES;
             nvlog("surface %u demoted from GPU-only Tile4 (scanout no longer panel-scaled)", r->_surf ? (unsigned)IOSurfaceGetID(r->_surf) : 0u);
         }
     }

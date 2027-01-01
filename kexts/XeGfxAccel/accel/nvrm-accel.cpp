@@ -1720,7 +1720,7 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
-static void nvSurfNoteScanout(unsigned int id);
+static void nvSurfNoteScanoutSurface(IOSurface *s, unsigned head);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 #ifdef NMX_XEGFX
 // <wtl>
@@ -2607,7 +2607,6 @@ static volatile unsigned int gXfPanelNativeW = 0, gXfPanelNativeH = 0;
 static IOSurface *nvSurfCopyScaledCompanion(unsigned int srcSid);
 static void nvSurfClearAllScaledCompanions(void);
 static bool nvSurfIsScaledCompanionMd(IOMemoryDescriptor *md);
-static void nvSurfNotePanelScanout(unsigned int id);
 #include "xeflip_glue.inc"   // <xeflip> zero-copy scan-out on the Intel panel
 // </wtl>
 #endif
@@ -2651,7 +2650,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && (nvSurfNoteScanout(s->getSurfaceID()), (head == 4 ? nvSurfNotePanelScanout(s->getSurfaceID()) : (void)0), (XEFLIP_TRY(a, fb, head, s, this) || nvAccelIopFlip(fb, head, s, this)))) {
+    } else if (s && (nvSurfNoteScanoutSurface(s, head), (XEFLIP_TRY(a, fb, head, s, this) || nvAccelIopFlip(fb, head, s, this)))) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s) {
@@ -2945,57 +2944,6 @@ static IOLock *nvSurfLock()
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static unsigned int gScanoutSids[16];
-static unsigned int gScanoutNext;
-static char gScanoutStr[128] = "none";
-static void nvSurfNoteScanout(unsigned int id)
-{
-    if (!id) return;
-    for (unsigned i = 0; i < 16; i++)
-        if (gScanoutSids[i] == id) return;
-    IOLock *l = nvSurfLock();
-    if (!l) return;
-    IOLockLock(l);
-    bool found = false;
-    for (unsigned i = 0; i < 16; i++)
-        if (gScanoutSids[i] == id) { found = true; break; }
-    if (!found) {
-        gScanoutSids[gScanoutNext & 15u] = id;
-        gScanoutNext++;
-        int w = 0;
-        for (unsigned j = 0; j < 16 && w >= 0 && (unsigned)w < sizeof gScanoutStr; j++)
-            if (gScanoutSids[j]) w += snprintf(gScanoutStr + w, sizeof gScanoutStr - (size_t)w, "%s%#x", w ? " " : "", gScanoutSids[j]);
-        if (w <= 0) strlcpy(gScanoutStr, "none", sizeof gScanoutStr);
-    }
-    IOLockUnlock(l);
-}
-static bool nvSurfIsScanout(unsigned int id)
-{
-    if (!id) return false;
-    for (unsigned i = 0; i < 16; i++)
-        if (gScanoutSids[i] == id) return true;
-    return false;
-}
-static unsigned int gPanelScanoutSids[16];
-static unsigned gPanelScanoutNext;
-static void nvSurfNotePanelScanout(unsigned int id)
-{
-    if (!id) return;
-    IOLock *l = nvSurfLock();
-    if (!l) return;
-    IOLockLock(l);
-    bool seen = false;
-    for (unsigned i = 0; i < 16; i++) if (gPanelScanoutSids[i] == id) { seen = true; break; }
-    if (!seen) { gPanelScanoutSids[gPanelScanoutNext & 15u] = id; gPanelScanoutNext++; }
-    IOLockUnlock(l);
-}
-static bool nvSurfIsPanelScanout(unsigned int id)
-{
-    if (!id) return false;
-    for (unsigned i = 0; i < 16; i++)
-        if (gPanelScanoutSids[i] == id) return true;
-    return false;
-}
 struct NVScanoutCompanion { unsigned int srcSid; unsigned int compSid; IOSurface *compSurf; };
 static NVScanoutCompanion gScanoutComp[16];
 static unsigned gScanoutCompNext;
@@ -3004,23 +2952,171 @@ static NVCompSurfCacheEnt gCompSurfCache[8];
 static unsigned gCompSurfCacheNext;
 static void *gNVSVRoot;
 extern "C" void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
+static void *nvSurfEnsureSvRoot(void)
+{
+    if (!gNVSVRoot) {
+        OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+        if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
+    }
+    return gNVSVRoot;
+}
+static IOSurface *nvSurfUnlinkCompanionLocked(unsigned int srcSid)
+{
+    if (!srcSid) return nullptr;
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutComp[i].srcSid == srcSid) {
+            IOSurface *drop = gScanoutComp[i].compSurf;
+            gScanoutComp[i].srcSid = 0;
+            gScanoutComp[i].compSid = 0;
+            gScanoutComp[i].compSurf = nullptr;
+            return drop;
+        }
+    }
+    return nullptr;
+}
+struct NVActiveScanoutEnt {
+    unsigned int id;
+    unsigned int head;
+    unsigned int w;
+    unsigned int h;
+    uintptr_t mdPtr;
+    unsigned long long lastHeadSeq;
+};
+static NVActiveScanoutEnt gScanoutEnts[16];
+static unsigned long long gHeadScanoutSeq[kNvMaxFB];
+static unsigned int gHeadScanoutW[kNvMaxFB], gHeadScanoutH[kNvMaxFB];
+static char gScanoutStr[128] = "none";
+static void nvSurfRebuildScanoutStrLocked(void)
+{
+    int w = 0;
+    for (unsigned j = 0; j < 16 && w >= 0 && (unsigned)w < sizeof gScanoutStr; j++)
+        if (gScanoutEnts[j].id) w += snprintf(gScanoutStr + w, sizeof gScanoutStr - (size_t)w, "%s%#x", w ? " " : "", gScanoutEnts[j].id);
+    if (w <= 0) strlcpy(gScanoutStr, "none", sizeof gScanoutStr);
+}
+static void nvSurfNoteScanoutSurface(IOSurface *s, unsigned head)
+{
+    if (!s || head >= kNvMaxFB) return;
+    const unsigned int id = s->getSurfaceID();
+    const unsigned int w = (unsigned int)s->getWidth();
+    const unsigned int h = (unsigned int)s->getHeight();
+    const uintptr_t mdPtr = (uintptr_t)s->getMemoryDescriptor();
+    if (!id || !w || !h || !mdPtr) return;
+    IOLock *l = nvSurfLock();
+    if (!l) return;
+    IOSurface *drops[16] = {};
+    unsigned ndrops = 0;
+    IOLockLock(l);
+    const unsigned long long seq = ++gHeadScanoutSeq[head];
+    const bool modeChanged = (gHeadScanoutW[head] != w || gHeadScanoutH[head] != h);
+    gHeadScanoutW[head] = w;
+    gHeadScanoutH[head] = h;
+    bool strDirty = false;
+    int existing = -1;
+    for (unsigned i = 0; i < 16; i++) {
+        NVActiveScanoutEnt *e = &gScanoutEnts[i];
+        if (!e->id) continue;
+        const bool sameIdDiff = (e->id == id && (e->head != head || e->w != w || e->h != h || e->mdPtr != mdPtr));
+        const bool staleSameHead = (e->head == head && e->id != id &&
+                                    (modeChanged || (seq - e->lastHeadSeq) > 8ull));
+        if (sameIdDiff || staleSameHead) {
+            IOSurface *drop = nvSurfUnlinkCompanionLocked(e->id);
+            if (drop && ndrops < 16) drops[ndrops++] = drop;
+            bzero(e, sizeof(*e));
+            strDirty = true;
+        } else if (e->id == id) {
+            existing = (int)i;
+        }
+    }
+    if (existing >= 0) {
+        NVActiveScanoutEnt *e = &gScanoutEnts[existing];
+        e->head = head;
+        e->w = w;
+        e->h = h;
+        e->mdPtr = mdPtr;
+        e->lastHeadSeq = seq;
+    } else {
+        int slot = -1;
+        unsigned long long oldestSeq = ~0ULL;
+        int oldestIdx = 0;
+        for (unsigned i = 0; i < 16; i++) {
+            if (!gScanoutEnts[i].id) { slot = (int)i; break; }
+            if (gScanoutEnts[i].lastHeadSeq < oldestSeq) { oldestSeq = gScanoutEnts[i].lastHeadSeq; oldestIdx = (int)i; }
+        }
+        if (slot < 0) {
+            slot = oldestIdx;
+            IOSurface *drop = nvSurfUnlinkCompanionLocked(gScanoutEnts[slot].id);
+            if (drop && ndrops < 16) drops[ndrops++] = drop;
+        }
+        gScanoutEnts[slot].id = id;
+        gScanoutEnts[slot].head = head;
+        gScanoutEnts[slot].w = w;
+        gScanoutEnts[slot].h = h;
+        gScanoutEnts[slot].mdPtr = mdPtr;
+        gScanoutEnts[slot].lastHeadSeq = seq;
+        strDirty = true;
+    }
+    if (strDirty) nvSurfRebuildScanoutStrLocked();
+    IOLockUnlock(l);
+    for (unsigned i = 0; i < ndrops; i++) ((OSObject *)drops[i])->release();
+}
+static bool nvSurfCheckLiveScanout(unsigned int id, task_t task, bool *outIsPanel)
+{
+    if (outIsPanel) *outIsPanel = false;
+    if (!id) return false;
+    IOLock *l = gSurfPendLock;
+    if (!l) return false;
+    unsigned int expectHead = 0, expectW = 0, expectH = 0;
+    uintptr_t expectMd = 0;
+    bool found = false;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutEnts[i].id == id) {
+            expectHead = gScanoutEnts[i].head;
+            expectW = gScanoutEnts[i].w;
+            expectH = gScanoutEnts[i].h;
+            expectMd = gScanoutEnts[i].mdPtr;
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(l);
+    if (!found) return false;
+    void *root = task ? nvSurfEnsureSvRoot() : nullptr;
+    if (!root) {
+        if (outIsPanel) *outIsPanel = (expectHead == 4);
+        return true;
+    }
+    IOSurface *ls = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, id, task);
+    const bool ok = (ls != nullptr && (unsigned int)ls->getWidth() == expectW &&
+                     (unsigned int)ls->getHeight() == expectH &&
+                     (uintptr_t)ls->getMemoryDescriptor() == expectMd);
+    if (ls) ((OSObject *)ls)->release();
+    if (ok) {
+        if (outIsPanel) *outIsPanel = (expectHead == 4);
+        return true;
+    }
+    IOSurface *drop = nullptr;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 16; i++) {
+        if (gScanoutEnts[i].id == id && gScanoutEnts[i].mdPtr == expectMd) {
+            bzero(&gScanoutEnts[i], sizeof(gScanoutEnts[i]));
+            nvSurfRebuildScanoutStrLocked();
+            drop = nvSurfUnlinkCompanionLocked(id);
+            break;
+        }
+    }
+    IOLockUnlock(l);
+    if (drop) ((OSObject *)drop)->release();
+    return false;
+}
 static void nvSurfSetScaledCompanion(unsigned int srcSid, unsigned int compSid, task_t task)
 {
     if (!srcSid) return;
     IOLock *l = nvSurfLock();
     if (!l) return;
     if (!compSid) {
-        IOSurface *drop = nullptr;
         IOLockLock(l);
-        for (unsigned i = 0; i < 16; i++) {
-            if (gScanoutComp[i].srcSid == srcSid) {
-                drop = gScanoutComp[i].compSurf;
-                gScanoutComp[i].srcSid = 0;
-                gScanoutComp[i].compSid = 0;
-                gScanoutComp[i].compSurf = nullptr;
-                break;
-            }
-        }
+        IOSurface *drop = nvSurfUnlinkCompanionLocked(srcSid);
         IOLockUnlock(l);
         if (drop) ((OSObject *)drop)->release();
         return;
@@ -3042,12 +3138,9 @@ static void nvSurfSetScaledCompanion(unsigned int srcSid, unsigned int compSid, 
     }
     IOLockUnlock(l);
     if (!cs) {
-        if (!gNVSVRoot) {
-            OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
-            if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
-            if (!gNVSVRoot) return;
-        }
-        cs = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, compSid, task);
+        void *root = nvSurfEnsureSvRoot();
+        if (!root) return;
+        cs = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, compSid, task);
         if (!cs) return;
         IOSurface *evict = nullptr;
         IOLockLock(l);
@@ -3646,17 +3739,18 @@ static IOReturn nvXeWsMark(IOExternalMethodArguments *a)
     const bool pending = (a->scalarInput[1] != 0);
     e.plane = NVRM_SS_PLANE_GPU_MARK | (pending ? 1u : 0u);
     unsigned st = nvSurfGpuEscape(&e);
+    bool isPanel = false;
+    const bool isScanout = (st == 0 && e.surfaceID) ? nvSurfCheckLiveScanout(e.surfaceID, current_task(), &isPanel) : false;
     if (st == 0 && e.surfaceID && pending) {
-        if (!gXeFlipGpuScale)
-            nvSurfSetScaledCompanion(e.surfaceID, 0u, current_task());
-        else if (a->scalarInputCount >= 3)
-            nvSurfSetScaledCompanion(e.surfaceID, (unsigned int)a->scalarInput[2], current_task());
+        const unsigned int wantComp = (gXeFlipGpuScale && isScanout && isPanel && a->scalarInputCount >= 3)
+            ? (unsigned int)a->scalarInput[2] : 0u;
+        if (!gXeFlipGpuScale || a->scalarInputCount >= 3 || !isScanout || !isPanel)
+            nvSurfSetScaledCompanion(e.surfaceID, wantComp, current_task());
     }
     uint64_t out = st;
-    if (st == 0 && e.surfaceID && nvSurfIsScanout(e.surfaceID)) {
-        out |= 0x2u;   // bit 1: kernel-confirmed panel scanout surface
-        if (gXeFlip && gXeFlipGpuScale && !__atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE) &&
-            nvSurfIsPanelScanout(e.surfaceID)) {
+    if (isScanout) {
+        out |= 0x2u;   // bit 1: kernel-confirmed live scanout surface
+        if (isPanel && gXeFlip && gXeFlipGpuScale && !__atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE)) {
             const unsigned int pw = __atomic_load_n(&gXfPanelNativeW, __ATOMIC_ACQUIRE);
             const unsigned int ph = __atomic_load_n(&gXfPanelNativeH, __ATOMIC_ACQUIRE);
             if (pw >= 640u && ph >= 480u)
