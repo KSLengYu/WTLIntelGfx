@@ -277,6 +277,19 @@ static bool nvmtl_is_sandboxed(void)
     });
     return sbc ? (sbc(getpid(), NULL, 0) != 0) : false;
 }
+static bool nvmtl_dri_sandbox_blocked(void)
+{
+    typedef int (*sandbox_check_fn)(pid_t, const char *, int, ...);
+    static sandbox_check_fn sbc = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sbc = (sandbox_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+    });
+    if (!sbc) return false;
+    if (sbc(getpid(), NULL, 0) == 0) return false;
+    /* SANDBOX_FILTER_PATH (1) | SANDBOX_CHECK_NO_REPORT (0x40000000) */
+    return sbc(getpid(), "file-read-data", 1 | 0x40000000, "/dev/dri") != 0;
+}
 static bool nvmtl_is_decode_service(const char *me)
 {
     return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
@@ -451,13 +464,14 @@ static void nvmtl_nvdec_hevc_register(void)
 // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
 // instead of the Vulkan device name.
 static void nvmtl_nvdec_hevc_register(void);
-static bool nvmtl_xedec_register(void)
+static bool nvmtl_xedec_register_rated(int rating)
 {
     static dispatch_once_t once;
     static bool registered = false;
     if (getenv("NVMTL_NO_XEDEC")) return false;
     const char *me = getprogname();
     if (me && strcmp(me, "WindowServer") == 0) return false;
+    const int eff = rating > 0 ? rating : 1200;
     dispatch_once(&once, ^{
         io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
         if (!nmx) return;
@@ -465,7 +479,7 @@ static bool nvmtl_xedec_register(void)
         Dl_info di;
         char path[1024];
         void *h = NULL;
-        if (dladdr((const void *)nvmtl_xedec_register, &di) && di.dli_fname) {
+        if (dladdr((const void *)nvmtl_xedec_register_rated, &di) && di.dli_fname) {
             char dir[1024];
             strlcpy(dir, di.dli_fname, sizeof dir);
             snprintf(path, sizeof path, "%s/libxedecvt.dylib", dirname(dir));
@@ -480,20 +494,22 @@ static bool nvmtl_xedec_register(void)
         if (!h) { nvlog("xedecvt: not loaded (%s)", dlerror()); return; }
         int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeDecVT_Register");
         if (!reg) { nvlog("xedecvt: missing XeDecVT_Register"); return; }
-        int32_t r = reg(1200);
+        int32_t r = reg(eff);
         if (r == 0) registered = true;
-        nvlog("xedecvt: XeDecVT_Register(1200) -> %d", (int)r);
+        nvlog("xedecvt: XeDecVT_Register(%d) -> %d", eff, (int)r);
     });
     return registered;
 }
+static bool nvmtl_xedec_register(void) { return nvmtl_xedec_register_rated(1200); }
 
-static bool nvmtl_xeenc_register(void)
+static bool nvmtl_xeenc_register_rated(int rating)
 {
     static dispatch_once_t once;
     static bool registered = false;
     if (getenv("NVMTL_NO_XEENC")) return false;
     const char *me = getprogname();
     if (!me || strcmp(me, "WindowServer") == 0) return false;
+    const int eff = rating > 0 ? rating : 1200;
     dispatch_once(&once, ^{
         io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
         if (!nmx) return;
@@ -501,7 +517,7 @@ static bool nvmtl_xeenc_register(void)
         Dl_info di;
         char path[1024];
         void *h = NULL;
-        if (dladdr((const void *)nvmtl_xeenc_register, &di) && di.dli_fname) {
+        if (dladdr((const void *)nvmtl_xeenc_register_rated, &di) && di.dli_fname) {
             char dir[1024];
             strlcpy(dir, di.dli_fname, sizeof dir);
             snprintf(path, sizeof path, "%s/libxeencvt.dylib", dirname(dir));
@@ -516,15 +532,14 @@ static bool nvmtl_xeenc_register(void)
         if (!h) { nvlog("xeencvt: not loaded (%s)", dlerror()); return; }
         int32_t (*reg)(int) = (int32_t (*)(int))dlsym(h, "XeEncVT_Register");
         if (!reg) { nvlog("xeencvt: missing XeEncVT_Register"); return; }
-        int32_t r = reg(1200);
+        int32_t r = reg(eff);
         if (r == 0) registered = true;
-        nvlog("xeencvt: XeEncVT_Register(1200) -> %d", (int)r);
+        nvlog("xeencvt: XeEncVT_Register(%d) -> %d", eff, (int)r);
     });
     return registered;
 }
+static bool nvmtl_xeenc_register(void) { return nvmtl_xeenc_register_rated(1200); }
 
-static bool nvmtl_xedec_register(void);
-static bool nvmtl_xeenc_register(void);
 static bool nvmtl_has_nvaccel(void);
 static bool nvmtl_app_wants_dgpu(const char *me);
 static bool nvmtl_prefer_dgpu_video(const char *me)
@@ -539,6 +554,7 @@ static bool nvmtl_prefer_dgpu_video(const char *me)
             return true;
     }
     if (!nvmtl_has_nvaccel()) return false;
+    if (nvmtl_decode_is_delegated(me) || nvmtl_dri_sandbox_blocked()) return false;
     return nvmtl_app_wants_dgpu(me);
 }
 
@@ -817,8 +833,11 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
     // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
     // (!nv_headless), expose both GPUs only to OpenGL-using processes (defaulting all other apps to Intel
     // iGPU like Windows Optimus so unplugging the external display lets the dGPU enter 0W D3cold).
-    if (wants_dgpu)
+    if (wants_dgpu) {
+        if (nvmtl_dri_sandbox_blocked())
+            return vendor == 0x8086;
         return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
+    }
     if (!nv_headless && uses_gl)
         return true;
     return vendor == 0x8086;
@@ -1010,10 +1029,12 @@ static void nvmtl_install_hw_resource_pools(id dev)
     const bool prefer_dgpu = nvmtl_prefer_dgpu_video(me);
     bool xedec_ok = false, xeenc_ok = false;
     if (!prefer_dgpu && nvmtl_gpu_env_allows(0x8086)) {
-        if (!getenv("NVMTL_PREFER_NVDEC"))
-            xedec_ok = nvmtl_xedec_register();
-        if (!getenv("NVMTL_PREFER_NVENC"))
-            xeenc_ok = nvmtl_xeenc_register();
+        xedec_ok = nvmtl_xedec_register_rated(getenv("NVMTL_PREFER_NVDEC") ? 900 : 1200);
+        xeenc_ok = nvmtl_xeenc_register_rated(getenv("NVMTL_PREFER_NVENC") ? 900 : 1200);
+    } else if (nvmtl_vk_vendor() == 0x8086) {
+        /* Keep Xe codecs below NVDEC/NVENC (1000/1100) for dGPU-preferred GL apps (e.g. OBS), providing VP9/AV1 & fallback. */
+        xedec_ok = nvmtl_xedec_register_rated(900);
+        xeenc_ok = nvmtl_xeenc_register_rated(900);
     }
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
         if (prefer_dgpu || !xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
@@ -1023,7 +1044,9 @@ static void nvmtl_install_hw_resource_pools(id dev)
         nvmtl_nvenc_register();
         nvmtl_nvenc_hevc_register();
         nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
-    } else if (nvmtl_vk_vendor() == 0x8086 && nvmtl_has_nvaccel() && nvmtl_gpu_env_allows(0x10de)) {
+    }
+#ifndef XEMTL_BUNDLE
+    else if (nvmtl_vk_vendor() == 0x8086 && nvmtl_has_nvaccel() && nvmtl_gpu_env_allows(0x10de)) {
         /* Hybrid / Dual-GPU: keep NVENC/NVDEC fallback only if dGPU is preferred, Xe failed, or override is set. */
         if (prefer_dgpu || !xedec_ok || getenv("NVMTL_PREFER_NVDEC")) {
             nvmtl_nvdec_register();
@@ -1035,6 +1058,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
             nvmtl_nvencvt_register();   // last, so the opt-in external codec registers above ours
         }
     }
+#endif
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
         ((void (*)(id, SEL))objc_msgSend)(self, il);
