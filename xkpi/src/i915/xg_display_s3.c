@@ -24,11 +24,19 @@
 /* Display 14 (MTL/ARL) register offsets */
 #define D_FUSE_STATUS		0x42000u
 #define D_MBUS_CTL		0x4438cu
+#define D_DE_PIPE_IMR_A		0x44404u
+#define D_DE_PIPE_IIR_A		0x44408u
+#define D_DE_PIPE_IER_A		0x4440cu
+#define D_DE_PIPE_UNDERRUN	(1u << 31)
 #define D_DBUF_CTL_S1		0x44fe8u
 #define D_DBUF_CTL_S0		0x45008u
 #define D_MBUS_ABOX_CTL0	0x45038u
 #define D_MBUS_ABOX_CTL1	0x45048u
 #define D_MBUS_ABOX_CTL2	0x4504cu
+#define D_BW_BUDDY0_CTL		0x45130u
+#define D_BW_BUDDY0_PAGE_MASK	0x45134u
+#define D_BW_BUDDY1_CTL		0x45140u
+#define D_BW_BUDDY1_PAGE_MASK	0x45144u
 #define D_PMDEMAND_REQ0		0x45230u
 #define D_PMDEMAND_REQ1		0x45234u
 #define D_WM_LINETIME_A		0x45270u
@@ -80,6 +88,7 @@
 #define D_PIPE_MISC2_A		0x7002cu
 #define D_PIPE_MISC_A		0x70030u
 #define D_PIPE_CHICKEN_A	0x70038u
+#define D_PIPE_MBUS_DBOX_CTL_A	0x7003cu
 #define D_PIPE_FRMCOUNT_A	0x70040u
 #define D_CUR_CTL_A		0x70080u
 #define D_CUR_BASE_A		0x70084u
@@ -155,6 +164,8 @@ struct xg_disp_s3_state {
 	u32 dbuf_ctl_s1;
 	u32 mbus_ctl;
 	u32 mbus_abox[3];
+	u32 bw_buddy_ctl[2];
+	u32 bw_buddy_page_mask[2];
 	u32 pmdemand[2];
 	u32 cdclk_ctl;
 	u32 cdclk_squash_ctl;
@@ -218,6 +229,7 @@ struct xg_disp_s3_state {
 	u32 vrr_ctl, vrr_vmax, vrr_vmin, vrr_flipline;
 	u32 trans_conf;
 	u32 pipe_misc2, pipe_misc, pipe_chicken;
+	u32 pipe_mbus_dbox_ctl;
 	u32 pipe_gamma_mode, pipe_csc_mode;
 	u32 wm_linetime;
 	u32 cur_wm[8], cur_wm_trans, cur_buf_cfg;
@@ -263,6 +275,22 @@ static int d_wait_mask(volatile u8 *mmio, u32 off, u32 mask, u32 want, int timeo
 			step = 1000;
 	}
 	return -ETIMEDOUT;
+}
+
+static void arm_pipe_a_underrun_latch(volatile u8 *mmio)
+{
+	u32 imr = d_rd(mmio, D_DE_PIPE_IMR_A);
+	u32 ier = d_rd(mmio, D_DE_PIPE_IER_A);
+
+	/* Keep bit 31 masked in IMR so no interrupt fires; enable IER so IIR latches underruns. */
+	d_wr(mmio, D_DE_PIPE_IMR_A, imr | D_DE_PIPE_UNDERRUN);
+	(void)d_rd(mmio, D_DE_PIPE_IMR_A);
+	d_wr(mmio, D_DE_PIPE_IIR_A, D_DE_PIPE_UNDERRUN);
+	(void)d_rd(mmio, D_DE_PIPE_IIR_A);
+	d_wr(mmio, D_DE_PIPE_IIR_A, D_DE_PIPE_UNDERRUN);
+	(void)d_rd(mmio, D_DE_PIPE_IIR_A);
+	d_wr(mmio, D_DE_PIPE_IER_A, ier | D_DE_PIPE_UNDERRUN);
+	(void)d_rd(mmio, D_DE_PIPE_IER_A);
 }
 
 static struct drm_i915_private *
@@ -601,6 +629,10 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
 	s3d.mbus_abox[0] = d_rd(mmio, D_MBUS_ABOX_CTL0);
 	s3d.mbus_abox[1] = d_rd(mmio, D_MBUS_ABOX_CTL1);
 	s3d.mbus_abox[2] = d_rd(mmio, D_MBUS_ABOX_CTL2);
+	s3d.bw_buddy_ctl[0] = d_rd(mmio, D_BW_BUDDY0_CTL);
+	s3d.bw_buddy_page_mask[0] = d_rd(mmio, D_BW_BUDDY0_PAGE_MASK);
+	s3d.bw_buddy_ctl[1] = d_rd(mmio, D_BW_BUDDY1_CTL);
+	s3d.bw_buddy_page_mask[1] = d_rd(mmio, D_BW_BUDDY1_PAGE_MASK);
 	s3d.pmdemand[0] = d_rd(mmio, D_PMDEMAND_REQ0);
 	s3d.pmdemand[1] = d_rd(mmio, D_PMDEMAND_REQ1) & ~0x80000000u;
 	s3d.cdclk_ctl = d_rd(mmio, D_CDCLK_CTL);
@@ -647,6 +679,7 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
 	s3d.pipe_misc2 = d_rd(mmio, D_PIPE_MISC2_A);
 	s3d.pipe_misc = d_rd(mmio, D_PIPE_MISC_A);
 	s3d.pipe_chicken = d_rd(mmio, D_PIPE_CHICKEN_A);
+	s3d.pipe_mbus_dbox_ctl = d_rd(mmio, D_PIPE_MBUS_DBOX_CTL_A);
 	s3d.pipe_gamma_mode = d_rd(mmio, D_PIPE_GAMMA_MODE_A);
 	s3d.pipe_csc_mode = d_rd(mmio, D_PIPE_CSC_MODE_A);
 	s3d.wm_linetime = d_rd(mmio, D_WM_LINETIME_A);
@@ -752,12 +785,18 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
 		}
 	}
 
+	arm_pipe_a_underrun_latch(mmio);
+
 	s3d.valid = true;
-	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp107=%02x dp10a=%02x dp115=%02x bl=%u pll0=%02x%02x%02x%02x)\n",
+	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp107=%02x dp10a=%02x dp115=%02x bl=%u pll0=%02x%02x%02x%02x dbox=%08x bwb0=%08x/%08x bwb1=%08x/%08x ier=%08x)\n",
 	       s3d.plane_surf, s3d.ggtt_pages, s3d.vtotal, s3d.cdclk_ctl, s3d.cdclk_pll_enable,
 	       s3d.lane_count_set, s3d.downspread_ctrl, s3d.edp_cfg_set, s3d.link_rate_set,
 	       (unsigned)s3d.has_edp_bl,
-	       s3d.c10_pll[0], s3d.c10_pll[1], s3d.c10_pll[2], s3d.c10_pll[3]);
+	       s3d.c10_pll[0], s3d.c10_pll[1], s3d.c10_pll[2], s3d.c10_pll[3],
+	       s3d.pipe_mbus_dbox_ctl,
+	       s3d.bw_buddy_ctl[0], s3d.bw_buddy_page_mask[0],
+	       s3d.bw_buddy_ctl[1], s3d.bw_buddy_page_mask[1],
+	       d_rd(mmio, D_DE_PIPE_IER_A));
 	pci_dev_put(pdev);
 	return 0;
 }
@@ -884,8 +923,12 @@ xg_i915_display_s3_resume(void)
 		need_pmdemand = true;
 	}
 
-	/* Program PMdemand only when core/power wells were re-initialized */
+	/* Program BW_BUDDY and PMdemand only when core/power wells were re-initialized */
 	if (need_pmdemand) {
+		d_wr(mmio, D_BW_BUDDY0_PAGE_MASK, s3d.bw_buddy_page_mask[0]);
+		d_wr(mmio, D_BW_BUDDY0_CTL, s3d.bw_buddy_ctl[0]);
+		d_wr(mmio, D_BW_BUDDY1_PAGE_MASK, s3d.bw_buddy_page_mask[1]);
+		d_wr(mmio, D_BW_BUDDY1_CTL, s3d.bw_buddy_ctl[1]);
 		(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
 		d_wr(mmio, D_PMDEMAND_REQ0, s3d.pmdemand[0]);
 		d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] & ~(1u << 31));
@@ -1079,6 +1122,7 @@ xg_i915_display_s3_resume(void)
 	d_wr(mmio, D_PIPE_MISC2_A, s3d.pipe_misc2);
 	d_wr(mmio, D_PIPE_MISC_A, s3d.pipe_misc);
 	d_wr(mmio, D_PIPE_CHICKEN_A, s3d.pipe_chicken);
+	d_wr(mmio, D_PIPE_MBUS_DBOX_CTL_A, s3d.pipe_mbus_dbox_ctl);
 	d_wr(mmio, D_PIPE_GAMMA_MODE_A, s3d.pipe_gamma_mode);
 	d_wr(mmio, D_PIPE_CSC_MODE_A, s3d.pipe_csc_mode);
 
@@ -1164,7 +1208,9 @@ xg_i915_display_s3_resume(void)
 	msleep(20);
 	frm1 = d_rd(mmio, D_PIPE_FRMCOUNT_A);
 
-	printf("xegfx: display S3 resume done (pw=%08x cdclk=%08x/%08x pclk=%08x cr=%d eq=%d dp=%02x/%02x/%02x tr=%02x tconf=%08x frm=%u->%u surf=%08x cbuf=%08x pbuf=%08x)\n",
+	arm_pipe_a_underrun_latch(mmio);
+
+	printf("xegfx: display S3 resume done (pw=%08x cdclk=%08x/%08x pclk=%08x cr=%d eq=%d dp=%02x/%02x/%02x tr=%02x tconf=%08x frm=%u->%u surf=%08x cbuf=%08x pbuf=%08x dbox=%08x bwb0=%08x/%08x bwb1=%08x/%08x ier=%08x iir=%08x)\n",
 	       d_rd(mmio, D_PWR_WELL_CTL2),
 	       d_rd(mmio, D_CDCLK_CTL), d_rd(mmio, D_CDCLK_PLL_ENABLE),
 	       d_rd(mmio, D_PORT_CLOCK_CTL_A),
@@ -1172,7 +1218,11 @@ xg_i915_display_s3_resume(void)
 	       d_rd(mmio, D_TRANS_CONF_A), frm0, frm1,
 	       d_rd(mmio, D_PLANE_SURF_1_A),
 	       d_rd(mmio, D_CUR_BUF_CFG_A),
-	       d_rd(mmio, D_PLANE_BUF_CFG_1_A));
+	       d_rd(mmio, D_PLANE_BUF_CFG_1_A),
+	       d_rd(mmio, D_PIPE_MBUS_DBOX_CTL_A),
+	       d_rd(mmio, D_BW_BUDDY0_CTL), d_rd(mmio, D_BW_BUDDY0_PAGE_MASK),
+	       d_rd(mmio, D_BW_BUDDY1_CTL), d_rd(mmio, D_BW_BUDDY1_PAGE_MASK),
+	       d_rd(mmio, D_DE_PIPE_IER_A), d_rd(mmio, D_DE_PIPE_IIR_A));
 	if (cr_ok && eq_ok && frm1 != frm0)
 		s3d.mux_parked = 0;
 	pci_dev_put(pdev);
